@@ -1,0 +1,497 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+use thiserror::Error;
+
+/// Validation and parsing errors for `oasys.yaml`.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("Version de manifeste non supportée '{0}' (attendu: 'v1')")]
+    UnsupportedVersion(String),
+
+    #[error("Identifiant invalide pour {field} ('{value}'): doit respecter [a-z][a-z0-9-]{{1,{max_len}}}")]
+    InvalidIdentifier {
+        field: &'static str,
+        value: String,
+        max_len: usize,
+    },
+
+    #[error("Le TLD '.local' est interdit sur macOS (conflit mDNS/Bonjour) — utilise un TLD dédié comme 'oasys' ou 'test'")]
+    ForbiddenLocalTld,
+
+    #[error("Le domaine '{0}' utilise '.local' qui est interdit sur macOS — utilise '.oasys' ou '.test'")]
+    ForbiddenLocalDomain(String),
+
+    #[error("Nom DNS invalide: '{0}'")]
+    InvalidDnsName(String),
+
+    #[error("Port hôte invalide ({0}) pour '{1}': apple/container interdit les ports < 1024 sans privilèges root")]
+    PrivilegedHostPort(u16, String),
+
+    #[error("Port hôte dupliqué dans network.local.expose_ports: {0}")]
+    DuplicateHostPort(u16),
+
+    #[error("Port invalide (0) dans la règle inter-namespaces '{0}'")]
+    InvalidPort(String),
+
+    #[error("Nom de workload dupliqué: '{0}'")]
+    DuplicateWorkload(String),
+
+    #[error("Le workload '{0}' doit avoir une image non vide et un port > 0")]
+    InvalidWorkload(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Manifest {
+    pub version: String,
+    pub project: String,
+    pub environment: String,
+    pub domain: DomainConfig,
+    pub network: NetworkConfig,
+    #[serde(default)]
+    pub services: ServicesConfig,
+    #[serde(default)]
+    pub cache: CacheConfig,
+    #[serde(default)]
+    pub workloads: Vec<WorkloadConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DomainConfig {
+    pub host: String,
+    pub tld: String,
+    #[serde(default = "default_true")]
+    pub tls: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetworkMode {
+    Strict,
+    InterNamespaces,
+    Local,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum EgressPolicy {
+    Deny,
+    #[default]
+    DnsOnly,
+    AllowAll,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrafficDirection {
+    #[default]
+    Egress,
+    Ingress,
+    Both,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InterNamespaceRule {
+    pub namespace: String,
+    #[serde(default)]
+    pub direction: TrafficDirection,
+    pub ports: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExposedPort {
+    pub service: String,
+    pub host_port: u16,
+    pub target_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct LocalNetworkConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub vmnet_internal: bool,
+    #[serde(default)]
+    pub expose_ports: Vec<ExposedPort>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkConfig {
+    pub mode: NetworkMode,
+    #[serde(default)]
+    pub egress: EgressPolicy,
+    #[serde(default)]
+    pub inter_namespaces: Vec<InterNamespaceRule>,
+    #[serde(default)]
+    pub local: Option<LocalNetworkConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ServicesConfig {
+    #[serde(default)]
+    pub postgres: Option<PostgresServiceConfig>,
+    #[serde(default)]
+    pub redis: Option<RedisServiceConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PostgresServiceConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_pg_conn_limit")]
+    pub connection_limit: u32,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct RedisServiceConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub allow_keys_command: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum Ecosystem {
+    Node,
+    Python,
+    Go,
+    Rust,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CacheConfig {
+    #[serde(default = "default_true")]
+    pub oci_registry: bool,
+    #[serde(default)]
+    pub ecosystems: Vec<Ecosystem>,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            oci_registry: true,
+            ecosystems: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkloadConfig {
+    pub name: String,
+    pub image: String,
+    pub port: u16,
+    #[serde(default = "default_one")]
+    pub replicas: u32,
+    #[serde(default)]
+    pub routes: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_one() -> u32 {
+    1
+}
+
+fn default_pg_conn_limit() -> u32 {
+    20
+}
+
+impl Manifest {
+    /// Parses and validates an `oasys.yaml` file from disk.
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("Lecture de {} impossible", path.display()))?;
+        let manifest: Self = serde_yaml_ng::from_str(&raw)
+            .with_context(|| format!("YAML invalide dans {}", path.display()))?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Returns the deterministic Kubernetes namespace for this project environment.
+    pub fn namespace(&self) -> String {
+        format!("{}-{}", self.project, self.environment)
+    }
+
+    /// Returns the primary FQDN (`<host>.<tld>`).
+    pub fn fqdn(&self) -> String {
+        let host = self.domain.host.trim_end_matches('.');
+        let tld = self.domain.tld.trim_start_matches('.');
+        format!("{host}.{tld}")
+    }
+
+    /// Collects all unique FQDNs (primary + workload routes).
+    pub fn all_routes(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let primary = self.fqdn();
+        if seen.insert(primary.clone()) {
+            out.push(primary);
+        }
+        for workload in &self.workloads {
+            for route in &workload.routes {
+                let normalized = route.trim_end_matches('.').to_ascii_lowercase();
+                if seen.insert(normalized.clone()) {
+                    out.push(normalized);
+                }
+            }
+        }
+        out
+    }
+
+    /// Validates domain, network isolation rules, ports, and workload definitions.
+    pub fn validate(&self) -> std::result::Result<(), ConfigError> {
+        if self.version != "v1" {
+            return Err(ConfigError::UnsupportedVersion(self.version.clone()));
+        }
+
+        validate_identifier("project", &self.project, 30)?;
+        validate_identifier("environment", &self.environment, 20)?;
+
+        let normalized_tld = normalize_tld(&self.domain.tld);
+        if normalized_tld == "local" {
+            return Err(ConfigError::ForbiddenLocalTld);
+        }
+        validate_identifier("domain.tld", &normalized_tld, 15)?;
+
+        let fqdn = self.fqdn();
+        validate_dns_name(&fqdn)?;
+
+        if let Some(local) = &self.network.local {
+            let mut host_ports = HashSet::new();
+            for exposed in &local.expose_ports {
+                if exposed.host_port < 1024 {
+                    return Err(ConfigError::PrivilegedHostPort(
+                        exposed.host_port,
+                        exposed.service.clone(),
+                    ));
+                }
+                if exposed.target_port == 0 {
+                    return Err(ConfigError::InvalidPort(exposed.service.clone()));
+                }
+                if !host_ports.insert(exposed.host_port) {
+                    return Err(ConfigError::DuplicateHostPort(exposed.host_port));
+                }
+            }
+        }
+
+        for rule in &self.network.inter_namespaces {
+            if rule.namespace.trim().is_empty() {
+                return Err(ConfigError::InvalidIdentifier {
+                    field: "network.inter_namespaces.namespace",
+                    value: rule.namespace.clone(),
+                    max_len: 63,
+                });
+            }
+            if rule.ports.is_empty() || rule.ports.contains(&0) {
+                return Err(ConfigError::InvalidPort(rule.namespace.clone()));
+            }
+        }
+
+        let mut workload_names = HashSet::new();
+        for w in &self.workloads {
+            if w.name.trim().is_empty() || w.image.trim().is_empty() || w.port == 0 {
+                return Err(ConfigError::InvalidWorkload(w.name.clone()));
+            }
+            if !workload_names.insert(w.name.as_str()) {
+                return Err(ConfigError::DuplicateWorkload(w.name.clone()));
+            }
+            for route in &w.routes {
+                validate_dns_name(route)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Normalizes a TLD by trimming dots and lowercasing.
+pub fn normalize_tld(raw: &str) -> String {
+    raw.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+/// Ensures a DNS name is syntactically valid and does not use `.local`.
+pub fn validate_dns_name(name: &str) -> std::result::Result<(), ConfigError> {
+    let trimmed = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(ConfigError::InvalidDnsName(name.to_string()));
+    }
+    if trimmed == "local" || trimmed.ends_with(".local") {
+        return Err(ConfigError::ForbiddenLocalDomain(trimmed));
+    }
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(ConfigError::InvalidDnsName(name.to_string()));
+        }
+        let valid_chars = label
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if !valid_chars || label.starts_with('-') || label.ends_with('-') {
+            return Err(ConfigError::InvalidDnsName(name.to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_identifier(
+    field: &'static str,
+    value: &str,
+    max_len: usize,
+) -> std::result::Result<(), ConfigError> {
+    let len = value.len();
+    let mut chars = value.chars();
+    let valid_start = chars.next().is_some_and(|c| c.is_ascii_lowercase());
+    let valid_rest = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if len < 2 || len > max_len || !valid_start || !valid_rest || value.ends_with('-') {
+        return Err(ConfigError::InvalidIdentifier {
+            field,
+            value: value.to_string(),
+            max_len,
+        });
+    }
+    Ok(())
+}
+
+/// Returns a complete default `oasys.yaml` template for `oasys init`.
+pub fn default_manifest_template(project: &str, tld: &str) -> String {
+    format!(
+        r#"version: v1
+project: {project}
+environment: dev
+
+domain:
+  host: {project}
+  tld: {tld}
+  tls: true
+
+network:
+  mode: strict
+  egress: dns-only
+  inter_namespaces:
+    - namespace: oasys-platform
+      direction: egress
+      ports: [5432, 6379]
+  local:
+    enabled: true
+    vmnet_internal: true
+    expose_ports:
+      - service: api
+        host_port: 8443
+        target_port: 8080
+
+services:
+  postgres:
+    enabled: true
+    connection_limit: 20
+    extensions: [uuid-ossp, pgcrypto]
+  redis:
+    enabled: true
+    read_only: false
+    allow_keys_command: false
+
+cache:
+  oci_registry: true
+  ecosystems: [node, rust, python, go]
+
+workloads:
+  - name: api
+    image: 127.0.0.1:5050/{project}/api:dev
+    port: 8080
+    replicas: 1
+    routes:
+      - api.{project}.{tld}
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_yaml(tld: &str, route: &str) -> String {
+        format!(
+            r#"
+version: v1
+project: disblock
+environment: dev
+domain:
+  host: disblock
+  tld: {tld}
+  tls: true
+network:
+  mode: strict
+  egress: dns-only
+  local:
+    enabled: true
+    expose_ports:
+      - service: api
+        host_port: 8443
+        target_port: 8080
+workloads:
+  - name: api
+    image: 127.0.0.1:5050/disblock/api:dev
+    port: 8080
+    routes:
+      - {route}
+"#
+        )
+    }
+
+    #[test]
+    fn accepts_dedicated_tlds_like_oasys_and_test() {
+        for tld in ["oasys", "test", "internal"] {
+            let yaml = sample_yaml(tld, &format!("api.disblock.{tld}"));
+            let m: Manifest = serde_yaml_ng::from_str(&yaml).unwrap();
+            assert!(m.validate().is_ok(), "TLD {tld} should be valid");
+            assert_eq!(m.namespace(), "disblock-dev");
+            assert_eq!(m.fqdn(), format!("disblock.{tld}"));
+        }
+    }
+
+    #[test]
+    fn rejects_local_tld_and_local_routes() {
+        let yaml_tld = sample_yaml("local", "api.disblock.oasys");
+        let m: Manifest = serde_yaml_ng::from_str(&yaml_tld).unwrap();
+        assert!(matches!(m.validate(), Err(ConfigError::ForbiddenLocalTld)));
+
+        let yaml_route = sample_yaml("oasys", "api.disblock.local");
+        let m2: Manifest = serde_yaml_ng::from_str(&yaml_route).unwrap();
+        assert!(matches!(
+            m2.validate(),
+            Err(ConfigError::ForbiddenLocalDomain(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_privileged_host_port_below_1024() {
+        let yaml = r#"
+version: v1
+project: disblock
+environment: dev
+domain:
+  host: disblock
+  tld: oasys
+network:
+  mode: local
+  local:
+    enabled: true
+    expose_ports:
+      - service: web
+        host_port: 443
+        target_port: 3000
+"#;
+        let m: Manifest = serde_yaml_ng::from_str(yaml).unwrap();
+        assert!(matches!(
+            m.validate(),
+            Err(ConfigError::PrivilegedHostPort(443, _))
+        ));
+    }
+}

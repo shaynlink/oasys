@@ -1,0 +1,22 @@
+[package]
+name = "oasys"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+description = "Orchestrateur de développement local sans Docker pour macOS Apple Silicon (apple/container + Kubernetes/Cilium)"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+lilia-core = { path = "../liliadb/crates/lilia-core", default-features = false }
+lilia-storage-sqlite = { path = "../liliadb/crates/lilia-storage-sqlite", default-features = false }
+pem = "3.0"
+rand = "0.9"
+rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml_ng = "0.10"
+thiserror = "2.0"
+time = "0.3"
+x509-parser = "0.16"

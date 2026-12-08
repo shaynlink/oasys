@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oasys.dev/schemas/oasys.schema.json",
+  "title": "Oasys Manifest",
+  "description": "Configuration d'un environnement isolé Oasys sur apple/container + Kubernetes/Cilium",
+  "type": "object",
+  "required": ["version", "project", "environment", "domain", "network"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "type": "string",
+      "const": "v1"
+    },
+    "project": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{1,30}$"
+    },
+    "environment": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{1,20}$"
+    },
+    "domain": {
+      "type": "object",
+      "required": ["host", "tld"],
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string",
+          "description": "Sous-domaine complet sans le TLD (ex: disblock ou api.disblock)"
+        },
+        "tld": {
+          "type": "string",
+          "not": { "const": "local" },
+          "pattern": "^[a-z][a-z0-9-]{1,15}$",
+          "description": "TLD dédié (ex: oasys, test, internal). '.local' est interdit."
+        },
+        "tls": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "network": {
+      "type": "object",
+      "required": ["mode"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["strict", "inter-namespaces", "local"]
+        },
+        "egress": {
+          "type": "string",
+          "enum": ["deny", "dns-only", "allow-all"],
+          "default": "dns-only"
+        },
+        "inter_namespaces": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["namespace", "ports"],
+            "additionalProperties": false,
+            "properties": {
+              "namespace": { "type": "string" },
+              "direction": {
+                "type": "string",
+                "enum": ["egress", "ingress", "both"],
+                "default": "egress"
+              },
+              "ports": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 1, "maximum": 65535 }
+              }
+            }
+          }
+        },
+        "local": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "expose_ports": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["service", "host_port", "target_port"],
+                "additionalProperties": false,
+                "properties": {
+                  "service": { "type": "string" },
+                  "host_port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+                  "target_port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+                }
+              }
+            },
+            "vmnet_internal": { "type": "boolean", "default": true }
+          }
+        }
+      }
+    },
+    "services": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "postgres": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "connection_limit": { "type": "integer", "minimum": 1, "default": 20 },
+            "extensions": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        },
+        "redis": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "read_only": { "type": "boolean", "default": false },
+            "allow_keys_command": { "type": "boolean", "default": false }
+          }
+        }
+      }
+    },
+    "cache": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "oci_registry": { "type": "boolean", "default": true },
+        "ecosystems": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["node", "python", "go", "rust"]
+          }
+        }
+      }
+    },
+    "workloads": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "image", "port"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string" },
+          "image": { "type": "string" },
+          "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+          "replicas": { "type": "integer", "minimum": 1, "default": 1 },
+          "routes": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,54 @@
+version: v1
+project: disblock
+environment: dev
+
+domain:
+  host: disblock
+  tld: oasys
+  tls: true
+
+network:
+  # Modes possibles: "strict", "inter-namespaces", "local"
+  mode: strict
+  egress: dns-only
+  # Autorisations explicites inter-namespaces (cumulables avec strict)
+  inter_namespaces:
+    - namespace: oasys-platform
+      direction: egress
+      ports: [5432, 6379]
+  # Pont local macOS pour dév natif sur le M3 Max
+  local:
+    enabled: true
+    vmnet_internal: true
+    expose_ports:
+      - service: api
+        host_port: 8443
+        target_port: 8080
+
+services:
+  postgres:
+    enabled: true
+    connection_limit: 25
+    extensions: [uuid-ossp, pgcrypto]
+  redis:
+    enabled: true
+    read_only: false
+    allow_keys_command: false
+
+cache:
+  oci_registry: true
+  ecosystems: [node, rust, python, go]
+
+workloads:
+  - name: api
+    image: 127.0.0.1:5050/disblock/api:dev
+    port: 8080
+    replicas: 1
+    routes:
+      - api.disblock.oasys
+  - name: web
+    image: 127.0.0.1:5050/disblock/web:dev
+    port: 3000
+    replicas: 1
+    routes:
+      - disblock.oasys
