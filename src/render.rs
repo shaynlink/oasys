@@ -1,18 +1,19 @@
 use crate::config::Manifest;
 use crate::dns::DnsStore;
 use crate::internal_db::{InternalDb, SPACE_ENVIRONMENTS};
+use crate::kube_client::OasysKubeClient;
 use crate::network::render_network_manifests;
 use crate::pki::{init_root_ca, issue_domain_cert};
+use crate::platform::{PlatformComponent, PlatformInstallOptions, install_platform};
 use crate::services::{
     ensure_service_credentials, render_k8s_credentials_secret, render_postgres_provisioning_sql,
-    render_redis_acl, render_shared_platform_manifests,
+    render_redis_acl,
 };
-use crate::state::{write_file_ensuring_parent, write_secret_file, OasysPaths};
-use anyhow::{bail, Context, Result};
+use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
+use anyhow::{Context, Result};
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Serialize)]
 struct EnvironmentStateRecord {
@@ -45,14 +46,9 @@ pub fn render_environment(
 
     let mut files = Vec::new();
 
-    // 1. Strict Postgres & Redis credentials + shared platform
+    // 1. Strict Postgres & Valkey credentials on the shared platform backends
+    //    (installed once by `oasys platform install`, see `required_platform_components`)
     let creds = ensure_service_credentials(paths, manifest)?;
-    let platform_path = out_dir.join("00-platform-shared.yaml");
-    write_file_ensuring_parent(
-        &platform_path,
-        &render_shared_platform_manifests(&creds.platform_postgres_admin_password),
-    )?;
-    files.push(platform_path);
 
     // 2. Network isolation (Namespace + NetworkPolicy + CiliumNetworkPolicy)
     let net_path = out_dir.join("01-network.yaml");
@@ -78,7 +74,10 @@ pub fn render_environment(
         files.push(ca_cm_path);
 
         let tls_secret_path = out_dir.join("03-tls-secret.yaml");
-        write_secret_file(&tls_secret_path, &render_tls_secret(&ns, &cert_pem, &key_pem))?;
+        write_secret_file(
+            &tls_secret_path,
+            &render_tls_secret(&ns, "oasys-tls", &cert_pem, &key_pem),
+        )?;
         files.push(tls_secret_path);
     }
 
@@ -99,6 +98,23 @@ pub fn render_environment(
         files.push(acl_path);
     }
 
+    // 4b. Dapr components and OpenFeature source (project-scoped CRs)
+    if manifest.services.dapr.as_ref().is_some_and(|d| d.enabled) {
+        let dapr_path = out_dir.join("06-dapr-components.yaml");
+        write_file_ensuring_parent(&dapr_path, &render_project_dapr_components(manifest))?;
+        files.push(dapr_path);
+    }
+    if manifest
+        .services
+        .openfeature
+        .as_ref()
+        .is_some_and(|f| f.enabled)
+    {
+        let flags_path = out_dir.join("06-openfeature-source.yaml");
+        write_file_ensuring_parent(&flags_path, &render_project_openfeature_source(manifest))?;
+        files.push(flags_path);
+    }
+
     // 5. Workloads + Services + Ingress
     if !manifest.workloads.is_empty() {
         let workloads_yaml = render_workloads_yaml(manifest, &creds);
@@ -107,10 +123,14 @@ pub fn render_environment(
         files.push(wl_path);
     }
 
-    // 6. CoreDNS internal sync rules
+    // 6. CoreDNS internal sync rules + k6 load-test Job template
     let coredns_path = out_dir.join("coredns-rewrite.conf");
     write_file_ensuring_parent(&coredns_path, &render_coredns_snippet(manifest))?;
     files.push(coredns_path);
+
+    let k6_path = out_dir.join("k6-loadtest.yaml");
+    write_file_ensuring_parent(&k6_path, &render_project_k6_job(manifest))?;
+    files.push(k6_path);
 
     // 7. Persist environment state in internal LiliaDB
     let db = InternalDb::open(paths)?;
@@ -134,19 +154,63 @@ pub fn render_environment(
     })
 }
 
-/// Applies rendered Kubernetes manifests via `kubectl` and registers routes in local DNS store.
+/// Shared platform modules a project relies on (each installed once, reused by every project).
+pub fn required_platform_components(manifest: &Manifest) -> Vec<PlatformComponent> {
+    let services = &manifest.services;
+    let mut components = Vec::new();
+    if services.postgres.as_ref().is_some_and(|s| s.enabled) {
+        components.push(PlatformComponent::Postgres);
+    }
+    if services.redis.as_ref().is_some_and(|s| s.enabled) {
+        components.push(PlatformComponent::Valkey);
+    }
+    if services.nats.as_ref().is_some_and(|s| s.enabled) {
+        components.push(PlatformComponent::Nats);
+    }
+    if services.kafka.as_ref().is_some_and(|s| s.enabled) {
+        components.push(PlatformComponent::Strimzi);
+    }
+    if services.dapr.as_ref().is_some_and(|s| s.enabled) {
+        components.push(PlatformComponent::Dapr);
+    }
+    if services.openfeature.as_ref().is_some_and(|s| s.enabled) {
+        components.push(PlatformComponent::OpenFeature);
+    }
+    components
+}
+
+/// Ensures the shared backends exist, Server-Side Applies the rendered manifests via kube-rs
+/// and registers routes in the local DNS store.
 pub fn apply_environment(paths: &OasysPaths, manifest: &Manifest, dry_run: bool) -> Result<()> {
+    let required = required_platform_components(manifest);
+    if !required.is_empty() {
+        install_platform(
+            paths,
+            &required,
+            &PlatformInstallOptions {
+                cluster: None,
+                tld: manifest.domain.tld.trim_start_matches('.').to_string(),
+                ignore_budget: false,
+                upgrade_requested: false,
+            },
+            dry_run,
+        )?;
+    }
+
     let bundle = render_environment(paths, manifest, None)?;
     let k8s_files: Vec<&PathBuf> = bundle
         .files
         .iter()
-        .filter(|p| p.extension().is_some_and(|e| e == "yaml"))
+        .filter(|p| {
+            p.extension().is_some_and(|e| e == "yaml")
+                && p.file_name().is_none_or(|n| n != "k6-loadtest.yaml")
+        })
         .collect();
 
     if dry_run {
         println!("Bundle généré dans {}", bundle.output_dir.display());
         for f in &k8s_files {
-            println!("  kubectl apply -f {}", f.display());
+            println!("  kubectl apply --server-side -f {}", f.display());
         }
         for route in manifest.all_routes() {
             println!("  dns register {route} -> 127.0.0.1");
@@ -158,21 +222,20 @@ pub fn apply_environment(paths: &OasysPaths, manifest: &Manifest, dry_run: bool)
         DnsStore::upsert_to_db(paths, &route, "127.0.0.1")?;
     }
 
+    let client = OasysKubeClient::connect(None)?;
     for f in k8s_files {
-        let status = Command::new("kubectl")
-            .args(["apply", "-f"])
-            .arg(f)
-            .status()
-            .with_context(|| format!("Exécution de `kubectl apply -f {}` impossible", f.display()))?;
-        if !status.success() {
-            bail!("Échec de `kubectl apply` sur {}", f.display());
+        for label in client
+            .apply_yaml_file(f)
+            .with_context(|| format!("Application de {} impossible", f.display()))?
+        {
+            println!("  applied {label}");
         }
     }
 
     Ok(())
 }
 
-fn indent_block(text: &str, spaces: usize) -> String {
+pub(crate) fn indent_block(text: &str, spaces: usize) -> String {
     let pad = " ".repeat(spaces);
     text.lines()
         .map(|l| format!("{pad}{l}"))
@@ -180,16 +243,16 @@ fn indent_block(text: &str, spaces: usize) -> String {
         .join("\n")
 }
 
-fn render_ca_configmap(ns: &str, ca_pem: &str) -> String {
+pub(crate) fn render_ca_configmap(ns: &str, ca_pem: &str) -> String {
     format!(
         "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: oasys-ca-bundle\n  namespace: {ns}\ndata:\n  oasys-root-ca.crt: |\n{}\n",
         indent_block(ca_pem.trim_end(), 4)
     )
 }
 
-fn render_tls_secret(ns: &str, cert_pem: &str, key_pem: &str) -> String {
+pub(crate) fn render_tls_secret(ns: &str, name: &str, cert_pem: &str, key_pem: &str) -> String {
     format!(
-        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: oasys-tls\n  namespace: {ns}\ntype: kubernetes.io/tls\nstringData:\n  tls.crt: |\n{}\n  tls.key: |\n{}\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: {name}\n  namespace: {ns}\ntype: kubernetes.io/tls\nstringData:\n  tls.crt: |\n{}\n  tls.key: |\n{}\n",
         indent_block(cert_pem.trim_end(), 4),
         indent_block(key_pem.trim_end(), 4)
     )
@@ -200,7 +263,18 @@ fn render_workloads_yaml(
     creds: &crate::services::ProjectServiceCredentials,
 ) -> String {
     let ns = manifest.namespace();
-    let has_creds = creds.postgres.is_some() || creds.redis.is_some();
+    let has_creds = creds.postgres.is_some()
+        || creds.redis.is_some()
+        || creds.nats.is_some()
+        || creds.kafka.is_some()
+        || creds.dapr.is_some()
+        || creds.openfeature.is_some();
+    let dapr_enabled = manifest.services.dapr.as_ref().is_some_and(|d| d.enabled);
+    let openfeature_enabled = manifest
+        .services
+        .openfeature
+        .as_ref()
+        .is_some_and(|f| f.enabled);
     let mut docs = Vec::new();
     let mut ingress_rules = Vec::new();
     let mut all_tls_hosts = Vec::new();
@@ -212,19 +286,52 @@ fn render_workloads_yaml(
             ""
         };
 
-        let (ca_env, ca_mount, ca_vol) = if manifest.domain.tls {
+        let mut env_entries = vec![
+            format!("            - name: OTEL_SERVICE_NAME\n              value: \"{}-{}\"", manifest.project, w.name),
+            format!("            - name: OTEL_RESOURCE_ATTRIBUTES\n              value: \"deployment.environment={},oasys.project={},service.namespace={ns}\"", manifest.environment, manifest.project),
+            "            - name: OTEL_EXPORTER_OTLP_ENDPOINT\n              value: http://oasys-otel.oasys-observability.svc.cluster.local:4317".to_string(),
+            "            - name: OTEL_EXPORTER_OTLP_HTTP_ENDPOINT\n              value: http://oasys-alloy.oasys-observability.svc.cluster.local:4318".to_string(),
+            "            - name: OTEL_EXPORTER_OTLP_PROTOCOL\n              value: grpc".to_string(),
+            "            - name: PYROSCOPE_SERVER_ADDRESS\n              value: http://oasys-pyroscope.oasys-observability.svc.cluster.local:4040".to_string(),
+            format!("            - name: FARO_COLLECTOR_URL\n              value: https://faro-collect.{}/collect", manifest.domain.tld.trim_start_matches('.')),
+            format!("            - name: FARO_SDK_URL\n              value: https://faro.{}/", manifest.domain.tld.trim_start_matches('.')),
+            "            - name: LOKI_URL\n              value: http://oasys-loki.oasys-observability.svc.cluster.local:3100".to_string(),
+            "            - name: TEMPO_URL\n              value: http://oasys-tempo.oasys-observability.svc.cluster.local:3200".to_string(),
+            "            - name: MIMIR_URL\n              value: http://oasys-mimir.oasys-observability.svc.cluster.local:8080/prometheus".to_string(),
+            "            - name: PROMETHEUS_REMOTE_WRITE_URL\n              value: http://oasys-prometheus.oasys-observability.svc.cluster.local:9090/api/v1/write".to_string(),
+        ];
+
+        let (ca_mount, ca_vol) = if manifest.domain.tls {
+            env_entries.push("            - name: SSL_CERT_FILE\n              value: /etc/oasys/ca/oasys-root-ca.crt".to_string());
+            env_entries.push("            - name: NODE_EXTRA_CA_CERTS\n              value: /etc/oasys/ca/oasys-root-ca.crt".to_string());
+            env_entries.push("            - name: REQUESTS_CA_BUNDLE\n              value: /etc/oasys/ca/oasys-root-ca.crt".to_string());
             (
-                "          env:\n            - name: SSL_CERT_FILE\n              value: /etc/oasys/ca/oasys-root-ca.crt\n            - name: NODE_EXTRA_CA_CERTS\n              value: /etc/oasys/ca/oasys-root-ca.crt\n            - name: REQUESTS_CA_BUNDLE\n              value: /etc/oasys/ca/oasys-root-ca.crt\n",
                 "          volumeMounts:\n            - name: oasys-ca\n              mountPath: /etc/oasys/ca\n              readOnly: true\n",
                 "      volumes:\n        - name: oasys-ca\n          configMap:\n            name: oasys-ca-bundle\n",
             )
         } else {
-            ("", "", "")
+            ("", "")
         };
+        let env_block = format!("          env:\n{}\n", env_entries.join("\n"));
+
+        let mut extra_annotations = String::new();
+        if dapr_enabled {
+            extra_annotations.push_str(&format!(
+                "        dapr.io/enabled: \"true\"\n        dapr.io/app-id: \"{}-{}\"\n        dapr.io/app-port: \"{}\"\n        dapr.io/log-level: \"info\"\n",
+                manifest.project, w.name, w.port
+            ));
+        }
+        if openfeature_enabled {
+            extra_annotations.push_str(
+                "        openfeature.dev/enabled: \"true\"\n        openfeature.dev/featureflagsource: \"oasys-flags\"\n",
+            );
+        }
 
         docs.push(format!(
-            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  replicas: {replicas}\n  selector:\n    matchLabels:\n      app: {name}\n  template:\n    metadata:\n      labels:\n        app: {name}\n    spec:\n      containers:\n        - name: {name}\n          image: {image}\n          ports:\n            - containerPort: {port}\n{ca_env}{env_from}{ca_mount}{ca_vol}---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  selector:\n    app: {name}\n  ports:\n    - port: {port}\n      targetPort: {port}",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  replicas: {replicas}\n  selector:\n    matchLabels:\n      app: {name}\n  template:\n    metadata:\n      labels:\n        app: {name}\n        oasys.dev/project: {project}\n        oasys.dev/environment: {env_name}\n      annotations:\n        prometheus.io/scrape: \"true\"\n        prometheus.io/port: \"{port}\"\n        prometheus.io/path: \"/metrics\"\n        profiles.grafana.com/memory.scrape: \"true\"\n        profiles.grafana.com/cpu.scrape: \"true\"\n        profiles.grafana.com/port: \"{port}\"\n{extra_annotations}    spec:\n      containers:\n        - name: {name}\n          image: {image}\n          ports:\n            - containerPort: {port}\n{env_block}{env_from}{ca_mount}{ca_vol}---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  selector:\n    app: {name}\n  ports:\n    - port: {port}\n      targetPort: {port}",
             name = w.name,
+            project = manifest.project,
+            env_name = manifest.environment,
             replicas = w.replicas,
             image = w.image,
             port = w.port
@@ -257,9 +364,80 @@ fn render_workloads_yaml(
     docs.join("\n---\n")
 }
 
+fn render_project_dapr_components(manifest: &Manifest) -> String {
+    let ns = manifest.namespace();
+    let prefix = format!("{}.{}", manifest.project, manifest.environment);
+    format!(
+        r#"apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: oasys-jetstream
+  namespace: {ns}
+  labels:
+    oasys.dev/managed: "true"
+spec:
+  type: pubsub.jetstream
+  version: v1
+  metadata:
+    - name: natsURL
+      value: "nats://oasys-nats.oasys-platform.svc.cluster.local:4222"
+    - name: name
+      value: "{prefix}"
+    - name: streamName
+      value: "OASYS_EVENTS"
+    - name: durableName
+      value: "{prefix}"
+    - name: queueGroupName
+      value: "{prefix}"
+    - name: ackWait
+      value: "30s"
+    - name: maxDeliver
+      value: "10"
+---
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: oasys-jetstream-kv
+  namespace: {ns}
+  labels:
+    oasys.dev/managed: "true"
+spec:
+  type: state.jetstream
+  version: v1
+  metadata:
+    - name: natsURL
+      value: "nats://oasys-nats.oasys-platform.svc.cluster.local:4222"
+    - name: bucket
+      value: "oasys-{ns}-kv"
+"#
+    )
+}
+
+fn render_project_openfeature_source(manifest: &Manifest) -> String {
+    let ns = manifest.namespace();
+    format!(
+        r#"apiVersion: core.openfeature.dev/v1beta1
+kind: FeatureFlagSource
+metadata:
+  name: oasys-flags
+  namespace: {ns}
+  labels:
+    oasys.dev/managed: "true"
+spec:
+  sources:
+    - source: oasys-platform/oasys-flags
+      provider: kubernetes
+  port: 8013
+"#
+    )
+}
+
 fn render_coredns_snippet(manifest: &Manifest) -> String {
     let ns = manifest.namespace();
-    let mut lines = vec![format!("# CoreDNS rules for {ns} (.{} / custom TLD)", manifest.domain.tld)];
+    let mut lines = vec![format!(
+        "# CoreDNS rules for {ns} (.{} / custom TLD)",
+        manifest.domain.tld
+    )];
     for w in &manifest.workloads {
         for route in &w.routes {
             lines.push(format!(
@@ -269,6 +447,72 @@ fn render_coredns_snippet(manifest: &Manifest) -> String {
         }
     }
     lines.join("\n") + "\n"
+}
+
+fn render_project_k6_job(manifest: &Manifest) -> String {
+    let ns = manifest.namespace();
+    let target_url = manifest
+        .workloads
+        .first()
+        .map(|w| format!("http://{}.{ns}.svc.cluster.local:{}", w.name, w.port))
+        .unwrap_or_else(|| {
+            "http://oasys-prometheus.oasys-observability.svc.cluster.local:9090/-/ready".to_string()
+        });
+
+    format!(
+        r#"apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: oasys-k6-{ns}-script
+  namespace: {ns}
+data:
+  loadtest.js: |
+    import http from 'k6/http';
+    import {{ check, sleep }} from 'k6';
+
+    export const options = {{
+      vus: 5,
+      duration: '30s',
+    }};
+
+    export default function () {{
+      const res = http.get('{target_url}');
+      check(res, {{ 'status < 500': (r) => r.status < 500 }});
+      sleep(0.5);
+    }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: oasys-k6-{ns}
+  namespace: {ns}
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 12345
+      containers:
+        - name: k6
+          image: oasys/k6:v2.4.0
+          imagePullPolicy: IfNotPresent
+          args: ["run", "--out", "experimental-prometheus-rw", "/scripts/loadtest.js"]
+          env:
+            - name: K6_PROMETHEUS_RW_SERVER_URL
+              value: http://oasys-prometheus.oasys-observability.svc.cluster.local:9090/api/v1/write
+            - name: K6_PROMETHEUS_RW_TREND_STATS
+              value: "p(95),p(99),avg,min,max"
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: oasys-k6-{ns}-script
+"#
+    )
 }
 
 #[cfg(test)]
@@ -314,11 +558,27 @@ workloads:
         assert!(bundle.output_dir.join("01-network.yaml").exists());
         assert!(bundle.output_dir.join("02-ca-bundle.yaml").exists());
         assert!(bundle.output_dir.join("03-tls-secret.yaml").exists());
-        assert!(bundle.output_dir.join("04-service-credentials.yaml").exists());
+        assert!(
+            bundle
+                .output_dir
+                .join("04-service-credentials.yaml")
+                .exists()
+        );
         assert!(bundle.output_dir.join("05-workloads.yaml").exists());
         assert!(bundle.output_dir.join("provision-postgres.sql").exists());
         assert!(bundle.output_dir.join("provision-redis.acl").exists());
         assert!(bundle.output_dir.join("coredns-rewrite.conf").exists());
+        assert!(bundle.output_dir.join("k6-loadtest.yaml").exists());
+
+        let wl_yaml = fs::read_to_string(bundle.output_dir.join("05-workloads.yaml")).unwrap();
+        assert!(wl_yaml.contains("prometheus.io/scrape: \"true\""));
+        assert!(wl_yaml.contains("profiles.grafana.com/cpu.scrape: \"true\""));
+        assert!(wl_yaml.contains("OTEL_EXPORTER_OTLP_ENDPOINT"));
+        assert!(wl_yaml.contains("PYROSCOPE_SERVER_ADDRESS"));
+        assert!(wl_yaml.contains("FARO_COLLECTOR_URL"));
+        assert!(wl_yaml.contains("MIMIR_URL"));
+        assert!(wl_yaml.contains("LOKI_URL"));
+        assert!(wl_yaml.contains("TEMPO_URL"));
 
         let coredns = fs::read_to_string(bundle.output_dir.join("coredns-rewrite.conf")).unwrap();
         assert!(coredns.contains("api.disblock.test api.disblock-dev.svc.cluster.local"));
@@ -331,10 +591,88 @@ workloads:
                 for doc in serde_yaml_ng::Deserializer::from_str(&raw) {
                     let val = serde_yaml_ng::Value::deserialize(doc)
                         .unwrap_or_else(|e| panic!("Invalid YAML in {}: {e}", file.display()));
-                    assert!(val.is_mapping(), "Expected K8s mapping in {}", file.display());
+                    assert!(
+                        val.is_mapping(),
+                        "Expected K8s mapping in {}",
+                        file.display()
+                    );
                 }
             }
         }
+
+        let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn renders_dapr_openfeature_and_messaging_wiring_for_workloads() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let paths = OasysPaths {
+            root: std::env::temp_dir().join(format!("oasys-render-messaging-{nanos}")),
+        };
+        let yaml = r#"
+version: v1
+project: disblock
+environment: dev
+domain:
+  host: disblock
+  tld: test
+  tls: false
+network:
+  mode: strict
+  egress: dns-only
+services:
+  nats:
+    enabled: true
+    subject_prefix: disblock.dev
+  kafka:
+    enabled: true
+  dapr:
+    enabled: true
+  openfeature:
+    enabled: true
+workloads:
+  - name: api
+    image: 127.0.0.1:5050/disblock/api:dev
+    port: 8080
+    routes:
+      - api.disblock.test
+"#;
+        let m: Manifest = serde_yaml_ng::from_str(yaml).unwrap();
+        let bundle = render_environment(&paths, &m, None).unwrap();
+
+        assert!(bundle.output_dir.join("06-dapr-components.yaml").exists());
+        assert!(
+            bundle
+                .output_dir
+                .join("06-openfeature-source.yaml")
+                .exists()
+        );
+
+        let workloads = fs::read_to_string(bundle.output_dir.join("05-workloads.yaml")).unwrap();
+        assert!(workloads.contains("dapr.io/enabled: \"true\""));
+        assert!(workloads.contains("dapr.io/app-id: \"disblock-api\""));
+        assert!(workloads.contains("openfeature.dev/enabled: \"true\""));
+        assert!(workloads.contains("openfeature.dev/featureflagsource: \"oasys-flags\""));
+
+        let dapr = fs::read_to_string(bundle.output_dir.join("06-dapr-components.yaml")).unwrap();
+        assert!(dapr.contains("type: pubsub.jetstream"));
+        assert!(dapr.contains("type: state.jetstream"));
+        assert!(dapr.contains("value: \"oasys-disblock-dev-kv\""));
+
+        let flags =
+            fs::read_to_string(bundle.output_dir.join("06-openfeature-source.yaml")).unwrap();
+        assert!(flags.contains("kind: FeatureFlagSource"));
+        assert!(flags.contains("source: oasys-platform/oasys-flags"));
+
+        let creds =
+            fs::read_to_string(bundle.output_dir.join("04-service-credentials.yaml")).unwrap();
+        assert!(creds.contains("NATS_URL"));
+        assert!(creds.contains("KAFKA_BOOTSTRAP_SERVERS"));
+        assert!(creds.contains("DAPR_HTTP_ENDPOINT"));
+        assert!(creds.contains("FLAGD_PORT"));
 
         let _ = fs::remove_dir_all(&paths.root);
     }

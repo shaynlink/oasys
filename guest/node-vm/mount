@@ -1,0 +1,14 @@
+#!/bin/sh
+# Le kubelet monte un tmpfs sous les volumes secret/projected/emptyDir{medium: Memory}. Ces
+# dossiers doivent rester sur le partage virtiofs /var/lib/kubelet pour être visibles depuis les
+# pod-vm (invariant I3, ADR-006) : ce montage précis est ignoré, tout le reste est délégué.
+target=""
+for arg in "$@"; do target="$arg"; done
+case " $* " in
+  *" -t tmpfs "*)
+    case "$target" in
+      /var/lib/kubelet/pods/*) exit 0 ;;
+    esac
+    ;;
+esac
+exec /bin/mount "$@"

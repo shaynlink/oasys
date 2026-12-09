@@ -1,0 +1,15 @@
+# Nœud oasys-cri : kubelet seul. Le runtime (oasys-cri) tourne sur l'hôte, joint par
+# /run/oasys/cri.sock (relais vsock d'oasys-vmd).
+FROM docker.io/library/alpine:3.22
+ARG K8S_VERSION=v1.36.7
+ARG CRICTL_VERSION=v1.36.0
+RUN apk add --no-cache ca-certificates curl util-linux iproute2 \
+ && curl -fsSL -o /usr/local/bin/kubelet "https://dl.k8s.io/${K8S_VERSION}/bin/linux/arm64/kubelet" \
+ && chmod 0755 /usr/local/bin/kubelet \
+ && curl -fsSL "https://github.com/kubernetes-sigs/cri-tools/releases/download/${CRICTL_VERSION}/crictl-${CRICTL_VERSION}-linux-arm64.tar.gz" \
+    | tar -xz -C /usr/local/bin crictl \
+ && printf 'runtime-endpoint: unix:///run/oasys/cri.sock\nimage-endpoint: unix:///run/oasys/cri.sock\n' > /etc/crictl.yaml
+COPY mount umount /usr/local/sbin/
+COPY start-kubelet.sh /usr/local/bin/start-kubelet.sh
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENTRYPOINT ["/usr/local/bin/start-kubelet.sh"]

@@ -1,0 +1,47 @@
+# Oasys OpenTelemetry Collector Contrib — Built from official OCB manifest
+# Source: https://github.com/open-telemetry/opentelemetry-collector-releases
+FROM golang:1.27-alpine AS builder
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk bash make git curl tar ca-certificates
+
+ARG OTEL_VERSION=v0.166.0
+ARG GOPROXY=https://proxy.golang.org,direct
+ARG GOSUMDB=sum.golang.org
+ENV GOPROXY=${GOPROXY} GOSUMDB=${GOSUMDB}
+
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    --mount=type=cache,id=oasys-gobuild,target=/root/.cache/go-build \
+    go install go.opentelemetry.io/collector/cmd/builder@${OTEL_VERSION}
+
+WORKDIR /src/otel-releases
+COPY . .
+
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    --mount=type=cache,id=oasys-gobuild,target=/root/.cache/go-build \
+    --mount=type=cache,id=oasys-otel-obi,target=/src/otel-releases/.local \
+    ./scripts/prepare-obi.sh otelcol-contrib && \
+    cd distributions/otelcol-contrib && \
+    /go/bin/builder --config=manifest.yaml && \
+    cp ./_build/otelcol-contrib /usr/bin/otelcol-contrib
+
+FROM alpine:3.24.4 AS final
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk ca-certificates tzdata
+
+RUN addgroup -S -g 10001 otel && \
+    adduser -S -u 10001 -G otel otel && \
+    mkdir -p /etc/otel && \
+    chown -R 10001:10001 /etc/otel
+
+COPY --from=builder /usr/bin/otelcol-contrib /usr/bin/otelcol-contrib
+
+USER 10001:10001
+EXPOSE 4317 4318 8888 8889 13133
+ENTRYPOINT ["/usr/bin/otelcol-contrib"]
+CMD ["--config=/etc/otel/config.yaml"]
+
+LABEL org.opencontainers.image.title="Oasys OpenTelemetry Collector Contrib" \
+      org.opencontainers.image.source="https://github.com/open-telemetry/opentelemetry-collector-releases" \
+      org.oasys.dev/managed="true"

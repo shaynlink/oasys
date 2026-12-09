@@ -1,12 +1,15 @@
-use crate::config::{normalize_tld, validate_dns_name, ConfigError};
+use crate::config::{ConfigError, normalize_tld, validate_dns_name};
 use crate::internal_db::{InternalDb, SPACE_DNS_RECORDS};
 use crate::state::OasysPaths;
-use anyhow::{bail, Context, Result};
+use crate::telemetry::{OasysMetrics, spawn_metrics_server};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DnsRecordDoc {
@@ -124,9 +127,7 @@ pub fn setup_macos_resolver(tld: &str, port: u16, dry_run: bool) -> Result<()> {
     }
 
     let resolver_path = format!("/etc/resolver/{clean_tld}");
-    let resolver_body = format!(
-        "# Managed by oasys\nnameserver 127.0.0.1\nport {port}\n"
-    );
+    let resolver_body = format!("# Managed by oasys\nnameserver 127.0.0.1\nport {port}\n");
 
     if dry_run {
         println!("# Fichier cible: {resolver_path}");
@@ -162,12 +163,16 @@ pub fn setup_macos_resolver(tld: &str, port: u16, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-/// Runs a lightweight, non-privileged RFC 1035 UDP DNS server backed by internal LiliaDB (`oasys.lilia`).
-pub fn serve_dns(paths: &OasysPaths, bind: &str, port: u16) -> Result<()> {
+/// Runs a lightweight, non-privileged RFC 1035 UDP DNS server backed by internal LiliaDB (`oasys.lilia`)
+/// and exposes Oasys Prometheus metrics on `--metrics-port`.
+pub fn serve_dns(paths: &OasysPaths, bind: &str, port: u16, metrics_port: u16) -> Result<()> {
     let db = InternalDb::open(paths)?;
+    let metrics = Arc::new(OasysMetrics::default());
+    spawn_metrics_server(paths.clone(), Arc::clone(&metrics), bind, metrics_port);
+
     let addr = format!("{bind}:{port}");
-    let socket = UdpSocket::bind(&addr)
-        .with_context(|| format!("Bind UDP impossible sur {addr}"))?;
+    let socket =
+        UdpSocket::bind(&addr).with_context(|| format!("Bind UDP impossible sur {addr}"))?;
     println!(
         "Oasys DNS en écoute sur {addr} (backend interne LiliaDB: {})",
         paths.lilia_db_file().display()
@@ -176,7 +181,17 @@ pub fn serve_dns(paths: &OasysPaths, bind: &str, port: u16) -> Result<()> {
     let mut buf = [0u8; 512];
     loop {
         let (len, peer) = socket.recv_from(&mut buf)?;
+        metrics.dns_queries_total.fetch_add(1, Ordering::Relaxed);
         if let Some(reply) = build_dns_response_with(&buf[..len], |q| resolve_ipv4_in_db(&db, q)) {
+            let rcode = reply[3] & 0x0F;
+            let ancount = u16::from_be_bytes([reply[6], reply[7]]);
+            if rcode == 3 {
+                metrics.dns_nxdomain_total.fetch_add(1, Ordering::Relaxed);
+            } else if ancount > 0 {
+                metrics.dns_hits_total.fetch_add(1, Ordering::Relaxed);
+            } else {
+                metrics.dns_nodata_total.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = socket.send_to(&reply, peer);
         }
     }

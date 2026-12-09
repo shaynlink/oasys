@@ -1,7 +1,5 @@
-use crate::config::{
-    EgressPolicy, InterNamespaceRule, Manifest, NetworkMode, TrafficDirection,
-};
-use anyhow::{bail, Context, Result};
+use crate::config::{EgressPolicy, InterNamespaceRule, Manifest, NetworkMode, TrafficDirection};
+use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
 use std::process::Command;
 
@@ -14,19 +12,23 @@ pub fn render_network_manifests(manifest: &Manifest) -> String {
         NetworkMode::Local => "local",
     };
 
-    let mut docs = Vec::new();
-    docs.push(render_namespace_yaml(&ns, &manifest.project, &manifest.environment, mode_label));
-    docs.push(render_k8s_network_policy(&ns, manifest));
-    docs.push(render_cilium_network_policy(&ns, manifest));
+    let docs = [
+        render_namespace_yaml(&ns, &manifest.project, &manifest.environment, mode_label),
+        render_k8s_network_policy(&ns, manifest),
+        render_cilium_network_policy(&ns, manifest),
+    ];
+
+    let mut body = docs.join("\n---\n");
 
     if let Some(local) = &manifest.network.local
         && local.enabled
         && !local.expose_ports.is_empty()
     {
-        docs.push(render_local_bridge_script(manifest));
+        body.push('\n');
+        body.push_str(&render_local_bridge_script(manifest));
     }
 
-    docs.join("\n---\n")
+    body
 }
 
 fn render_namespace_yaml(ns: &str, project: &str, env: &str, mode: &str) -> String {
@@ -44,54 +46,105 @@ metadata:
     )
 }
 
+fn upsert_egress_rule(
+    rules: &mut Vec<InterNamespaceRule>,
+    namespace: &str,
+    ports: impl IntoIterator<Item = u16>,
+) {
+    if let Some(existing) = rules.iter_mut().find(|r| r.namespace == namespace) {
+        for port in ports {
+            if !existing.ports.contains(&port) {
+                existing.ports.push(port);
+            }
+        }
+        return;
+    }
+    rules.push(InterNamespaceRule {
+        namespace: namespace.to_string(),
+        direction: TrafficDirection::Egress,
+        ports: ports.into_iter().collect(),
+    });
+}
+
 fn collect_egress_rules(manifest: &Manifest) -> Vec<InterNamespaceRule> {
     let mut rules: Vec<InterNamespaceRule> = manifest
         .network
         .inter_namespaces
         .iter()
-        .filter(|r| matches!(r.direction, TrafficDirection::Egress | TrafficDirection::Both))
+        .filter(|r| {
+            matches!(
+                r.direction,
+                TrafficDirection::Egress | TrafficDirection::Both
+            )
+        })
         .cloned()
         .collect();
 
-    // Automatically bind oasys-platform Postgres/Redis ports if enabled, avoiding duplicates.
+    // Automatically bind the shared platform services enabled in oasys.yaml.
     let mut platform_ports = BTreeSet::new();
-    if manifest.services.postgres.as_ref().is_some_and(|p| p.enabled) {
+    if manifest
+        .services
+        .postgres
+        .as_ref()
+        .is_some_and(|p| p.enabled)
+    {
         platform_ports.insert(5432);
     }
     if manifest.services.redis.as_ref().is_some_and(|r| r.enabled) {
         platform_ports.insert(6379);
     }
-
+    if manifest.services.nats.as_ref().is_some_and(|n| n.enabled) {
+        platform_ports.insert(4222);
+        platform_ports.insert(8222);
+    }
+    if manifest.services.kafka.as_ref().is_some_and(|k| k.enabled) {
+        platform_ports.insert(9092);
+    }
+    if manifest
+        .services
+        .openfeature
+        .as_ref()
+        .is_some_and(|f| f.enabled)
+    {
+        platform_ports.insert(8013);
+    }
     if !platform_ports.is_empty() {
-        if let Some(existing) = rules.iter_mut().find(|r| r.namespace == "oasys-platform") {
-            for p in platform_ports {
-                if !existing.ports.contains(&p) {
-                    existing.ports.push(p);
-                }
-            }
-        } else {
-            rules.push(InterNamespaceRule {
-                namespace: "oasys-platform".to_string(),
-                direction: TrafficDirection::Egress,
-                ports: platform_ports.into_iter().collect(),
-            });
-        }
+        upsert_egress_rule(&mut rules, "oasys-platform", platform_ports);
+    }
+
+    // Dapr sidecars talk to the control plane (sentry/placement) in `dapr-system`
+    // and to NATS JetStream for the Oasys pub/sub and state components.
+    if manifest.services.dapr.as_ref().is_some_and(|d| d.enabled) {
+        upsert_egress_rule(&mut rules, "dapr-system", [443, 50005]);
+        upsert_egress_rule(&mut rules, "oasys-platform", [4222]);
+    }
+
+    if manifest.network.egress != EgressPolicy::Deny {
+        upsert_egress_rule(
+            &mut rules,
+            "oasys-observability",
+            [3100u16, 3200, 4040, 4317, 4318, 8080, 9090, 12347],
+        );
     }
 
     rules
 }
 
 fn render_k8s_network_policy(ns: &str, manifest: &Manifest) -> String {
-    let mut ingress_blocks = vec![format!(
-        "    - from:\n        - namespaceSelector:\n            matchLabels:\n              kubernetes.io/metadata.name: {ns}"
-    )];
+    let mut ingress_blocks = vec![
+        format!(
+            "    - from:\n        - namespaceSelector:\n            matchLabels:\n              kubernetes.io/metadata.name: {ns}"
+        ),
+        "    - from:\n        - namespaceSelector:\n            matchLabels:\n              kubernetes.io/metadata.name: oasys-observability"
+            .to_string(),
+    ];
 
-    for rule in manifest
-        .network
-        .inter_namespaces
-        .iter()
-        .filter(|r| matches!(r.direction, TrafficDirection::Ingress | TrafficDirection::Both))
-    {
+    for rule in manifest.network.inter_namespaces.iter().filter(|r| {
+        matches!(
+            r.direction,
+            TrafficDirection::Ingress | TrafficDirection::Both
+        )
+    }) {
         let ports_yaml = render_k8s_ports(&rule.ports);
         ingress_blocks.push(format!(
             "    - from:\n        - namespaceSelector:\n            matchLabels:\n              kubernetes.io/metadata.name: {}\n      ports:\n{}",
@@ -154,11 +207,9 @@ spec:
 }
 
 fn render_cilium_network_policy(ns: &str, manifest: &Manifest) -> String {
-    let mut egress_rules = vec![
-        format!(
-            "    - toEndpoints:\n        - matchLabels:\n            io.kubernetes.pod.namespace: {ns}"
-        ),
-    ];
+    let mut egress_rules = vec![format!(
+        "    - toEndpoints:\n        - matchLabels:\n            io.kubernetes.pod.namespace: {ns}"
+    )];
 
     if manifest.network.egress != EgressPolicy::Deny {
         egress_rules.push(
@@ -175,31 +226,48 @@ fn render_cilium_network_policy(ns: &str, manifest: &Manifest) -> String {
         ));
     }
 
+    // Dapr and flagd sidecars need the Kubernetes API to watch CRDs/configuration.
+    let needs_kube_api = manifest.services.dapr.as_ref().is_some_and(|d| d.enabled)
+        || manifest
+            .services
+            .openfeature
+            .as_ref()
+            .is_some_and(|f| f.enabled);
+    if needs_kube_api {
+        egress_rules.push(
+            "    - toEntities:\n        - kube-apiserver\n      toPorts:\n        - ports:\n            - port: \"443\"\n              protocol: TCP"
+                .to_string(),
+        );
+    }
+
     if manifest.network.egress == EgressPolicy::AllowAll
         && manifest.network.mode != NetworkMode::Strict
     {
         egress_rules.push("    - toEntities:\n        - world".to_string());
     }
 
-    let mut ingress_rules = vec![format!(
-        "    - fromEndpoints:\n        - matchLabels:\n            io.kubernetes.pod.namespace: {ns}"
-    )];
+    let mut ingress_rules = vec![
+        format!(
+            "    - fromEndpoints:\n        - matchLabels:\n            io.kubernetes.pod.namespace: {ns}"
+        ),
+        "    - fromEndpoints:\n        - matchLabels:\n            io.kubernetes.pod.namespace: oasys-observability"
+            .to_string(),
+    ];
     if manifest
         .network
         .local
         .as_ref()
         .is_some_and(|l| l.enabled && !l.expose_ports.is_empty())
     {
-        ingress_rules.push(
-            "    - fromEntities:\n        - host\n        - remote-node".to_string(),
-        );
+        ingress_rules
+            .push("    - fromEntities:\n        - host\n        - remote-node".to_string());
     }
-    for rule in manifest
-        .network
-        .inter_namespaces
-        .iter()
-        .filter(|r| matches!(r.direction, TrafficDirection::Ingress | TrafficDirection::Both))
-    {
+    for rule in manifest.network.inter_namespaces.iter().filter(|r| {
+        matches!(
+            r.direction,
+            TrafficDirection::Ingress | TrafficDirection::Both
+        )
+    }) {
         ingress_rules.push(format!(
             "    - fromEndpoints:\n        - matchLabels:\n            io.kubernetes.pod.namespace: {}\n      toPorts:\n        - ports:\n{}",
             rule.namespace,
@@ -342,5 +410,59 @@ services:
         assert!(out.contains("port: 6379"));
         assert!(out.contains("127.0.0.1:8443"));
         assert!(!out.contains("toEntities:\n        - world"));
+    }
+
+    #[test]
+    fn opens_egress_to_messaging_dapr_and_feature_flags() {
+        let yaml = r#"
+version: v1
+project: disblock
+environment: dev
+domain:
+  host: disblock
+  tld: oasys
+network:
+  mode: strict
+  egress: dns-only
+services:
+  nats:
+    enabled: true
+  kafka:
+    enabled: true
+  dapr:
+    enabled: true
+  openfeature:
+    enabled: true
+"#;
+        let m: Manifest = serde_yaml_ng::from_str(yaml).unwrap();
+        let out = render_network_manifests(&m);
+        assert!(out.contains("port: 4222"));
+        assert!(out.contains("port: 9092"));
+        assert!(out.contains("port: 8013"));
+        assert!(out.contains("io.kubernetes.pod.namespace: dapr-system"));
+        assert!(out.contains("port: \"50005\""));
+        assert!(out.contains("- kube-apiserver"));
+    }
+
+    #[test]
+    fn dapr_implies_nats_egress_even_without_explicit_nats_service() {
+        let yaml = r#"
+version: v1
+project: disblock
+environment: dev
+domain:
+  host: disblock
+  tld: oasys
+network:
+  mode: strict
+  egress: dns-only
+services:
+  dapr:
+    enabled: true
+"#;
+        let m: Manifest = serde_yaml_ng::from_str(yaml).unwrap();
+        let out = render_network_manifests(&m);
+        assert!(out.contains("io.kubernetes.pod.namespace: oasys-platform"));
+        assert!(out.contains("port: 4222"));
     }
 }

@@ -11,23 +11,31 @@ pub enum ConfigError {
     #[error("Version de manifeste non supportée '{0}' (attendu: 'v1')")]
     UnsupportedVersion(String),
 
-    #[error("Identifiant invalide pour {field} ('{value}'): doit respecter [a-z][a-z0-9-]{{1,{max_len}}}")]
+    #[error(
+        "Identifiant invalide pour {field} ('{value}'): doit respecter [a-z][a-z0-9-]{{1,{max_len}}}"
+    )]
     InvalidIdentifier {
         field: &'static str,
         value: String,
         max_len: usize,
     },
 
-    #[error("Le TLD '.local' est interdit sur macOS (conflit mDNS/Bonjour) — utilise un TLD dédié comme 'oasys' ou 'test'")]
+    #[error(
+        "Le TLD '.local' est interdit sur macOS (conflit mDNS/Bonjour) — utilise un TLD dédié comme 'oasys' ou 'test'"
+    )]
     ForbiddenLocalTld,
 
-    #[error("Le domaine '{0}' utilise '.local' qui est interdit sur macOS — utilise '.oasys' ou '.test'")]
+    #[error(
+        "Le domaine '{0}' utilise '.local' qui est interdit sur macOS — utilise '.oasys' ou '.test'"
+    )]
     ForbiddenLocalDomain(String),
 
     #[error("Nom DNS invalide: '{0}'")]
     InvalidDnsName(String),
 
-    #[error("Port hôte invalide ({0}) pour '{1}': apple/container interdit les ports < 1024 sans privilèges root")]
+    #[error(
+        "Port hôte invalide ({0}) pour '{1}': apple/container interdit les ports < 1024 sans privilèges root"
+    )]
     PrivilegedHostPort(u16, String),
 
     #[error("Port hôte dupliqué dans network.local.expose_ports: {0}")]
@@ -41,6 +49,9 @@ pub enum ConfigError {
 
     #[error("Le workload '{0}' doit avoir une image non vide et un port > 0")]
     InvalidWorkload(String),
+
+    #[error("Préfixe invalide pour {field} ('{value}'): autorisé [a-z0-9][a-z0-9._-]{{0,99}}")]
+    InvalidPrefix { field: &'static str, value: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -134,6 +145,14 @@ pub struct ServicesConfig {
     pub postgres: Option<PostgresServiceConfig>,
     #[serde(default)]
     pub redis: Option<RedisServiceConfig>,
+    #[serde(default)]
+    pub nats: Option<NatsServiceConfig>,
+    #[serde(default)]
+    pub kafka: Option<KafkaServiceConfig>,
+    #[serde(default)]
+    pub dapr: Option<ToggleServiceConfig>,
+    #[serde(default)]
+    pub openfeature: Option<ToggleServiceConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -154,6 +173,30 @@ pub struct RedisServiceConfig {
     pub read_only: bool,
     #[serde(default)]
     pub allow_keys_command: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NatsServiceConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Préfixe de sujets NATS (défaut: `<project>.<environment>`).
+    #[serde(default)]
+    pub subject_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KafkaServiceConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Préfixe de topics Kafka (défaut: `<project>.<environment>`).
+    #[serde(default)]
+    pub topic_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ToggleServiceConfig {
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -296,6 +339,23 @@ impl Manifest {
             }
         }
 
+        if let Some(prefix) = self
+            .services
+            .nats
+            .as_ref()
+            .and_then(|n| n.subject_prefix.as_deref())
+        {
+            validate_prefix("services.nats.subject_prefix", prefix)?;
+        }
+        if let Some(prefix) = self
+            .services
+            .kafka
+            .as_ref()
+            .and_then(|k| k.topic_prefix.as_deref())
+        {
+            validate_prefix("services.kafka.topic_prefix", prefix)?;
+        }
+
         let mut workload_names = HashSet::new();
         for w in &self.workloads {
             if w.name.trim().is_empty() || w.image.trim().is_empty() || w.port == 0 {
@@ -337,6 +397,25 @@ pub fn validate_dns_name(name: &str) -> std::result::Result<(), ConfigError> {
         if !valid_chars || label.starts_with('-') || label.ends_with('-') {
             return Err(ConfigError::InvalidDnsName(name.to_string()));
         }
+    }
+    Ok(())
+}
+
+fn validate_prefix(field: &'static str, value: &str) -> std::result::Result<(), ConfigError> {
+    let valid = !value.is_empty()
+        && value.len() <= 100
+        && value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
+    if !valid {
+        return Err(ConfigError::InvalidPrefix {
+            field,
+            value: value.to_string(),
+        });
     }
     Ok(())
 }
@@ -396,6 +475,16 @@ services:
     enabled: true
     read_only: false
     allow_keys_command: false
+  nats:
+    enabled: false
+    # subject_prefix: {project}.{{env}}
+  kafka:
+    enabled: false
+    # topic_prefix: {project}.{{env}}
+  dapr:
+    enabled: false
+  openfeature:
+    enabled: false
 
 cache:
   oci_registry: true

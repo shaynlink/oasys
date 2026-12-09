@@ -1,5 +1,6 @@
 use crate::config::Manifest;
-use crate::internal_db::{InternalDb, SPACE_PLATFORM_META, SPACE_SERVICE_BINDINGS};
+use crate::internal_db::{InternalDb, SPACE_SERVICE_BINDINGS};
+use crate::platform_shared::{POSTGRES_HOST, VALKEY_HOST, ensure_postgres_admin_password};
 use crate::state::OasysPaths;
 use anyhow::Result;
 use rand::Rng;
@@ -9,8 +10,18 @@ use serde::{Deserialize, Serialize};
 pub struct ProjectServiceCredentials {
     pub namespace: String,
     pub platform_postgres_admin_password: String,
+    #[serde(default)]
     pub postgres: Option<PostgresBinding>,
+    #[serde(default)]
     pub redis: Option<RedisBinding>,
+    #[serde(default)]
+    pub nats: Option<NatsBinding>,
+    #[serde(default)]
+    pub kafka: Option<KafkaBinding>,
+    #[serde(default)]
+    pub dapr: Option<DaprBinding>,
+    #[serde(default)]
+    pub openfeature: Option<OpenFeatureBinding>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,8 +47,31 @@ pub struct RedisBinding {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PlatformAdminMeta {
-    password: String,
+pub struct NatsBinding {
+    pub host: String,
+    pub port: u16,
+    pub subject_prefix: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KafkaBinding {
+    pub bootstrap_servers: String,
+    pub topic_prefix: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaprBinding {
+    pub http_port: u16,
+    pub grpc_port: u16,
+    pub pubsub_component: String,
+    pub state_component: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenFeatureBinding {
+    pub host: String,
+    pub port: u16,
+    pub source: String,
 }
 
 /// Ensures deterministic per-project/env credentials exist in internal LiliaDB (`oasys.lilia`).
@@ -49,20 +83,7 @@ pub fn ensure_service_credentials(
     let ns = manifest.namespace();
     let slug = format!("{}_{}", manifest.project, manifest.environment).replace('-', "_");
 
-    let admin_password = match db.get_json::<PlatformAdminMeta>(SPACE_PLATFORM_META, "postgres_admin")? {
-        Some(meta) => meta.password,
-        None => {
-            let pass = random_secret(32);
-            db.put_json(
-                SPACE_PLATFORM_META,
-                "postgres_admin",
-                &PlatformAdminMeta {
-                    password: pass.clone(),
-                },
-            )?;
-            pass
-        }
-    };
+    let admin_password = ensure_postgres_admin_password(&db)?;
 
     let existing = db.get_json::<ProjectServiceCredentials>(SPACE_SERVICE_BINDINGS, &ns)?;
 
@@ -78,7 +99,7 @@ pub fn ensure_service_credentials(
                 .map(|p| p.password.clone())
                 .unwrap_or_else(|| random_secret(28));
             PostgresBinding {
-                host: "oasys-postgres.oasys-platform.svc.cluster.local".into(),
+                host: POSTGRES_HOST.into(),
                 port: 5432,
                 database: format!("db_{slug}"),
                 username: format!("u_{slug}"),
@@ -100,7 +121,7 @@ pub fn ensure_service_credentials(
                 .map(|r| r.password.clone())
                 .unwrap_or_else(|| random_secret(28));
             RedisBinding {
-                host: "oasys-valkey.oasys-platform.svc.cluster.local".into(),
+                host: VALKEY_HOST.into(),
                 port: 6379,
                 username: format!("u_{slug}"),
                 password,
@@ -110,11 +131,66 @@ pub fn ensure_service_credentials(
             }
         });
 
+    let nats = manifest
+        .services
+        .nats
+        .as_ref()
+        .filter(|c| c.enabled)
+        .map(|cfg| NatsBinding {
+            host: "oasys-nats.oasys-platform.svc.cluster.local".into(),
+            port: 4222,
+            subject_prefix: cfg
+                .subject_prefix
+                .clone()
+                .unwrap_or_else(|| format!("{}.{}", manifest.project, manifest.environment)),
+        });
+
+    let kafka = manifest
+        .services
+        .kafka
+        .as_ref()
+        .filter(|c| c.enabled)
+        .map(|cfg| KafkaBinding {
+            bootstrap_servers: "oasys-kafka-kafka-bootstrap.oasys-platform.svc.cluster.local:9092"
+                .into(),
+            topic_prefix: cfg
+                .topic_prefix
+                .clone()
+                .unwrap_or_else(|| format!("{}.{}", manifest.project, manifest.environment)),
+        });
+
+    let dapr = manifest
+        .services
+        .dapr
+        .as_ref()
+        .filter(|c| c.enabled)
+        .map(|_| DaprBinding {
+            http_port: 3500,
+            grpc_port: 50001,
+            pubsub_component: "oasys-jetstream".into(),
+            state_component: "oasys-jetstream-kv".into(),
+        });
+
+    let openfeature = manifest
+        .services
+        .openfeature
+        .as_ref()
+        .filter(|c| c.enabled)
+        .map(|_| OpenFeatureBinding {
+            host: "oasys-flagd.oasys-platform.svc.cluster.local".into(),
+            port: 8013,
+            source: "oasys-flags".into(),
+        });
+
     let creds = ProjectServiceCredentials {
         namespace: ns.clone(),
         platform_postgres_admin_password: admin_password,
         postgres: pg,
         redis,
+        nats,
+        kafka,
+        dapr,
+        openfeature,
     };
 
     db.put_json(SPACE_SERVICE_BINDINGS, &ns, &creds)?;
@@ -128,14 +204,23 @@ pub fn render_postgres_provisioning_sql(pg: &PostgresBinding) -> String {
         format!("-- Provisioning PostgreSQL strict pour {}", pg.database),
         format!(
             "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{}') THEN CREATE ROLE {} WITH LOGIN PASSWORD '{}' CONNECTION LIMIT {}; ELSE ALTER ROLE {} WITH PASSWORD '{}' CONNECTION LIMIT {}; END IF; END $$;",
-            pg.username, pg.username, pg.password, pg.connection_limit, pg.username, pg.password, pg.connection_limit
+            pg.username,
+            pg.username,
+            pg.password,
+            pg.connection_limit,
+            pg.username,
+            pg.password,
+            pg.connection_limit
         ),
         format!(
             "SELECT 'CREATE DATABASE {} OWNER {}' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '{}')\\gexec",
             pg.database, pg.username, pg.database
         ),
         format!("REVOKE ALL ON DATABASE {} FROM PUBLIC;", pg.database),
-        format!("GRANT ALL PRIVILEGES ON DATABASE {} TO {};", pg.database, pg.username),
+        format!(
+            "GRANT ALL PRIVILEGES ON DATABASE {} TO {};",
+            pg.database, pg.username
+        ),
         format!("\\c {}", pg.database),
         "REVOKE ALL ON SCHEMA public FROM PUBLIC;".to_string(),
         format!("GRANT USAGE, CREATE ON SCHEMA public TO {};", pg.username),
@@ -161,7 +246,11 @@ pub fn render_redis_acl(redis: &RedisBinding) -> String {
     } else {
         "+@all -@dangerous -@admin"
     };
-    let keys_rule = if redis.allow_keys_command { "" } else { " -keys" };
+    let keys_rule = if redis.allow_keys_command {
+        ""
+    } else {
+        " -keys"
+    };
     format!(
         "ACL SETUSER {} reset on >{} ~{} {}{}\nACL SAVE",
         redis.username, redis.password, redis.key_prefix, perms, keys_rule
@@ -170,7 +259,13 @@ pub fn render_redis_acl(redis: &RedisBinding) -> String {
 
 /// Renders a Kubernetes Secret YAML holding `DATABASE_URL` and `REDIS_URL`.
 pub fn render_k8s_credentials_secret(creds: &ProjectServiceCredentials) -> Option<String> {
-    if creds.postgres.is_none() && creds.redis.is_none() {
+    if creds.postgres.is_none()
+        && creds.redis.is_none()
+        && creds.nats.is_none()
+        && creds.kafka.is_none()
+        && creds.dapr.is_none()
+        && creds.openfeature.is_none()
+    {
         return None;
     }
     let mut entries = Vec::new();
@@ -185,7 +280,41 @@ pub fn render_k8s_credentials_secret(creds: &ProjectServiceCredentials) -> Optio
             "  REDIS_URL: \"redis://{}:{}@{}:{}/0\"",
             r.username, r.password, r.host, r.port
         ));
-        entries.push(format!("  REDIS_KEY_PREFIX: \"{}\"", r.key_prefix.trim_end_matches('*')));
+        entries.push(format!(
+            "  REDIS_KEY_PREFIX: \"{}\"",
+            r.key_prefix.trim_end_matches('*')
+        ));
+    }
+    if let Some(n) = &creds.nats {
+        entries.push(format!("  NATS_URL: \"nats://{}:{}\"", n.host, n.port));
+        entries.push(format!("  NATS_SUBJECT_PREFIX: \"{}\"", n.subject_prefix));
+    }
+    if let Some(k) = &creds.kafka {
+        entries.push(format!(
+            "  KAFKA_BOOTSTRAP_SERVERS: \"{}\"",
+            k.bootstrap_servers
+        ));
+        entries.push(format!("  KAFKA_TOPIC_PREFIX: \"{}\"", k.topic_prefix));
+    }
+    if let Some(d) = &creds.dapr {
+        entries.push(format!(
+            "  DAPR_HTTP_ENDPOINT: \"http://127.0.0.1:{}\"",
+            d.http_port
+        ));
+        entries.push(format!(
+            "  DAPR_GRPC_ENDPOINT: \"http://127.0.0.1:{}\"",
+            d.grpc_port
+        ));
+        entries.push(format!(
+            "  DAPR_PUBSUB_COMPONENT: \"{}\"",
+            d.pubsub_component
+        ));
+        entries.push(format!("  DAPR_STATE_STORE: \"{}\"", d.state_component));
+    }
+    if let Some(f) = &creds.openfeature {
+        entries.push("  FLAGD_HOST: \"127.0.0.1\"".to_string());
+        entries.push("  FLAGD_PORT: \"8013\"".to_string());
+        entries.push(format!("  OPENFEATURE_FLAG_SOURCE: \"{}\"", f.source));
     }
 
     Some(format!(
@@ -203,12 +332,30 @@ stringData:
 }
 
 /// Renders `.env.oasys` for local macOS native runs (mapping service ports to `127.0.0.1`).
-pub fn render_local_env_file(paths: &OasysPaths, creds: &ProjectServiceCredentials) -> String {
+pub fn render_local_env_file(
+    paths: &OasysPaths,
+    manifest: &Manifest,
+    creds: &ProjectServiceCredentials,
+) -> String {
+    let tld = manifest.domain.tld.trim_start_matches('.');
     let mut lines = vec![
         format!("# Généré par oasys pour {}", creds.namespace),
         format!("SSL_CERT_FILE={}", paths.root_ca_cert().display()),
         format!("NODE_EXTRA_CA_CERTS={}", paths.root_ca_cert().display()),
         format!("REQUESTS_CA_BUNDLE={}", paths.root_ca_cert().display()),
+        format!("OTEL_SERVICE_NAME={}", manifest.project),
+        format!(
+            "OTEL_RESOURCE_ATTRIBUTES=deployment.environment={},oasys.project={}",
+            manifest.environment, manifest.project
+        ),
+        format!("OTEL_EXPORTER_OTLP_ENDPOINT=https://otel.{tld}"),
+        format!("PYROSCOPE_SERVER_ADDRESS=https://pyroscope.{tld}"),
+        format!("FARO_COLLECTOR_URL=https://faro-collect.{tld}/collect"),
+        format!("FARO_SDK_URL=https://faro.{tld}/"),
+        format!("PROMETHEUS_REMOTE_WRITE_URL=https://prometheus.{tld}/api/v1/write"),
+        format!("MIMIR_URL=https://mimir.{tld}/prometheus"),
+        format!("LOKI_URL=https://loki.{tld}"),
+        format!("TEMPO_URL=https://tempo.{tld}"),
     ];
     if let Some(pg) = &creds.postgres {
         lines.push(format!(
@@ -226,109 +373,35 @@ pub fn render_local_env_file(paths: &OasysPaths, creds: &ProjectServiceCredentia
             r.key_prefix.trim_end_matches('*')
         ));
     }
+    if let Some(n) = &creds.nats {
+        lines.push(format!("NATS_URL=nats://127.0.0.1:{}", n.port));
+        lines.push(format!("NATS_SUBJECT_PREFIX={}", n.subject_prefix));
+    }
+    if let Some(k) = &creds.kafka {
+        lines.push("KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:9092".to_string());
+        lines.push(format!("KAFKA_TOPIC_PREFIX={}", k.topic_prefix));
+    }
+    if let Some(d) = &creds.dapr {
+        lines.push(format!(
+            "DAPR_HTTP_ENDPOINT=http://127.0.0.1:{}",
+            d.http_port
+        ));
+        lines.push(format!(
+            "DAPR_GRPC_ENDPOINT=http://127.0.0.1:{}",
+            d.grpc_port
+        ));
+        lines.push(format!("DAPR_PUBSUB_COMPONENT={}", d.pubsub_component));
+        lines.push(format!("DAPR_STATE_STORE={}", d.state_component));
+    }
+    if let Some(f) = &creds.openfeature {
+        lines.push("FLAGD_HOST=127.0.0.1".to_string());
+        lines.push(format!("FLAGD_PORT={}", f.port));
+        lines.push(format!("OPENFEATURE_FLAG_SOURCE={}", f.source));
+    }
     lines.join("\n") + "\n"
 }
 
-/// Renders shared platform Kubernetes manifests (`oasys-platform` Postgres + Valkey).
-pub fn render_shared_platform_manifests(postgres_admin_password: &str) -> String {
-    format!(
-        r#"apiVersion: v1
-kind: Namespace
-metadata:
-  name: oasys-platform
-  labels:
-    kubernetes.io/metadata.name: oasys-platform
-    oasys.dev/managed: "true"
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: oasys-platform-admin
-  namespace: oasys-platform
-type: Opaque
-stringData:
-  postgres-admin-password: "{postgres_admin_password}"
----
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: oasys-postgres
-  namespace: oasys-platform
-spec:
-  serviceName: oasys-postgres
-  replicas: 1
-  selector:
-    matchLabels:
-      app: oasys-postgres
-  template:
-    metadata:
-      labels:
-        app: oasys-postgres
-    spec:
-      containers:
-        - name: postgres
-          image: postgres:17-alpine
-          ports:
-            - containerPort: 5432
-          env:
-            - name: POSTGRES_USER
-              value: oasys_admin
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: oasys-platform-admin
-                  key: postgres-admin-password
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: oasys-postgres
-  namespace: oasys-platform
-spec:
-  selector:
-    app: oasys-postgres
-  ports:
-    - port: 5432
-      targetPort: 5432
----
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: oasys-valkey
-  namespace: oasys-platform
-spec:
-  serviceName: oasys-valkey
-  replicas: 1
-  selector:
-    matchLabels:
-      app: oasys-valkey
-  template:
-    metadata:
-      labels:
-        app: oasys-valkey
-    spec:
-      containers:
-        - name: valkey
-          image: valkey/valkey:8-alpine
-          args: ["--appendonly", "yes"]
-          ports:
-            - containerPort: 6379
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: oasys-valkey
-  namespace: oasys-platform
-spec:
-  selector:
-    app: oasys-valkey
-  ports:
-    - port: 6379
-      targetPort: 6379"#
-    )
-}
-
-fn random_secret(len: usize) -> String {
+pub(crate) fn random_secret(len: usize) -> String {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut rng = rand::rng();
     (0..len)
@@ -387,6 +460,57 @@ services:
         let acl = render_redis_acl(creds.redis.as_ref().unwrap());
         assert!(acl.contains("~disblock:dev:*"));
         assert!(acl.contains("-@dangerous -@admin -keys"));
+
+        let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn generates_messaging_and_feature_flag_bindings() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let paths = OasysPaths {
+            root: std::env::temp_dir().join(format!("oasys-svc-messaging-{nanos}")),
+        };
+        let yaml = r#"
+version: v1
+project: disblock
+environment: dev
+domain:
+  host: disblock
+  tld: oasys
+network:
+  mode: strict
+services:
+  nats:
+    enabled: true
+    subject_prefix: disblock.dev
+  kafka:
+    enabled: true
+  dapr:
+    enabled: true
+  openfeature:
+    enabled: true
+"#;
+        let m: Manifest = serde_yaml_ng::from_str(yaml).unwrap();
+        let creds = ensure_service_credentials(&paths, &m).unwrap();
+        assert_eq!(creds.nats.as_ref().unwrap().subject_prefix, "disblock.dev");
+        assert_eq!(creds.kafka.as_ref().unwrap().topic_prefix, "disblock.dev");
+        assert_eq!(creds.dapr.as_ref().unwrap().http_port, 3500);
+        assert_eq!(creds.openfeature.as_ref().unwrap().port, 8013);
+
+        let secret = render_k8s_credentials_secret(&creds).unwrap();
+        assert!(secret.contains("NATS_URL"));
+        assert!(secret.contains("KAFKA_BOOTSTRAP_SERVERS"));
+        assert!(secret.contains("DAPR_HTTP_ENDPOINT"));
+        assert!(secret.contains("FLAGD_PORT"));
+
+        let env = render_local_env_file(&paths, &m, &creds);
+        assert!(env.contains("NATS_URL=nats://127.0.0.1:4222"));
+        assert!(env.contains("KAFKA_TOPIC_PREFIX=disblock.dev"));
+        assert!(env.contains("DAPR_GRPC_ENDPOINT=http://127.0.0.1:50001"));
+        assert!(env.contains("OPENFEATURE_FLAG_SOURCE=oasys-flags"));
 
         let _ = fs::remove_dir_all(&paths.root);
     }

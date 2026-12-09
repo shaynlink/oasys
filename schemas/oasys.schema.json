@@ -121,6 +121,44 @@
             "read_only": { "type": "boolean", "default": false },
             "allow_keys_command": { "type": "boolean", "default": false }
           }
+        },
+        "nats": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "subject_prefix": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,99}$",
+              "description": "Préfixe des sujets NATS (défaut: <project>.<environment>)"
+            }
+          }
+        },
+        "kafka": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "topic_prefix": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,99}$",
+              "description": "Préfixe des topics Kafka (défaut: <project>.<environment>)"
+            }
+          }
+        },
+        "dapr": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false }
+          }
+        },
+        "openfeature": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false }
+          }
         }
       }
     },

@@ -1,0 +1,587 @@
+//! `oasys cri up/down/status` : cluster Kubernetes où chaque pod est une micro-VM Apple.
+//! Ordre de démarrage : oasys-vmd → VM control plane → manifestes → oasys-cri + oasys-csi → VM nœud.
+
+use crate::cri_infra::{
+    CriLayout, DAEMONS, Infra, InfraProcess, InfraVm, daemon_pid, find_binary, host_resources,
+    start_daemon, stop_daemon,
+};
+use crate::cri_pki::{ClusterIdentity, copy_pki_files, ensure_pki, kubeconfig};
+use crate::kube_client::OasysKubeClient;
+use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
+use anyhow::{Context, Result, bail};
+use k8s_openapi::api::core::v1::{Node, Pod};
+use kube::Api;
+use kube::api::ListParams;
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+pub const POD_SUBNET: &str = "10.244.0.0/16";
+pub const KUBERNETES_SERVICE_IP: Ipv4Addr = Ipv4Addr::new(10, 96, 0, 1);
+pub const CLUSTER_DNS: &str = "10.96.0.10";
+pub const NODE_NAME: &str = "oasys-node";
+pub const CONTROL_PLANE_VM: &str = "oasys-cp";
+pub const NODE_VM: &str = "oasys-node";
+const SNAPSHOT_CRDS: [&str; 3] = [
+    "https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/v8.4.0/client/config/crd/snapshot.storage.k8s.io_volumesnapshotclasses.yaml",
+    "https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/v8.4.0/client/config/crd/snapshot.storage.k8s.io_volumesnapshotcontents.yaml",
+    "https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/v8.4.0/client/config/crd/snapshot.storage.k8s.io_volumesnapshots.yaml",
+];
+const KUBELET_CONFIG: &str = include_str!("../guest/node-vm/kubelet-config.yaml");
+const RUNTIME_CLASS: &str = include_str!("../guest/cp-vm/manifests/runtimeclass.yaml");
+const COREDNS: &str = include_str!("../guest/cp-vm/manifests/coredns.yaml");
+const STORAGE: &str = include_str!("../guest/cp-vm/manifests/storage.yaml");
+/// Ports vsock des relais de la node-vm (CRI, CSI, enregistrement du plugin CSI).
+const RELAY_PORTS: [u32; 3] = [0x4f41, 0x4f42, 0x4f43];
+
+#[derive(Debug, Clone)]
+pub struct UpOptions {
+    /// Registre local où `guest/build-images.sh` a poussé les images invitées.
+    pub registry: String,
+    pub k8s_version: String,
+    /// Base kine externe (ex. Postgres plateforme) ; SQLite sur le disque de la VM sinon.
+    pub kine_endpoint: Option<String>,
+    pub vmd_bin: Option<PathBuf>,
+    pub cri_bin: Option<PathBuf>,
+    pub csi_bin: Option<PathBuf>,
+}
+
+struct Network {
+    subnet: ipnet::Ipv4Net,
+    gateway: Ipv4Addr,
+    control_plane: Ipv4Addr,
+    node: Ipv4Addr,
+}
+
+fn network() -> Result<Network> {
+    let subnet: ipnet::Ipv4Net = POD_SUBNET.parse()?;
+    let gateway = subnet.hosts().next().context("pod CIDR vide")?;
+    let infra = oasys_net::infra_addresses(subnet);
+    Ok(Network {
+        subnet,
+        gateway,
+        control_plane: infra.control_plane,
+        node: infra.node,
+    })
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("runtime Tokio")
+}
+
+/// Écrit PKI, kubeconfigs et configurations partagées avec les VM.
+fn write_cluster_files(layout: &CriLayout, net: &Network) -> Result<()> {
+    let pki = layout.dir("pki");
+    ensure_pki(
+        &pki,
+        &ClusterIdentity {
+            control_plane_ip: net.control_plane,
+            node_ip: net.node,
+            kubernetes_service_ip: KUBERNETES_SERVICE_IP,
+            node_name: NODE_NAME.into(),
+        },
+    )?;
+    let cp = layout.dir("cp");
+    copy_pki_files(
+        &pki,
+        &cp.join("pki"),
+        &[
+            "ca.crt",
+            "ca.key",
+            "apiserver.crt",
+            "apiserver.key",
+            "apiserver-kubelet-client.crt",
+            "apiserver-kubelet-client.key",
+            "sa.key",
+            "sa.pub",
+        ],
+    )?;
+    write_file_ensuring_parent(
+        &cp.join("advertise-address"),
+        &net.control_plane.to_string(),
+    )?;
+    let local = "https://127.0.0.1:6443";
+    write_secret_file(
+        &cp.join("controller-manager.kubeconfig"),
+        &kubeconfig(&pki, "controller-manager", local)?,
+    )?;
+    write_secret_file(
+        &cp.join("scheduler.kubeconfig"),
+        &kubeconfig(&pki, "scheduler", local)?,
+    )?;
+
+    let server = format!("https://{}:6443", net.control_plane);
+    let node = layout.dir("node");
+    copy_pki_files(
+        &pki,
+        &node.join("pki"),
+        &["ca.crt", "kubelet-server.crt", "kubelet-server.key"],
+    )?;
+    write_secret_file(
+        &node.join("kubelet.kubeconfig"),
+        &kubeconfig(&pki, "kubelet", &server)?,
+    )?;
+    write_file_ensuring_parent(
+        &node.join("kubelet-config.yaml"),
+        &KUBELET_CONFIG.replace("{{CLUSTER_DNS}}", CLUSTER_DNS),
+    )?;
+    write_file_ensuring_parent(&node.join("node-ip"), &net.node.to_string())?;
+    write_secret_file(&layout.kubeconfig(), &kubeconfig(&pki, "admin", &server)?)?;
+    Ok(())
+}
+
+fn control_plane_vm(layout: &CriLayout, net: &Network, options: &UpOptions) -> InfraVm {
+    let mut env =
+        vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string()];
+    if let Some(endpoint) = &options.kine_endpoint {
+        env.push(format!("KINE_ENDPOINT={endpoint}"));
+    }
+    InfraVm {
+        id: CONTROL_PLANE_VM.into(),
+        image: format!("{}/oasys/cp-vm:{}", options.registry, options.k8s_version),
+        cpus: 2,
+        memory_mib: 1536,
+        ip: net.control_plane,
+        prefix_len: net.subnet.prefix_len(),
+        gateway: net.gateway,
+        shares: vec![(layout.dir("cp"), "/var/lib/oasys/cp".into(), true)],
+        relays: vec![],
+        process: InfraProcess {
+            args: vec!["/usr/local/bin/cp-start.sh".into()],
+            env,
+            mounts: vec![("/var/lib/oasys/cp".into(), "/var/lib/oasys/cp".into(), true)],
+            capabilities: vec![],
+        },
+    }
+}
+
+fn node_vm(layout: &CriLayout, net: &Network, options: &UpOptions) -> Result<InfraVm> {
+    let (cpus, memory_mib) = host_resources()?;
+    let rw = |dir: &str, guest: &str| (layout.dir(dir), guest.to_string(), false);
+    let bind = |source: &str, destination: &str, read_only: bool| {
+        (source.to_string(), destination.to_string(), read_only)
+    };
+    Ok(InfraVm {
+        id: NODE_VM.into(),
+        image: format!("{}/oasys/node-vm:{}", options.registry, options.k8s_version),
+        // Capacité annoncée au scheduler = celle du Mac : la mémoire d'une VM n'est engagée
+        // qu'à l'usage, le kubelet n'en consomme qu'une fraction (ADR-004).
+        cpus,
+        memory_mib: memory_mib * 3 / 4,
+        ip: net.node,
+        prefix_len: net.subnet.prefix_len(),
+        gateway: net.gateway,
+        shares: vec![
+            rw("kubelet", "/var/lib/kubelet"),
+            rw("pod-logs", "/var/log/pods"),
+            rw("volumes", "/var/lib/oasys/volumes"),
+            rw("hostpaths", "/var/lib/oasys/hostpaths"),
+            (layout.dir("node"), "/var/lib/oasys/node".into(), true),
+        ],
+        relays: vec![
+            (
+                RELAY_PORTS[0],
+                layout.socket("cri"),
+                "/run/oasys/cri.sock".into(),
+            ),
+            (
+                RELAY_PORTS[1],
+                layout.socket("csi"),
+                "/run/oasys/csi/csi.sock".into(),
+            ),
+            (
+                RELAY_PORTS[2],
+                layout.socket("csi-registration"),
+                "/run/oasys/plugins_registry/oasys.dev-reg.sock".into(),
+            ),
+        ],
+        process: InfraProcess {
+            args: vec!["/usr/local/bin/start-kubelet.sh".into()],
+            env: vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()],
+            mounts: vec![
+                bind("/var/lib/kubelet", "/var/lib/kubelet", false),
+                bind("/var/log/pods", "/var/log/pods", false),
+                bind("/var/lib/oasys/volumes", "/var/lib/oasys/volumes", false),
+                bind(
+                    "/var/lib/oasys/hostpaths",
+                    "/var/lib/oasys/hostpaths",
+                    false,
+                ),
+                bind("/var/lib/oasys/node", "/etc/kubernetes", true),
+                bind("/run/oasys", "/run/oasys", false),
+                bind(
+                    "/run/oasys/plugins_registry",
+                    "/var/lib/kubelet/plugins_registry",
+                    false,
+                ),
+                bind(
+                    "/run/oasys/csi",
+                    "/var/lib/kubelet/plugins/oasys.dev",
+                    false,
+                ),
+            ],
+            capabilities: [
+                "SYS_ADMIN",
+                "NET_ADMIN",
+                "SYS_RESOURCE",
+                "DAC_READ_SEARCH",
+                "SYS_PTRACE",
+            ]
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
+        },
+    })
+}
+
+async fn kube(layout: &CriLayout) -> Result<kube::Client> {
+    let kubeconfig = kube::config::Kubeconfig::read_from(layout.kubeconfig())?;
+    let options = kube::config::KubeConfigOptions {
+        context: Some("oasys-cri".into()),
+        ..Default::default()
+    };
+    let config = kube::Config::from_custom_kubeconfig(kubeconfig, &options).await?;
+    Ok(kube::Client::try_from(config)?)
+}
+
+async fn wait_for<F, Fut>(what: &str, timeout: Duration, mut check: F) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if check().await {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    bail!("{what} non prêt après {} s", timeout.as_secs())
+}
+
+fn node_ready(node: &Node) -> bool {
+    node.status
+        .as_ref()
+        .and_then(|s| s.conditions.as_ref())
+        .is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|c| c.type_ == "Ready" && c.status == "True")
+        })
+}
+
+pub fn up(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
+    if !(cfg!(target_os = "macos") && cfg!(target_arch = "aarch64")) {
+        bail!("oasys cri requiert macOS 26+ sur Apple Silicon");
+    }
+    let layout = CriLayout::new(paths);
+    layout.ensure()?;
+    for artifact in ["vmlinux", "initfs.ext4"] {
+        if !layout.guest(artifact).is_file() {
+            bail!(
+                "{} absent — lancer guest/kernel/build.sh et guest/initfs/build.sh (docs/oasys-cri/RUNBOOK.md)",
+                layout.guest(artifact).display()
+            );
+        }
+    }
+    let net = network()?;
+    write_cluster_files(&layout, &net)?;
+    let started = Instant::now();
+
+    let vmd_bin = find_binary(paths, "oasys-vmd", options.vmd_bin.as_deref())?;
+    start_daemon(
+        &layout,
+        "oasys-vmd",
+        &vmd_bin,
+        &[
+            "--socket".into(),
+            layout.socket("vmd").display().to_string(),
+            "--state-dir".into(),
+            layout.dir("vmd").display().to_string(),
+            "--pod-subnet".into(),
+            POD_SUBNET.into(),
+        ],
+        &layout.socket("vmd"),
+    )?;
+    println!("✔ oasys-vmd");
+
+    let rt = runtime()?;
+    let tools = rt.block_on(async {
+        let infra = Infra::open(&layout, &options.registry).await?;
+        if infra
+            .ensure_running(&control_plane_vm(&layout, &net, options))
+            .await?
+        {
+            println!("✔ VM {CONTROL_PLANE_VM} démarrée ({})", net.control_plane);
+        }
+        let client = kube(&layout).await?;
+        wait_for("kube-apiserver", Duration::from_secs(180), || {
+            let client = client.clone();
+            async move { client.apiserver_version().await.is_ok() }
+        })
+        .await?;
+        println!("✔ kube-apiserver https://{}:6443", net.control_plane);
+        infra
+            .image_disk(&format!("{}/oasys/tools:latest", options.registry))
+            .await
+    })?;
+
+    let kube_admin = OasysKubeClient::connect_kubeconfig(&layout.kubeconfig(), "oasys-cri")?;
+    kube_admin.apply_yaml_str(RUNTIME_CLASS)?;
+    kube_admin.apply_yaml_str(&COREDNS.replace("{{CLUSTER_DNS}}", CLUSTER_DNS))?;
+    for url in SNAPSHOT_CRDS {
+        kube_admin
+            .apply_yaml_url(url)
+            .with_context(|| format!("CRD de snapshots {url}"))?;
+    }
+    kube_admin.apply_yaml_str(STORAGE)?;
+    println!("✔ RuntimeClass oasys, CoreDNS, StorageClass oasys-apfs");
+
+    let cri_bin = find_binary(paths, "oasys-cri", options.cri_bin.as_deref())?;
+    start_daemon(
+        &layout,
+        "oasys-cri",
+        &cri_bin,
+        &[
+            "--socket".into(),
+            layout.socket("cri").display().to_string(),
+            "--vmd-socket".into(),
+            layout.socket("vmd").display().to_string(),
+            "--state-dir".into(),
+            layout.root.display().to_string(),
+            "--kernel".into(),
+            layout.guest("vmlinux").display().to_string(),
+            "--initfs".into(),
+            layout.guest("initfs.ext4").display().to_string(),
+            "--tools".into(),
+            tools.display().to_string(),
+            "--pod-subnet".into(),
+            POD_SUBNET.into(),
+            "--cluster-dns".into(),
+            CLUSTER_DNS.into(),
+            "--registry-mirror".into(),
+            options.registry.clone(),
+            "--kubeconfig".into(),
+            layout.kubeconfig().display().to_string(),
+        ],
+        &layout.socket("cri"),
+    )?;
+    let csi_bin = find_binary(paths, "oasys-csi", options.csi_bin.as_deref())?;
+    start_daemon(
+        &layout,
+        "oasys-csi",
+        &csi_bin,
+        &[
+            "--socket".into(),
+            layout.socket("csi").display().to_string(),
+            "--registration-socket".into(),
+            layout.socket("csi-registration").display().to_string(),
+            "--root".into(),
+            layout.root.display().to_string(),
+            "--kubeconfig".into(),
+            layout.kubeconfig().display().to_string(),
+        ],
+        &layout.socket("csi"),
+    )?;
+    println!("✔ oasys-cri, oasys-csi");
+
+    rt.block_on(async {
+        let infra = Infra::open(&layout, &options.registry).await?;
+        if infra
+            .ensure_running(&node_vm(&layout, &net, options)?)
+            .await?
+        {
+            println!("✔ VM {NODE_VM} démarrée ({})", net.node);
+        }
+        let nodes: Api<Node> = Api::all(kube(&layout).await?);
+        wait_for("nœud oasys-node", Duration::from_secs(180), || {
+            let nodes = nodes.clone();
+            async move {
+                nodes
+                    .get_opt(NODE_NAME)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|n| node_ready(&n))
+            }
+        })
+        .await
+    })?;
+    println!(
+        "✔ nœud {NODE_NAME} Ready en {} s",
+        started.elapsed().as_secs()
+    );
+    println!(
+        "\nexport KUBECONFIG={}\nkubectl run nginx --image=nginx:1.27 && kubectl get pod nginx -o wide",
+        layout.kubeconfig().display()
+    );
+    Ok(())
+}
+
+pub fn down(paths: &OasysPaths, purge: bool) -> Result<()> {
+    let layout = CriLayout::new(paths);
+    if daemon_pid(&layout, "oasys-vmd").is_some() {
+        let removed = runtime()?.block_on(async {
+            let infra = Infra::open(&layout, "127.0.0.1:5050").await?;
+            infra.delete_all().await
+        })?;
+        println!("✔ {removed} VM supprimée(s)");
+    }
+    for daemon in DAEMONS {
+        if stop_daemon(&layout, daemon) {
+            println!("✔ {daemon} arrêté");
+        }
+    }
+    if purge && layout.root.is_dir() {
+        for entry in std::fs::read_dir(&layout.root)? {
+            let entry = entry?;
+            if entry.file_name() == "guest" {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+        }
+        println!(
+            "✔ état supprimé (noyau et initfs conservés dans {})",
+            layout.dir("guest").display()
+        );
+    }
+    Ok(())
+}
+
+pub fn status(paths: &OasysPaths) -> Result<()> {
+    let layout = CriLayout::new(paths);
+    for daemon in DAEMONS {
+        match daemon_pid(&layout, daemon) {
+            Some(pid) => println!("  {daemon:<10} actif (pid {pid})"),
+            None => println!("  {daemon:<10} arrêté"),
+        }
+    }
+    if daemon_pid(&layout, "oasys-vmd").is_none() {
+        return Ok(());
+    }
+    runtime()?.block_on(async {
+        let infra = Infra::open(&layout, "127.0.0.1:5050").await?;
+        let version = infra.vmd.version().await?;
+        println!(
+            "\nVM (oasys-vmd {}, Containerization {}) :",
+            version.vmd_version, version.containerization_version
+        );
+        for vm in infra.list().await? {
+            let Some(spec) = vm.spec else { continue };
+            let state = oasys_vmd_client::proto::VmState::try_from(vm.state)
+                .map_or("?", |s| s.as_str_name());
+            let pod = match (
+                spec.labels.get("oasys.dev/namespace"),
+                spec.labels.get("oasys.dev/pod"),
+            ) {
+                (Some(ns), Some(name)) => format!("{ns}/{name}"),
+                _ => "infrastructure".into(),
+            };
+            let id = &spec.id[..spec.id.len().min(16)];
+            println!(
+                "  {id:<18} {state:<18} {:>2} vCPU {:>6} MiB  {pod}",
+                spec.cpus, spec.memory_mib
+            );
+        }
+        if layout.kubeconfig().is_file() {
+            let client = kube(&layout).await?;
+            let listing = tokio::time::timeout(Duration::from_secs(5), async {
+                let nodes = Api::<Node>::all(client.clone())
+                    .list(&ListParams::default())
+                    .await?;
+                let pods = Api::<Pod>::all(client).list(&ListParams::default()).await?;
+                Ok::<_, kube::Error>((nodes, pods))
+            })
+            .await;
+            match listing {
+                Ok(Ok((nodes, pods))) => {
+                    for node in nodes.items {
+                        let name = node.metadata.name.clone().unwrap_or_default();
+                        println!(
+                            "\nnœud {name} : {}",
+                            if node_ready(&node) {
+                                "Ready"
+                            } else {
+                                "NotReady"
+                            }
+                        );
+                    }
+                    println!("pods : {}", pods.items.len());
+                    for pod in pods.items {
+                        let phase = pod
+                            .status
+                            .as_ref()
+                            .and_then(|s| s.phase.clone())
+                            .unwrap_or_default();
+                        let ip = pod
+                            .status
+                            .as_ref()
+                            .and_then(|s| s.pod_ip.clone())
+                            .unwrap_or_default();
+                        println!(
+                            "  {}/{} {phase} {ip}",
+                            pod.metadata.namespace.unwrap_or_default(),
+                            pod.metadata.name.unwrap_or_default()
+                        );
+                    }
+                }
+                _ => println!("\nAPI Kubernetes injoignable"),
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_plan_reserves_infra_addresses() {
+        let net = network().expect("network");
+        assert_eq!(net.gateway, Ipv4Addr::new(10, 244, 0, 1));
+        assert_eq!(net.control_plane, Ipv4Addr::new(10, 244, 255, 254));
+        assert_eq!(net.node, Ipv4Addr::new(10, 244, 255, 253));
+    }
+
+    #[test]
+    fn cluster_files_are_written_for_both_vms() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = CriLayout {
+            root: dir.path().to_path_buf(),
+        };
+        layout.ensure().expect("layout");
+        write_cluster_files(&layout, &network().expect("network")).expect("files");
+        let kubelet = std::fs::read_to_string(layout.dir("node").join("kubelet-config.yaml"))
+            .expect("kubelet");
+        assert!(kubelet.contains("- \"10.96.0.10\""));
+        assert!(kubelet.contains("containerRuntimeEndpoint: unix:///run/oasys/cri.sock"));
+        assert!(layout.dir("cp").join("pki/sa.key").is_file());
+        assert!(
+            !layout.dir("node").join("pki/ca.key").exists(),
+            "la clé de CA ne quitte pas le control plane"
+        );
+        let admin = std::fs::read_to_string(layout.kubeconfig()).expect("kubeconfig");
+        assert!(admin.contains("https://10.244.255.254:6443"));
+    }
+
+    #[test]
+    fn embedded_manifests_parse() {
+        for raw in [
+            RUNTIME_CLASS,
+            STORAGE,
+            &COREDNS.replace("{{CLUSTER_DNS}}", CLUSTER_DNS),
+        ] {
+            let docs = crate::kube_client::parse_yaml_documents(raw).expect("yaml");
+            assert!(!docs.is_empty());
+        }
+    }
+}

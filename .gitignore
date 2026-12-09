@@ -5,3 +5,7 @@
 *.pem
 *.key
 *.crt
+
+# Swift Package Manager
+.build/
+.swiftpm/

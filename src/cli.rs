@@ -1,3 +1,6 @@
+use crate::platform::PlatformComponent;
+use crate::platform_catalog::PlatformProfile;
+use crate::stack::StackComponent;
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -56,6 +59,61 @@ pub enum Command {
         #[command(subcommand)]
         action: StateCommand,
     },
+    /// Build Grafana depuis les sources officielles et déploie avec des manifestes Oasys
+    Grafana {
+        #[command(subcommand)]
+        action: GrafanaCommand,
+    },
+    /// Build & déploie toute la stack observabilité/load-testing depuis les sources officielles
+    Stack {
+        #[command(subcommand)]
+        action: StackCommand,
+    },
+    /// Plateforme modulaire: profils, modules à la carte et backends partagés uniques (Postgres, Valkey, zot, Dex)
+    Platform {
+        #[command(subcommand)]
+        action: PlatformCommand,
+    },
+    /// Gateway HTTPS/HTTP locale (SNI TLS + port-forward K8s + DNS intégré)
+    Gateway {
+        #[command(subcommand)]
+        action: GatewayCommand,
+    },
+    /// Cluster Kubernetes où chaque pod est une micro-VM Apple (oasys-vmd + oasys-cri)
+    Cri {
+        #[command(subcommand)]
+        action: CriCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CriCommand {
+    /// Démarre oasys-vmd, le control plane, oasys-cri/oasys-csi et le nœud
+    Up {
+        /// Registre local contenant les images invitées (guest/build-images.sh)
+        #[arg(long, default_value = "127.0.0.1:5050")]
+        registry: String,
+        /// Version Kubernetes des images cp-vm et node-vm
+        #[arg(long, default_value = "v1.36.7")]
+        k8s_version: String,
+        /// Base kine externe (ex. postgres://… du Postgres plateforme) ; SQLite sinon
+        #[arg(long)]
+        kine_endpoint: Option<String>,
+        #[arg(long)]
+        vmd_bin: Option<PathBuf>,
+        #[arg(long)]
+        cri_bin: Option<PathBuf>,
+        #[arg(long)]
+        csi_bin: Option<PathBuf>,
+    },
+    /// Supprime toutes les VM et arrête les démons
+    Down {
+        /// Efface aussi l'état (PKI, base kine, volumes, images) ; conserve noyau et initfs
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Démons, VM, nœud et pods
+    Status,
 }
 
 #[derive(Debug, Args)]
@@ -136,12 +194,14 @@ pub enum DnsCommand {
     Remove { domain: String },
     /// Liste les enregistrements DNS locaux enregistrés
     List,
-    /// Démarre le serveur DNS UDP RFC 1035 local
+    /// Démarre le serveur DNS UDP RFC 1035 local + endpoint /metrics Prometheus
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         bind: String,
         #[arg(long, default_value_t = 15353)]
         port: u16,
+        #[arg(long, default_value_t = 19090)]
+        metrics_port: u16,
     },
 }
 
@@ -158,7 +218,7 @@ pub enum ClusterCommand {
         #[arg(long, default_value_t = 0)]
         workers: u32,
     },
-    /// Démarre container system et crée le cluster K8s + Cilium + oasys-platform
+    /// Démarre container system et crée le cluster K8s + Cilium + stack interne Oasys
     Up {
         #[arg(long, default_value = "oasys-dev")]
         name: String,
@@ -168,7 +228,31 @@ pub enum ClusterCommand {
         memory: String,
         #[arg(long, default_value_t = 0)]
         workers: u32,
+        /// TLD dédié pour exposer la stack interne (défaut: oasys)
+        #[arg(long, default_value = "oasys")]
+        tld: String,
+        /// Ne déploie pas automatiquement oasys-platform/cache/observability
+        #[arg(long)]
+        skip_internal_stack: bool,
+        /// N'installe pas le profil plateforme `core` (storage, cert-manager, Postgres, Valkey, NATS, Dapr, OpenFeature)
+        #[arg(long)]
+        skip_platform: bool,
         /// Affiche les commandes sans les exécuter
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Déploie en interne oasys-platform, oasys-cache et toute la stack observabilité (K8s stats + LGTM/OTel/Beyla/Faro/k6)
+    BootstrapInternal {
+        #[arg(long, default_value = "oasys")]
+        tld: String,
+        #[arg(long)]
+        with_postgres: bool,
+        /// N'installe pas le profil plateforme `core` (storage, cert-manager, Postgres, Valkey, NATS, Dapr, OpenFeature)
+        #[arg(long)]
+        skip_platform: bool,
+        /// Contexte kubeconfig (défaut: contexte courant)
+        #[arg(long)]
+        cluster: Option<String>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -236,6 +320,20 @@ pub enum CacheCommand {
     },
     /// Affiche les exports shell pour unifier les caches locaux sur le Mac M3 Max
     Env,
+    /// Démarre le proxy HTTP APFS local (Go modules, npm/pnpm/yarn, Alpine APK, plugins Grafana)
+    Serve {
+        #[arg(long, default_value = "192.168.64.1")]
+        bind: String,
+        #[arg(long, default_value_t = 14080)]
+        port: u16,
+    },
+    /// Affiche la taille des caches APFS et les fingerprints stockés dans LiliaDB
+    Stats,
+    /// Vide le cache HTTP APFS (et optionnellement les sources git clonées)
+    Clean {
+        #[arg(long)]
+        include_sources: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -249,4 +347,288 @@ pub enum StateCommand {
     },
     /// Sauvegarde à chaud la base interne LiliaDB vers un fichier destination
     Backup { destination: PathBuf },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GrafanaCommand {
+    /// Clone les sources officielles Grafana et build l'image ARM64 via apple/container
+    Build {
+        /// Tag/version officielle github.com/grafana/grafana
+        #[arg(long, default_value = "v13.3.2")]
+        version: String,
+        /// Tag OCI local résultant
+        #[arg(long)]
+        tag: Option<String>,
+        /// Nombre de vCPU alloués au builder M3 Max
+        #[arg(long, default_value_t = 8)]
+        cpus: u32,
+        /// Mémoire allouée au builder container
+        #[arg(long, default_value = "12G")]
+        memory: String,
+        /// Répertoire source local existant (défaut: ~/.oasys/cache/sources/grafana)
+        #[arg(long)]
+        source_dir: Option<PathBuf>,
+        /// Utilise directement le Dockerfile amont (--target final-alpine) au lieu de Containerfile Oasys
+        #[arg(long)]
+        upstream_dockerfile: bool,
+        /// Charge automatiquement l'image buildée dans le cluster container k8s indiqué
+        #[arg(long)]
+        load_cluster: Option<String>,
+        /// Force le rebuild et le rechargement même si le fingerprint LiliaDB correspond
+        #[arg(long)]
+        force: bool,
+        /// Force le `git fetch` même si le tag demandé est déjà extrait localement
+        #[arg(long)]
+        refresh: bool,
+        /// Désactive le proxy APFS local pendant le build
+        #[arg(long)]
+        no_cache_proxy: bool,
+        /// Affiche les commandes sans exécuter le build
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Génère les manifestes Kubernetes Oasys (Namespace, Cilium/NetworkPolicy, TLS, Deployment)
+    Render {
+        #[arg(long, default_value = "grafana")]
+        host: String,
+        #[arg(long, default_value = "oasys")]
+        tld: String,
+        #[arg(long, default_value = "oasys/grafana:v13.3.2")]
+        image: String,
+        #[arg(long)]
+        no_tls: bool,
+        /// Autorise l'egress vers oasys-platform Postgres (port 5432)
+        #[arg(long)]
+        with_postgres: bool,
+        /// Port hôte suggéré pour le port-forward local macOS (>= 1024)
+        #[arg(long, default_value_t = 3300)]
+        local_port: u16,
+        /// Active le formulaire de login Grafana (désactivé par défaut en local)
+        #[arg(long)]
+        require_auth: bool,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// Déploie les manifestes Oasys de Grafana et enregistre son DNS dans LiliaDB
+    Apply {
+        #[arg(long, default_value = "grafana")]
+        host: String,
+        #[arg(long, default_value = "oasys")]
+        tld: String,
+        #[arg(long, default_value = "oasys/grafana:v13.3.2")]
+        image: String,
+        #[arg(long)]
+        no_tls: bool,
+        #[arg(long)]
+        with_postgres: bool,
+        #[arg(long, default_value_t = 3300)]
+        local_port: u16,
+        /// Active le formulaire de login Grafana (désactivé par défaut en local)
+        #[arg(long)]
+        require_auth: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Affiche les identifiants admin Grafana stockés dans LiliaDB
+    Credentials,
+    /// Affiche l'état du build Grafana et des pods oasys-observability
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StackCommand {
+    /// Liste tous les composants disponibles (Grafana, Mimir, Loki, Tempo, Pyroscope, k6, Alloy, Beyla, Faro, OTel, Prometheus)
+    List,
+    /// Clone les sources officielles et build l'image ARM64 d'un composant via apple/container
+    Build {
+        component: StackComponent,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long, default_value_t = 8)]
+        cpus: u32,
+        #[arg(long, default_value = "12G")]
+        memory: String,
+        #[arg(long)]
+        source_dir: Option<PathBuf>,
+        #[arg(long)]
+        upstream_dockerfile: bool,
+        #[arg(long)]
+        load_cluster: Option<String>,
+        /// Force le rebuild et le rechargement même si le fingerprint LiliaDB correspond
+        #[arg(long)]
+        force: bool,
+        /// Force le `git fetch` même si le tag demandé est déjà extrait localement
+        #[arg(long)]
+        refresh: bool,
+        /// Désactive le proxy APFS local pendant le build
+        #[arg(long)]
+        no_cache_proxy: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Build toute la stack depuis les sources officielles via apple/container
+    BuildAll {
+        #[arg(long, default_value_t = 8)]
+        cpus: u32,
+        #[arg(long, default_value = "12G")]
+        memory: String,
+        #[arg(long)]
+        load_cluster: Option<String>,
+        /// Force le rebuild et le rechargement de tous les composants
+        #[arg(long)]
+        force: bool,
+        /// Force le `git fetch` de tous les dépôts même si déjà à jour
+        #[arg(long)]
+        refresh: bool,
+        /// Désactive le proxy APFS local pendant les builds
+        #[arg(long)]
+        no_cache_proxy: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Génère les manifestes Kubernetes Oasys d'un composant
+    Render {
+        component: StackComponent,
+        #[arg(long, default_value = "oasys")]
+        tld: String,
+        #[arg(long)]
+        image: Option<String>,
+        #[arg(long)]
+        no_tls: bool,
+        #[arg(long)]
+        with_postgres: bool,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// Génère les manifestes Kubernetes Oasys de toute la stack
+    RenderAll {
+        #[arg(long, default_value = "oasys")]
+        tld: String,
+        #[arg(long)]
+        no_tls: bool,
+        #[arg(long)]
+        with_postgres: bool,
+    },
+    /// Déploie un composant (manifestes Oasys + DNS LiliaDB)
+    Apply {
+        component: StackComponent,
+        #[arg(long, default_value = "oasys")]
+        tld: String,
+        #[arg(long)]
+        image: Option<String>,
+        #[arg(long)]
+        no_tls: bool,
+        #[arg(long)]
+        with_postgres: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Déploie toute la stack (manifestes Oasys + DNS LiliaDB)
+    ApplyAll {
+        #[arg(long, default_value = "oasys")]
+        tld: String,
+        #[arg(long)]
+        no_tls: bool,
+        #[arg(long)]
+        with_postgres: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Affiche l'état des builds stockés dans LiliaDB et les workloads oasys-observability
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PlatformCommand {
+    /// Liste les modules par profil avec leurs backends partagés et leur empreinte mémoire estimée
+    List,
+    /// Affiche le plan résolu (dépendances dédupliquées, backends partagés, budget mémoire)
+    Plan {
+        /// Modules demandés
+        components: Vec<PlatformComponent>,
+        /// Profil(s) à ajouter à la sélection
+        #[arg(long, value_enum)]
+        profile: Vec<PlatformProfile>,
+        /// Contexte kubeconfig pour comparer au budget mémoire réel du cluster
+        #[arg(long)]
+        cluster: Option<String>,
+    },
+    /// Génère values Helm, manifestes et script d'installation des modules sélectionnés
+    Render {
+        /// Modules à rendre
+        components: Vec<PlatformComponent>,
+        /// Profil(s) à ajouter à la sélection
+        #[arg(long, value_enum)]
+        profile: Vec<PlatformProfile>,
+        /// Contexte kubeconfig à inscrire dans les scripts d'installation
+        #[arg(long)]
+        cluster: Option<String>,
+        /// TLD des UI exposées via la gateway hôte (défaut: oasys)
+        #[arg(long, default_value = "oasys")]
+        tld: String,
+        /// Répertoire de sortie (défaut: ~/.oasys/manifests/oasys-platform/<module>), un seul module
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// Installe les modules sélectionnés et leurs dépendances (chacune une seule fois)
+    Install {
+        /// Modules à installer
+        components: Vec<PlatformComponent>,
+        /// Profil(s) à ajouter à la sélection (ex: --profile core --profile auth)
+        #[arg(long, value_enum)]
+        profile: Vec<PlatformProfile>,
+        /// Contexte kubeconfig (nom du cluster `container k8s`)
+        #[arg(long)]
+        cluster: Option<String>,
+        /// TLD des UI exposées via la gateway hôte (défaut: oasys)
+        #[arg(long, default_value = "oasys")]
+        tld: String,
+        /// Installe même si l'empreinte estimée dépasse la mémoire disponible de la VM
+        #[arg(long)]
+        ignore_budget: bool,
+        /// Affiche les commandes sans les exécuter
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Affiche les modules installés, leurs pods (kube-rs) et le budget mémoire
+    Status {
+        /// Contexte kubeconfig (nom du cluster `container k8s`)
+        #[arg(long)]
+        cluster: Option<String>,
+    },
+    /// Vérifie les outils locaux compagnons (helm, ko, pack, devspace, sops, score-k8s, kcl, spin)
+    Tools,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GatewayCommand {
+    /// Démarre le reverse-proxy HTTPS/HTTP local (+ serveur DNS UDP intégré) vers les Ingress du cluster
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        #[arg(long, default_value_t = 8443)]
+        https_port: u16,
+        #[arg(long, default_value_t = 8080)]
+        http_port: u16,
+        #[arg(long, default_value_t = 15353)]
+        dns_port: u16,
+        #[arg(long, default_value_t = 19090)]
+        metrics_port: u16,
+        /// Désactive le serveur DNS UDP intégré (si `oasys dns serve` tourne déjà)
+        #[arg(long)]
+        no_dns: bool,
+    },
+    /// Liste les routes Ingress découvertes dans le cluster
+    Routes,
+    /// Configure une redirection pfctl lo0 (443 -> 8443, 80 -> 8080) pour accéder sans port dans l'URL
+    PfSetup {
+        #[arg(long, default_value_t = 8443)]
+        https_port: u16,
+        #[arg(long, default_value_t = 8080)]
+        http_port: u16,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }

@@ -1,0 +1,41 @@
+# Oasys k6 — Build from official source (https://github.com/grafana/k6)
+FROM golang:1.27-alpine AS builder
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk bash make git ca-certificates
+
+WORKDIR /src/k6
+
+COPY go.mod go.sum ./
+ARG GOPROXY=https://proxy.golang.org,direct
+ARG GOSUMDB=sum.golang.org
+ENV GOPROXY=${GOPROXY} GOSUMDB=${GOSUMDB}
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    go mod download
+
+COPY . .
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    --mount=type=cache,id=oasys-gobuild,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath \
+    -ldflags "-X go.k6.io/k6/v2/internal/build.BuildOrigin=release" \
+    -o /usr/bin/k6 .
+
+FROM alpine:3.24.4 AS final
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk ca-certificates tzdata
+
+RUN adduser -D -u 12345 k6 && \
+    mkdir -p /scripts && \
+    chown -R 12345:12345 /scripts
+
+COPY --from=builder /usr/bin/k6 /usr/bin/k6
+
+USER 12345
+WORKDIR /home/k6
+EXPOSE 5665
+ENTRYPOINT ["/usr/bin/k6"]
+
+LABEL org.opencontainers.image.title="Oasys Grafana k6" \
+      org.opencontainers.image.source="https://github.com/grafana/k6" \
+      org.oasys.dev/managed="true"

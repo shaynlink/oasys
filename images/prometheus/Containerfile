@@ -1,0 +1,63 @@
+# Oasys Prometheus — Build from official source (https://github.com/prometheus/prometheus)
+FROM node:24-alpine AS ui-builder
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk bash make build-base python3 gzip findutils coreutils
+
+ARG NPM_CONFIG_REGISTRY=https://registry.npmjs.org
+ENV npm_config_registry=${NPM_CONFIG_REGISTRY}
+RUN --mount=type=cache,id=oasys-npm,sharing=locked,target=/root/.npm \
+    npm install -g pnpm
+
+WORKDIR /src/prometheus
+COPY web/ui web/ui
+COPY scripts/compress_assets.sh scripts/compress_assets.sh
+
+RUN --mount=type=cache,id=oasys-pnpm,sharing=locked,target=/root/.local/share/pnpm/store \
+    cd web/ui && pnpm install --frozen-lockfile && \
+    CI="" pnpm run build:mantine-ui && \
+    cd /src/prometheus && bash scripts/compress_assets.sh
+
+FROM golang:1.27-alpine AS go-builder
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk bash make git ca-certificates
+
+WORKDIR /src/prometheus
+
+COPY go.mod go.sum ./
+ARG GOPROXY=https://proxy.golang.org,direct
+ARG GOSUMDB=sum.golang.org
+ENV GOPROXY=${GOPROXY} GOSUMDB=${GOSUMDB}
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    go mod download
+
+COPY . .
+COPY --from=ui-builder /src/prometheus/web/ui/static ./web/ui/static
+COPY --from=ui-builder /src/prometheus/web/ui/embed.go ./web/ui/embed.go
+
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    --mount=type=cache,id=oasys-gobuild,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath -tags "netgo builtinassets" -o /usr/bin/prometheus ./cmd/prometheus && \
+    CGO_ENABLED=0 go build -trimpath -tags "netgo" -o /usr/bin/promtool ./cmd/promtool
+
+FROM alpine:3.24.4 AS final
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk ca-certificates tzdata
+
+RUN mkdir -p /etc/prometheus /prometheus && \
+    chown -R 65534:65534 /etc/prometheus /prometheus
+
+COPY --from=go-builder /usr/bin/prometheus /bin/prometheus
+COPY --from=go-builder /usr/bin/promtool /bin/promtool
+
+USER 65534:65534
+WORKDIR /prometheus
+EXPOSE 9090
+ENTRYPOINT ["/bin/prometheus"]
+CMD ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus"]
+
+LABEL org.opencontainers.image.title="Oasys Prometheus" \
+      org.opencontainers.image.source="https://github.com/prometheus/prometheus" \
+      org.oasys.dev/managed="true"

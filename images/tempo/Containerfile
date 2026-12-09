@@ -1,0 +1,32 @@
+# Oasys Tempo — Build from official source (https://github.com/grafana/tempo)
+FROM golang:1.27-alpine AS builder
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk bash make git ca-certificates
+
+WORKDIR /src/tempo
+
+COPY . .
+RUN --mount=type=cache,id=oasys-gobuild,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -mod=vendor -trimpath -o /usr/bin/tempo ./cmd/tempo
+
+FROM alpine:3.24.4 AS final
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk ca-certificates tzdata
+
+RUN addgroup -S -g 10001 tempo && \
+    adduser -S -u 10001 -G tempo tempo && \
+    mkdir -p /etc/tempo /var/tempo && \
+    chown -R 10001:10001 /etc/tempo /var/tempo
+
+COPY --from=builder /usr/bin/tempo /tempo
+
+USER 10001:10001
+EXPOSE 3200 4317 4318 9095
+ENTRYPOINT ["/tempo"]
+CMD ["-config.file=/etc/tempo/tempo.yaml"]
+
+LABEL org.opencontainers.image.title="Oasys Grafana Tempo" \
+      org.opencontainers.image.source="https://github.com/grafana/tempo" \
+      org.oasys.dev/managed="true"

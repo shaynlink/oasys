@@ -112,7 +112,10 @@ fn check_binary(bin: &str, args: &[&str], missing_severity: CheckStatus) -> Diag
 }
 
 fn check_container_daemon() -> DiagnosticItem {
-    match Command::new("container").args(["system", "status"]).output() {
+    match Command::new("container")
+        .args(["system", "status"])
+        .output()
+    {
         Ok(out) if out.status.success() => DiagnosticItem {
             name: "container apiserver".into(),
             status: CheckStatus::Ok,
@@ -124,12 +127,8 @@ fn check_container_daemon() -> DiagnosticItem {
                 .to_string(),
         },
         Ok(out) => {
-            let msg = String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .to_string();
-            let err = String::from_utf8_lossy(&out.stderr)
-                .trim()
-                .to_string();
+            let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let detail = if !msg.is_empty() { msg } else { err };
             DiagnosticItem {
                 name: "container apiserver".into(),
@@ -173,7 +172,10 @@ fn check_resolvers() -> DiagnosticItem {
         return DiagnosticItem {
             name: "/etc/resolver".into(),
             status: CheckStatus::Warn,
-            detail: format!("TLDs trouvés: {:?} (attention: 'local' entre en conflit avec mDNS)", entries),
+            detail: format!(
+                "TLDs trouvés: {:?} (attention: 'local' entre en conflit avec mDNS)",
+                entries
+            ),
         };
     }
 
@@ -252,7 +254,10 @@ pub fn print_report(report: &DoctorReport) {
     println!("Oasys Doctor — Diagnostic système");
     println!("  OS      : {}", report.host_os);
     println!("  Arch    : {} ({})", report.arch, report.cpu);
-    println!("  Ressources: {} cœurs, {} RAM", report.cores, report.memory_gb);
+    println!(
+        "  Ressources: {} cœurs, {} RAM",
+        report.cores, report.memory_gb
+    );
     println!();
     for item in &report.checks {
         let badge = match item.status {

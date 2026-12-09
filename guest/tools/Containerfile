@@ -1,0 +1,31 @@
+# Disque d'outils des pod-vm (monté en lecture seule sur /run/oasys/tools) :
+# binaires statiques exécutables directement depuis l'initfs, sans libc.
+FROM docker.io/library/alpine:3.22 AS nft
+ARG LIBMNL_VERSION=1.0.5
+ARG LIBNFTNL_VERSION=1.2.9
+ARG NFTABLES_VERSION=1.1.3
+RUN apk add --no-cache build-base curl xz linux-headers pkgconf bison flex
+WORKDIR /src
+RUN curl -fsSL https://www.netfilter.org/pub/libmnl/libmnl-${LIBMNL_VERSION}.tar.bz2 | tar -xj \
+ && curl -fsSL https://www.netfilter.org/pub/libnftnl/libnftnl-${LIBNFTNL_VERSION}.tar.xz | tar -xJ \
+ && curl -fsSL https://www.netfilter.org/pub/nftables/nftables-${NFTABLES_VERSION}.tar.xz | tar -xJ
+RUN cd libmnl-${LIBMNL_VERSION} && ./configure --prefix=/usr --enable-static --disable-shared && make -j"$(nproc)" install
+RUN cd libnftnl-${LIBNFTNL_VERSION} && ./configure --prefix=/usr --enable-static --disable-shared && make -j"$(nproc)" install
+RUN cd nftables-${NFTABLES_VERSION} \
+ && ./configure --prefix=/usr --with-mini-gmp --without-cli --without-xtables --without-json --disable-man-doc \
+      --enable-static --disable-shared LDFLAGS=-static \
+ && make -j"$(nproc)" \
+ && install -D -m 0755 src/nft /out/nft \
+ && file_out="$(readelf -d /out/nft 2>&1 || true)" \
+ && case "$file_out" in *NEEDED*) echo "nft n'est pas statique" >&2; exit 1 ;; esac
+
+FROM docker.io/library/alpine:3.22 AS gadget
+ARG IG_VERSION=v0.47.0
+RUN apk add --no-cache curl \
+ && curl -fsSL "https://github.com/inspektor-gadget/inspektor-gadget/releases/download/${IG_VERSION}/ig-linux-arm64-${IG_VERSION}.tar.gz" \
+    | tar -xz -C /usr/local/bin ig \
+ && install -D -m 0755 /usr/local/bin/ig /out/ig
+
+FROM scratch
+COPY --from=nft /out/nft /nft
+COPY --from=gadget /out/ig /ig

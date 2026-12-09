@@ -1,0 +1,57 @@
+# Oasys Alloy — Build from official source (https://github.com/grafana/alloy)
+FROM node:24-alpine AS ui-builder
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk bash make build-base python3 gzip findutils coreutils
+
+WORKDIR /ui
+COPY internal/web/ui/package.json internal/web/ui/package-lock.json ./
+ARG NPM_CONFIG_REGISTRY=https://registry.npmjs.org
+ENV npm_config_registry=${NPM_CONFIG_REGISTRY}
+RUN --mount=type=cache,id=oasys-npm,sharing=locked,target=/root/.npm \
+    npm ci --no-audit --no-fund
+COPY internal/web/ui ./
+RUN npm run build
+
+FROM golang:1.27-alpine AS go-builder
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk bash make git ca-certificates
+
+WORKDIR /src/alloy
+COPY go.mod go.sum ./
+COPY syntax/go.mod syntax/go.sum ./syntax/
+ARG GOPROXY=https://proxy.golang.org,direct
+ARG GOSUMDB=sum.golang.org
+ENV GOPROXY=${GOPROXY} GOSUMDB=${GOSUMDB}
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    go mod download
+
+COPY . .
+COPY --from=ui-builder /ui/dist ./internal/web/ui/dist
+
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    --mount=type=cache,id=oasys-gobuild,target=/root/.cache/go-build \
+    SKIP_UI_BUILD=1 CGO_ENABLED=0 GO_TAGS="netgo embedalloyui" RELEASE_BUILD=1 make alloy && \
+    cp ./build/alloy /usr/bin/alloy
+
+FROM alpine:3.24.4 AS final
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk ca-certificates tzdata
+
+RUN addgroup -S -g 10001 alloy && \
+    adduser -S -u 10001 -G alloy alloy && \
+    mkdir -p /etc/alloy /var/lib/alloy/data && \
+    chown -R 10001:10001 /etc/alloy /var/lib/alloy
+
+COPY --from=go-builder /usr/bin/alloy /usr/bin/alloy
+
+USER 10001:10001
+EXPOSE 12345 4317 4318 12347
+ENTRYPOINT ["/usr/bin/alloy"]
+CMD ["run", "/etc/alloy/config.alloy", "--server.http.listen-addr=0.0.0.0:12345", "--storage.path=/var/lib/alloy/data"]
+
+LABEL org.opencontainers.image.title="Oasys Grafana Alloy" \
+      org.opencontainers.image.source="https://github.com/grafana/alloy" \
+      org.oasys.dev/managed="true"

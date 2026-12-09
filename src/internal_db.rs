@@ -191,13 +191,15 @@ mod tests {
 
         let all: Vec<(String, TestRec)> = db.scan_json(SPACE_DNS_RECORDS).unwrap();
         assert_eq!(all.len(), 1);
-        assert!(db
-            .delete_json(SPACE_DNS_RECORDS, "api.disblock.oasys")
-            .unwrap());
-        assert!(db
-            .get_json::<TestRec>(SPACE_DNS_RECORDS, "api.disblock.oasys")
-            .unwrap()
-            .is_none());
+        assert!(
+            db.delete_json(SPACE_DNS_RECORDS, "api.disblock.oasys")
+                .unwrap()
+        );
+        assert!(
+            db.get_json::<TestRec>(SPACE_DNS_RECORDS, "api.disblock.oasys")
+                .unwrap()
+                .is_none()
+        );
 
         drop(db);
         let _ = fs::remove_dir_all(&paths.root);

@@ -1,0 +1,174 @@
+# Oasys Grafana OSS — Build from official source (https://github.com/grafana/grafana)
+# Designed for apple/container (`linux/arm64`) with shared BuildKit cache layers.
+
+FROM node:24-alpine AS js-builder
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk bash make build-base python3 gzip findutils coreutils
+
+ARG JS_NODE_ENV=production
+ENV NODE_OPTIONS=--max_old_space_size=8000
+ENV NODE_ENV=${JS_NODE_ENV}
+
+WORKDIR /tmp/grafana
+
+COPY package.json project.json nx.json yarn.lock .yarnrc.yml ./
+COPY .yarn .yarn
+COPY packages packages
+COPY e2e-playwright e2e-playwright
+COPY public public
+COPY LICENSE ./
+COPY conf/defaults.ini ./conf/defaults.ini
+
+ARG NPM_CONFIG_REGISTRY=https://registry.npmjs.org
+ARG YARN_UNSAFE_HTTP_WHITELIST=""
+ENV npm_config_registry=${NPM_CONFIG_REGISTRY} \
+    YARN_NPM_REGISTRY_SERVER=${NPM_CONFIG_REGISTRY} \
+    YARN_UNSAFE_HTTP_WHITELIST=${YARN_UNSAFE_HTTP_WHITELIST} \
+    YARN_ENABLE_GLOBAL_CACHE=true \
+    YARN_GLOBAL_FOLDER=/usr/local/share/.cache/yarn
+RUN --mount=type=cache,id=oasys-yarn,sharing=locked,target=/usr/local/share/.cache/yarn \
+    yarn install --immutable
+
+COPY tsconfig.json eslint.config.js .editorconfig .browserslistrc .prettierrc.js ./
+COPY scripts scripts
+COPY emails emails
+
+RUN yarn build
+
+FROM golang:1.27-alpine AS go-builder
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk bash make git ca-certificates
+
+ARG GO_BUILD_TAGS="oss"
+ARG WIRE_TAGS="oss"
+ARG COMMIT_SHA=""
+ARG BUILD_BRANCH=""
+
+WORKDIR /tmp/grafana
+
+COPY go.mod go.sum go.work go.work.sum ./
+COPY .citools .citools
+COPY . .
+
+ARG GOPROXY=https://proxy.golang.org,direct
+ARG GOSUMDB=sum.golang.org
+ENV GOPROXY=${GOPROXY} GOSUMDB=${GOSUMDB}
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    go mod download
+
+ENV COMMIT_SHA=${COMMIT_SHA}
+ENV BUILD_BRANCH=${BUILD_BRANCH}
+
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    --mount=type=cache,id=oasys-gobuild,target=/root/.cache/go-build \
+    make build-go GO_BUILD_TAGS=${GO_BUILD_TAGS} WIRE_TAGS=${WIRE_TAGS} && \
+    mkdir -p data/plugins-bundled /out/bin && \
+    cp -a ./bin/grafana* /out/bin/
+
+FROM alpine:3.24.4 AS plugins-builder
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk ca-certificates tzdata
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk bash curl jq unzip openssl sed
+
+WORKDIR /tmp/grafana
+COPY package.json ./
+COPY scripts/download-catalog-plugins.sh scripts/catalog-plugins-defaults ./scripts/
+
+ARG GRAFANA_CATALOG_API=https://grafana.com/api/plugins
+ENV GRAFANA_CATALOG_API=${GRAFANA_CATALOG_API}
+RUN BUILD_VERSION="$(sed -n 's/.*"version": *"\(.*\)".*/\1/p' package.json)" && \
+    ARCH="$(uname -m | sed -e 's/aarch64/arm64/' -e 's/x86_64/amd64/')" && \
+    bash scripts/download-catalog-plugins.sh \
+        --out /out/plugins-bundled \
+        --grafana-version "${BUILD_VERSION}" \
+        --os linux \
+        --arch "${ARCH}"
+
+FROM alpine:3.24.4 AS final
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk ca-certificates tzdata
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk curl musl-utils
+
+ARG GF_UID="472"
+ARG GF_GID="0"
+
+ENV PATH="/usr/share/grafana/bin:$PATH" \
+    GF_PATHS_CONFIG="/etc/grafana/grafana.ini" \
+    GF_PATHS_DATA="/var/lib/grafana" \
+    GF_PATHS_HOME="/usr/share/grafana" \
+    GF_PATHS_LOGS="/var/log/grafana" \
+    GF_PATHS_PLUGINS="/var/lib/grafana/plugins" \
+    GF_PATHS_PROVISIONING="/etc/grafana/provisioning"
+
+WORKDIR $GF_PATHS_HOME
+
+COPY --from=go-builder /tmp/grafana/conf ./conf
+COPY --from=go-builder /out/bin/ ./bin/
+COPY --from=js-builder /tmp/grafana/public ./public
+COPY --from=js-builder /tmp/grafana/LICENSE ./
+COPY --from=plugins-builder /out/plugins-bundled ./data/plugins-bundled
+COPY --from=go-builder /tmp/grafana/packaging/docker/run.sh /run.sh
+
+RUN marker='window.__grafana_load_failed = function()' && \
+    grep -qF "$marker" public/views/index.html && \
+    awk -v m="$marker" 'index($0, m) { \
+        print "      (function() {"; \
+        print "        var bd = window.grafanaBootData || {};"; \
+        print "        var st = bd.settings || {};"; \
+        print "        var usr = bd.user || {};"; \
+        print "        var noOAuth = !st.oauth || Object.keys(st.oauth).length === 0;"; \
+        print "        if (st.disableLoginForm && st.auth && st.auth.disableLogin && noOAuth && !usr.isSignedIn) {"; \
+        print "          var sub = st.appSubUrl || \042\042;"; \
+        print "          if (window.location.pathname === sub + \042/login\042) {"; \
+        print "            window.location.replace(sub + \042/\042);"; \
+        print "          }"; \
+        print "          var s = document.createElement(\042style\042);"; \
+        print "          s.setAttribute(\042nonce\042, \042[[.Nonce]]\042);"; \
+        print "          s.textContent = \042a[href*=\047forceLogin=true\047]{display:none!important;}\042;"; \
+        print "          document.head.appendChild(s);"; \
+        print "        }"; \
+        print "      })();"; \
+    } { print }' public/views/index.html > public/views/index.html.tmp && \
+    mv public/views/index.html.tmp public/views/index.html
+
+RUN if [ ! "$(getent group "$GF_GID")" ]; then addgroup -S -g "$GF_GID" grafana; fi && \
+    GF_GID_NAME=$(getent group "$GF_GID" | cut -d':' -f1) && \
+    adduser -S -u "$GF_UID" -G "$GF_GID_NAME" grafana && \
+    mkdir -p "$GF_PATHS_HOME/.aws" \
+        "$GF_PATHS_PROVISIONING/datasources" \
+        "$GF_PATHS_PROVISIONING/dashboards" \
+        "$GF_PATHS_PROVISIONING/notifiers" \
+        "$GF_PATHS_PROVISIONING/plugins" \
+        "$GF_PATHS_PROVISIONING/access-control" \
+        "$GF_PATHS_PROVISIONING/alerting" \
+        "$GF_PATHS_LOGS" \
+        "$GF_PATHS_PLUGINS" \
+        "$GF_PATHS_DATA" \
+        /etc/grafana && \
+    cp conf/sample.ini "$GF_PATHS_CONFIG" && \
+    cp conf/ldap.toml /etc/grafana/ldap.toml && \
+    chown -R "grafana:$GF_GID_NAME" \
+        "$GF_PATHS_DATA" \
+        "$GF_PATHS_HOME/.aws" \
+        "$GF_PATHS_LOGS" \
+        "$GF_PATHS_PLUGINS" \
+        "$GF_PATHS_PROVISIONING" \
+        "$GF_PATHS_HOME/data/plugins-bundled" \
+        /etc/grafana && \
+    chmod +x /run.sh && \
+    grafana server --homepath="$GF_PATHS_HOME" -v | sed -e 's/Version //' > /.grafana-version && \
+    chmod 644 /.grafana-version
+
+EXPOSE 3000
+USER "$GF_UID"
+ENTRYPOINT ["/run.sh"]
+
+LABEL org.opencontainers.image.title="Oasys Grafana OSS" \
+      org.opencontainers.image.source="https://github.com/grafana/grafana" \
+      org.oasys.dev/managed="true"

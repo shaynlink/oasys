@@ -1,0 +1,80 @@
+# Oasys Faro — Self-built @grafana/faro-web-sdk bundle served by a hardened Go static server
+# Note: server-side RUM ingestion runs via Grafana Alloy's `faro.receiver` (:12347).
+FROM node:24-alpine AS sdk-builder
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk bash make build-base python3 gzip findutils coreutils
+
+WORKDIR /src/faro
+COPY . .
+ARG NPM_CONFIG_REGISTRY=https://registry.npmjs.org
+ARG YARN_UNSAFE_HTTP_WHITELIST=""
+ENV npm_config_registry=${NPM_CONFIG_REGISTRY} \
+    YARN_NPM_REGISTRY_SERVER=${NPM_CONFIG_REGISTRY} \
+    YARN_UNSAFE_HTTP_WHITELIST=${YARN_UNSAFE_HTTP_WHITELIST} \
+    YARN_ENABLE_GLOBAL_CACHE=true \
+    YARN_GLOBAL_FOLDER=/usr/local/share/.cache/yarn
+RUN --mount=type=cache,id=oasys-yarn,sharing=locked,target=/usr/local/share/.cache/yarn \
+    yarn install --immutable && yarn build && \
+    mkdir -p /dist/faro && \
+    cp -r packages/web-sdk/dist/* /dist/faro/ 2>/dev/null || true && \
+    cp -r packages/core/dist /dist/faro/core 2>/dev/null || true
+
+FROM golang:1.27-alpine AS server-builder
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk bash make git ca-certificates
+
+WORKDIR /src/server
+RUN cat <<'EOF' > main.go
+package main
+
+import (
+	"log"
+	"net/http"
+	"os"
+)
+
+func main() {
+	dir := os.Getenv("FARO_SDK_DIR")
+	if dir == "" {
+		dir = "/srv/faro"
+	}
+	fs := http.FileServer(http.Dir(dir))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		fs.ServeHTTP(w, r)
+	}))
+	log.Println("oasys-faro serving", dir, "on :8080")
+	log.Fatal(http.ListenAndServe(":8080", mux))
+}
+EOF
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    --mount=type=cache,id=oasys-gobuild,target=/root/.cache/go-build \
+    go mod init oasys-faro && CGO_ENABLED=0 go build -trimpath -o /usr/bin/faro-sdk-server .
+
+FROM alpine:3.24.4 AS final
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk ca-certificates tzdata
+
+RUN addgroup -S -g 10001 faro && \
+    adduser -S -u 10001 -G faro faro && \
+    mkdir -p /srv/faro && \
+    chown -R 10001:10001 /srv/faro
+
+COPY --from=sdk-builder /dist/faro /srv/faro
+COPY --from=server-builder /usr/bin/faro-sdk-server /usr/bin/faro-sdk-server
+
+USER 10001:10001
+EXPOSE 8080
+ENTRYPOINT ["/usr/bin/faro-sdk-server"]
+
+LABEL org.opencontainers.image.title="Oasys Grafana Faro Web SDK" \
+      org.opencontainers.image.source="https://github.com/grafana/faro-web-sdk" \
+      org.oasys.dev/managed="true"

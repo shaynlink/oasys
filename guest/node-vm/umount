@@ -1,0 +1,9 @@
+#!/bin/sh
+# Pendant de `mount` : un dossier de volume qui n'est pas un point de montage (tmpfs ignoré)
+# n'a rien à démonter.
+target=""
+for arg in "$@"; do target="$arg"; done
+case "$target" in
+  /var/lib/kubelet/pods/*) mountpoint -q "$target" || exit 0 ;;
+esac
+exec /bin/umount "$@"

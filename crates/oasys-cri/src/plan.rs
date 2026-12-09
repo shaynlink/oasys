@@ -1,0 +1,498 @@
+use crate::config::{
+    CriConfig, DEFAULT_CONTAINER_MEMORY_MIB, EBPF_ANNOTATION, GUEST_HOSTPATHS, GUEST_KUBELET_ROOT,
+    GUEST_POD_LOGS, GUEST_VOLUMES, POD_VM_OVERHEAD_MIB, VM_LABEL,
+};
+use crate::error::{CriError, Result};
+use k8s_openapi::api::core::v1::{Container, Pod};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use oasys_cri_proto::runtime::v1 as cri;
+use oasys_vmd_client::proto;
+use std::collections::{BTreeMap, HashMap};
+use std::net::Ipv4Addr;
+
+/// Annotation de repli (pods hors API Kubernetes, ex. crictl) : `nom=image,nom2=image2`.
+pub const IMAGES_ANNOTATION: &str = "oasys.dev/images";
+
+/// Conteneur dont le disque rootfs doit exister au démarrage de la VM (ADR-003).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedContainer {
+    pub name: String,
+    pub image: String,
+    pub memory_bytes: u64,
+    pub cpu_millis: u64,
+    /// Conteneur d'init : exécuté seul, avant les conteneurs applicatifs.
+    pub init: bool,
+}
+
+/// Refuse ce qu'une pod-vm ne peut pas isoler (section 2.6).
+pub fn validate_sandbox(config: &cri::PodSandboxConfig) -> Result<()> {
+    let metadata = config
+        .metadata
+        .as_ref()
+        .ok_or_else(|| CriError::InvalidArgument("metadata du sandbox manquante".into()))?;
+    if metadata.name.is_empty() || metadata.uid.is_empty() {
+        return Err(CriError::InvalidArgument(
+            "metadata.name et metadata.uid sont requis".into(),
+        ));
+    }
+    let security = config
+        .linux
+        .as_ref()
+        .and_then(|l| l.security_context.as_ref());
+    if security.is_some_and(|s| s.privileged) {
+        return Err(CriError::InvalidArgument(
+            "pods privilégiés refusés par oasys-cri".into(),
+        ));
+    }
+    if let Some(ns) = security.and_then(|s| s.namespace_options.as_ref()) {
+        let node = cri::NamespaceMode::Node as i32;
+        for (mode, what) in [
+            (ns.network, "hostNetwork"),
+            (ns.pid, "hostPID"),
+            (ns.ipc, "hostIPC"),
+        ] {
+            if mode == node {
+                return Err(CriError::InvalidArgument(format!(
+                    "{what} refusé : chaque pod est une VM isolée"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn quantity_bytes(q: &Quantity) -> Option<u64> {
+    let s = q.0.trim();
+    let split = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    let (number, suffix) = s.split_at(split);
+    let value: f64 = number.parse().ok()?;
+    let factor: f64 = match suffix {
+        "" => 1.0,
+        "k" => 1e3,
+        "M" => 1e6,
+        "G" => 1e9,
+        "T" => 1e12,
+        "Ki" => 1024.0,
+        "Mi" => 1024.0 * 1024.0,
+        "Gi" => 1024.0 * 1024.0 * 1024.0,
+        "Ti" => 1024.0_f64.powi(4),
+        "m" => 1e-3,
+        _ => return None,
+    };
+    Some((value * factor).ceil() as u64)
+}
+
+fn quantity_millicpu(q: &Quantity) -> Option<u64> {
+    let s = q.0.trim();
+    match s.strip_suffix('m') {
+        Some(m) => m.parse().ok(),
+        None => s.parse::<f64>().ok().map(|c| (c * 1000.0).ceil() as u64),
+    }
+}
+
+fn container_need(container: &Container) -> (u64, u64) {
+    let resources = container.resources.as_ref();
+    let pick = |key: &str| {
+        resources
+            .and_then(|r| r.limits.as_ref().and_then(|l| l.get(key)))
+            .or_else(|| resources.and_then(|r| r.requests.as_ref().and_then(|l| l.get(key))))
+    };
+    let memory = pick("memory")
+        .and_then(quantity_bytes)
+        .unwrap_or(DEFAULT_CONTAINER_MEMORY_MIB * 1024 * 1024);
+    let cpu = pick("cpu").and_then(quantity_millicpu).unwrap_or(0);
+    (memory, cpu)
+}
+
+/// Conteneurs (init + applicatifs) d'un Pod de l'API.
+pub fn plan_from_pod(pod: &Pod) -> Vec<PlannedContainer> {
+    let Some(spec) = &pod.spec else { return vec![] };
+    let init = spec.init_containers.iter().flatten().map(|c| (c, true));
+    init.chain(spec.containers.iter().map(|c| (c, false)))
+        .filter_map(|(c, init)| {
+            let (memory_bytes, cpu_millis) = container_need(c);
+            Some(PlannedContainer {
+                name: c.name.clone(),
+                image: c.image.clone()?,
+                memory_bytes,
+                cpu_millis,
+                init,
+            })
+        })
+        .collect()
+}
+
+/// Repli : annotation `oasys.dev/images` du sandbox.
+pub fn plan_from_annotation(annotations: &HashMap<String, String>) -> Vec<PlannedContainer> {
+    annotations
+        .get(IMAGES_ANNOTATION)
+        .map(|value| {
+            value
+                .split(',')
+                .filter_map(|pair| pair.trim().split_once('='))
+                .map(|(name, image)| PlannedContainer {
+                    name: name.trim().into(),
+                    image: image.trim().into(),
+                    memory_bytes: DEFAULT_CONTAINER_MEMORY_MIB * 1024 * 1024,
+                    cpu_millis: 0,
+                    init: false,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Taille de la VM : ressources du pod fournies par le kubelet, sinon somme des conteneurs
+/// (les init s'exécutent seuls : on garde le max entre le plus gros init et la somme applicative),
+/// plus le surcoût fixe (ADR-004).
+pub fn vm_size(config: &cri::PodSandboxConfig, planned: &[PlannedContainer]) -> (u32, u64) {
+    let host_cpus = std::thread::available_parallelism().map_or(4, |n| n.get() as u32);
+    let pod_resources = config.linux.as_ref().and_then(|l| l.resources.as_ref());
+    let (app, init): (Vec<&PlannedContainer>, Vec<&PlannedContainer>) =
+        planned.iter().partition(|c| !c.init);
+    let app_memory: u64 = app.iter().map(|c| c.memory_bytes).sum();
+    let init_memory = init.iter().map(|c| c.memory_bytes).max().unwrap_or(0);
+    let mut memory_bytes = app_memory.max(init_memory);
+    if let Some(r) = pod_resources
+        && r.memory_limit_in_bytes > 0
+    {
+        memory_bytes = r.memory_limit_in_bytes as u64;
+    }
+    if memory_bytes == 0 {
+        memory_bytes = DEFAULT_CONTAINER_MEMORY_MIB * 1024 * 1024;
+    }
+    let memory_mib = memory_bytes.div_ceil(1024 * 1024) + POD_VM_OVERHEAD_MIB;
+    let mut millis: u64 = app
+        .iter()
+        .map(|c| c.cpu_millis)
+        .sum::<u64>()
+        .max(init.iter().map(|c| c.cpu_millis).max().unwrap_or(0));
+    if let Some(r) = pod_resources
+        && r.cpu_quota > 0
+        && r.cpu_period > 0
+    {
+        millis = (r.cpu_quota as u64 * 1000).div_ceil(r.cpu_period as u64);
+    }
+    let cpus = (millis.div_ceil(1000) as u32).clamp(1, host_cpus);
+    (cpus, memory_mib)
+}
+
+/// Entrées de la spécification de VM d'un pod.
+pub struct PodVm<'a> {
+    pub id: &'a str,
+    pub config: &'a cri::PodSandboxConfig,
+    pub ip: Ipv4Addr,
+    pub prefix_len: u8,
+    pub gateway: Ipv4Addr,
+    pub cpus: u32,
+    pub memory_mib: u64,
+    pub disks: &'a BTreeMap<String, String>,
+    pub rosetta: bool,
+}
+
+/// Identifiant de disque (vmd) du conteneur `name`.
+pub fn disk_id(name: &str) -> String {
+    format!("c-{name}")
+}
+
+pub fn pod_vm_spec(cri_config: &CriConfig, vm: PodVm<'_>) -> proto::VmSpec {
+    let metadata = vm.config.metadata.clone().unwrap_or_default();
+    let dns = vm.config.dns_config.clone().unwrap_or_default();
+    let mut labels = HashMap::from([
+        (VM_LABEL.to_string(), "true".to_string()),
+        (
+            "oasys.dev/namespace".to_string(),
+            metadata.namespace.clone(),
+        ),
+        ("oasys.dev/pod".to_string(), metadata.name.clone()),
+        ("oasys.dev/uid".to_string(), metadata.uid.clone()),
+    ]);
+    labels.retain(|_, v| !v.is_empty());
+    let mut disks: Vec<proto::Disk> = vm
+        .disks
+        .iter()
+        .map(|(name, path)| proto::Disk {
+            id: disk_id(name),
+            host_path: path.clone(),
+            read_only: false,
+        })
+        .collect();
+    if let Some(tools) = &cri_config.guest_tools {
+        disks.push(proto::Disk {
+            id: "oasys-tools".into(),
+            host_path: tools.display().to_string(),
+            read_only: true,
+        });
+    }
+    proto::VmSpec {
+        id: vm.id.into(),
+        cpus: vm.cpus,
+        memory_mib: vm.memory_mib,
+        kernel: cri_config.guest_kernel.display().to_string(),
+        initfs: cri_config.guest_initfs.display().to_string(),
+        mounts: vec![
+            proto::Mount {
+                host_path: cri_config.kubelet_root().display().to_string(),
+                guest_path: GUEST_KUBELET_ROOT.into(),
+                read_only: false,
+            },
+            proto::Mount {
+                host_path: cri_config.pod_logs().display().to_string(),
+                guest_path: GUEST_POD_LOGS.into(),
+                read_only: true,
+            },
+            proto::Mount {
+                host_path: cri_config.hostpaths().display().to_string(),
+                guest_path: GUEST_HOSTPATHS.into(),
+                read_only: false,
+            },
+            proto::Mount {
+                host_path: cri_config.volumes().display().to_string(),
+                guest_path: GUEST_VOLUMES.into(),
+                read_only: false,
+            },
+        ],
+        nics: vec![proto::Nic {
+            name: "eth0".into(),
+            network: "oasys-pods".into(),
+            mac_address: String::new(),
+            address_cidr: format!("{}/{}", vm.ip, vm.prefix_len),
+            gateway: vm.gateway.to_string(),
+        }],
+        vsock_ports: vec![],
+        labels,
+        rosetta: vm.rosetta,
+        disks,
+        dns_servers: if dns.servers.is_empty() {
+            cri_config.cluster_dns.clone()
+        } else {
+            dns.servers
+        },
+        dns_search: dns.searches,
+        hostname: if vm.config.hostname.is_empty() {
+            metadata.name
+        } else {
+            vm.config.hostname.clone()
+        },
+    }
+}
+
+/// Port TCP de l'agent inspektor-gadget, joignable depuis l'hôte sur l'IP du pod.
+pub const EBPF_AGENT_PORT: u16 = 7474;
+/// Identifiant du processus de l'agent dans la VM.
+pub const EBPF_PROCESS_ID: &str = "oasys-ebpf";
+
+/// Agent eBPF opt-in (`oasys.dev/ebpf: gadget`) : `ig daemon` du disque d'outils, lancé à la
+/// racine de la pod-vm (hors conteneur), journalisé avec les logs du pod.
+pub fn ebpf_agent(
+    cri_config: &CriConfig,
+    vm_id: &str,
+    ip: &str,
+    config: &cri::PodSandboxConfig,
+) -> Option<proto::ProcessSpec> {
+    if config.annotations.get(EBPF_ANNOTATION).map(String::as_str) != Some("gadget") {
+        return None;
+    }
+    cri_config.guest_tools.as_ref()?;
+    let log_dir = cri_config
+        .guest_to_host(&config.log_directory)
+        .unwrap_or_else(|| cri_config.pod_logs());
+    Some(proto::ProcessSpec {
+        vm_id: vm_id.to_string(),
+        process_id: EBPF_PROCESS_ID.into(),
+        args: vec![
+            "/run/oasys/tools/ig".into(),
+            "daemon".into(),
+            format!("--host=tcp://{ip}:{EBPF_AGENT_PORT}"),
+        ],
+        env: vec!["HOST_ROOT=/".into()],
+        cwd: "/".into(),
+        user: Some(proto::User::default()),
+        log_path: log_dir.join("oasys-ebpf.log").display().to_string(),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> cri::PodSandboxConfig {
+        cri::PodSandboxConfig {
+            metadata: Some(cri::PodSandboxMetadata {
+                name: "web".into(),
+                uid: "u1".into(),
+                namespace: "default".into(),
+                attempt: 0,
+            }),
+            hostname: "web".into(),
+            ..Default::default()
+        }
+    }
+
+    fn pod() -> Pod {
+        serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "web", "namespace": "default", "uid": "u1"},
+            "spec": {
+                "initContainers": [{"name": "migrate", "image": "busybox", "resources": {"limits": {"memory": "512Mi"}}}],
+                "containers": [
+                    {"name": "app", "image": "nginx:1.27", "resources": {"limits": {"memory": "256Mi", "cpu": "1500m"}}},
+                    {"name": "sidecar", "image": "busybox", "resources": {"requests": {"memory": "64Mi", "cpu": "0.25"}}}
+                ]
+            }
+        }))
+        .expect("pod")
+    }
+
+    #[test]
+    fn host_namespaces_and_privileged_pods_are_refused() {
+        assert!(validate_sandbox(&config()).is_ok());
+        let mut host_net = config();
+        host_net.linux = Some(cri::LinuxPodSandboxConfig {
+            security_context: Some(cri::LinuxSandboxSecurityContext {
+                namespace_options: Some(cri::NamespaceOption {
+                    network: cri::NamespaceMode::Node as i32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(
+            matches!(validate_sandbox(&host_net), Err(CriError::InvalidArgument(m)) if m.contains("hostNetwork"))
+        );
+        assert!(validate_sandbox(&cri::PodSandboxConfig::default()).is_err());
+    }
+
+    #[test]
+    fn pod_plan_and_vm_size() {
+        let planned = plan_from_pod(&pod());
+        assert_eq!(
+            planned.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["migrate", "app", "sidecar"]
+        );
+        assert_eq!(planned[1].cpu_millis, 1500);
+        assert_eq!(planned[2].memory_bytes, 64 * 1024 * 1024);
+        let (cpus, memory) = vm_size(&config(), &planned);
+        assert_eq!(cpus, 2);
+        assert_eq!(
+            memory,
+            512 + POD_VM_OVERHEAD_MIB,
+            "l'init (512Mi) dépasse la somme applicative (320Mi)"
+        );
+    }
+
+    #[test]
+    fn kubelet_pod_resources_take_precedence() {
+        let mut c = config();
+        c.linux = Some(cri::LinuxPodSandboxConfig {
+            resources: Some(cri::LinuxContainerResources {
+                memory_limit_in_bytes: 1024 * 1024 * 1024,
+                cpu_quota: 50_000,
+                cpu_period: 100_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(vm_size(&c, &[]), (1, 1024 + POD_VM_OVERHEAD_MIB));
+        assert_eq!(
+            vm_size(&config(), &[]).1,
+            DEFAULT_CONTAINER_MEMORY_MIB + POD_VM_OVERHEAD_MIB
+        );
+    }
+
+    #[test]
+    fn annotation_fallback() {
+        let annotations = HashMap::from([(
+            IMAGES_ANNOTATION.to_string(),
+            "app=nginx:1.27, side = busybox".to_string(),
+        )]);
+        let planned = plan_from_annotation(&annotations);
+        assert_eq!(
+            planned[1],
+            PlannedContainer {
+                name: "side".into(),
+                image: "busybox".into(),
+                memory_bytes: 128 * 1024 * 1024,
+                cpu_millis: 0,
+                init: false
+            }
+        );
+    }
+
+    #[test]
+    fn vm_spec_shares_kubelet_paths_and_labels_the_vm() {
+        let cri_config = CriConfig {
+            cri_socket: "/c".into(),
+            vmd_socket: "/v".into(),
+            state_dir: "/s".into(),
+            guest_kernel: "/k".into(),
+            guest_initfs: "/i".into(),
+            guest_tools: Some("/t.ext4".into()),
+            pod_subnet: "10.244.0.0/16".parse().expect("cidr"),
+            cluster_dns: vec!["10.96.0.10".into()],
+            registry_mirror: None,
+            streaming_addr: "10.244.0.1:10010".parse().expect("addr"),
+            metrics_addr: "127.0.0.1:9465".parse().expect("addr"),
+            kubeconfig_context: None,
+        };
+        let disks = BTreeMap::from([(
+            "app".to_string(),
+            "/s/images/containers/sb/app.ext4".to_string(),
+        )]);
+        let spec = pod_vm_spec(
+            &cri_config,
+            PodVm {
+                id: "sb",
+                config: &config(),
+                ip: Ipv4Addr::new(10, 244, 0, 5),
+                prefix_len: 16,
+                gateway: Ipv4Addr::new(10, 244, 0, 1),
+                cpus: 1,
+                memory_mib: 176,
+                disks: &disks,
+                rosetta: false,
+            },
+        );
+        assert_eq!(spec.labels.get(VM_LABEL).map(String::as_str), Some("true"));
+        assert_eq!(spec.mounts[0].guest_path, "/var/lib/kubelet");
+        assert_eq!(spec.mounts[0].host_path, "/s/kubelet");
+        assert_eq!(spec.nics[0].address_cidr, "10.244.0.5/16");
+        assert_eq!(
+            spec.disks.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["c-app", "oasys-tools"]
+        );
+        assert_eq!(spec.dns_servers, ["10.96.0.10"]);
+        assert!(
+            spec.mounts
+                .iter()
+                .any(|m| m.guest_path == GUEST_VOLUMES && m.host_path == "/s/volumes")
+        );
+
+        assert!(ebpf_agent(&cri_config, "sb", "10.244.0.5", &config()).is_none());
+        let mut opted_in = config();
+        opted_in
+            .annotations
+            .insert(EBPF_ANNOTATION.into(), "gadget".into());
+        let agent = ebpf_agent(&cri_config, "sb", "10.244.0.5", &opted_in).expect("agent");
+        assert!(
+            agent.container_id.is_empty(),
+            "l'agent tourne à la racine de la VM"
+        );
+        assert_eq!(
+            agent.args,
+            [
+                "/run/oasys/tools/ig",
+                "daemon",
+                "--host=tcp://10.244.0.5:7474"
+            ]
+        );
+        let without_tools = CriConfig {
+            guest_tools: None,
+            ..cri_config
+        };
+        assert!(ebpf_agent(&without_tools, "sb", "10.244.0.5", &opted_in).is_none());
+    }
+}

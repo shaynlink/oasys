@@ -1,0 +1,19 @@
+[package]
+name = "oasys-cri-proto"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Code gRPC généré pour CRI v1 (kubelet) et l'API oasys-vmd"
+
+[dependencies]
+prost.workspace = true
+prost-types = "0.14"
+tonic.workspace = true
+tonic-prost.workspace = true
+
+[build-dependencies]
+tonic-prost-build.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

@@ -1,4 +1,11 @@
-use anyhow::{bail, Context, Result};
+use crate::cache::init_cache_manifests;
+use crate::internal_db::InternalDb;
+use crate::kube_client::OasysKubeClient;
+use crate::platform::{PlatformComponent, PlatformInstallOptions, install_platform};
+use crate::platform_catalog::{PlatformProfile, profile_components};
+use crate::stack::{ALL_STACK_COMPONENTS, StackDeployOptions, apply_component};
+use crate::state::OasysPaths;
+use anyhow::{Context, Result, bail};
 use std::process::Command;
 
 #[derive(Debug, Clone)]
@@ -12,10 +19,7 @@ pub struct ClusterSpec {
 /// Returns the ordered list of shell commands to bootstrap `apple/container`, `container k8s`, and Cilium.
 pub fn bootstrap_commands(spec: &ClusterSpec) -> Vec<(String, Vec<String>)> {
     vec![
-        (
-            "container".into(),
-            vec!["system".into(), "start".into()],
-        ),
+        ("container".into(), vec!["system".into(), "start".into()]),
         (
             "container".into(),
             vec![
@@ -51,10 +55,7 @@ pub fn bootstrap_commands(spec: &ClusterSpec) -> Vec<(String, Vec<String>)> {
                 "https://helm.cilium.io/".into(),
             ],
         ),
-        (
-            "helm".into(),
-            vec!["repo".into(), "update".into()],
-        ),
+        ("helm".into(), vec!["repo".into(), "update".into()]),
         (
             "helm".into(),
             vec![
@@ -90,11 +91,24 @@ pub fn print_plan(spec: &ClusterSpec) {
     }
 }
 
-/// Executes (or dry-runs) cluster creation and Cilium CNI installation.
-pub fn cluster_up(spec: &ClusterSpec, dry_run: bool) -> Result<()> {
+/// Executes (or dry-runs) cluster creation, Cilium CNI, and optional internal stack bootstrap.
+pub fn cluster_up(
+    paths: &OasysPaths,
+    spec: &ClusterSpec,
+    tld: &str,
+    with_internal_stack: bool,
+    with_platform: bool,
+    dry_run: bool,
+) -> Result<()> {
     let cmds = bootstrap_commands(spec);
     if dry_run {
         print_plan(spec);
+        if with_internal_stack {
+            println!(
+                "\nBootstrap interne automatique (oasys-platform + oasys-cache + oasys-observability):"
+            );
+            bootstrap_internal_stack(paths, tld, true, with_platform, Some(&spec.name), true)?;
+        }
         return Ok(());
     }
 
@@ -108,6 +122,87 @@ pub fn cluster_up(spec: &ClusterSpec, dry_run: bool) -> Result<()> {
             bail!("La commande `{bin} {}` a échoué", args.join(" "));
         }
     }
+
+    if with_internal_stack {
+        bootstrap_internal_stack(paths, tld, true, with_platform, Some(&spec.name), false)?;
+    }
+    Ok(())
+}
+
+/// Deploys Oasys's internal infrastructure on top of the shared platform backends:
+/// the single PostgreSQL, Valkey and zot registry first (consumed by the observability stack,
+/// the package caches and projects), then the package caches, the self-built observability stack
+/// (`kube-state-metrics` + Grafana + Mimir + Loki + Tempo + Pyroscope + Alloy + OpenTelemetry +
+/// Beyla + Faro + Prometheus + k6) and finally the `core` platform profile.
+pub fn bootstrap_internal_stack(
+    paths: &OasysPaths,
+    tld: &str,
+    with_postgres: bool,
+    with_platform: bool,
+    cluster: Option<&str>,
+    dry_run: bool,
+) -> Result<()> {
+    paths.ensure_layout()?;
+    let options = PlatformInstallOptions {
+        cluster: cluster.map(str::to_string),
+        tld: tld.to_string(),
+        ignore_budget: false,
+        upgrade_requested: false,
+    };
+
+    println!("Backends partagés Oasys (Postgres CNPG, Valkey, registre zot):");
+    install_platform(
+        paths,
+        &[
+            PlatformComponent::Postgres,
+            PlatformComponent::Valkey,
+            PlatformComponent::Zot,
+        ],
+        &options,
+        dry_run,
+    )?;
+
+    let cache_dir = init_cache_manifests(paths, None)?;
+    let cache_file = cache_dir.join("oasys-cache.yaml");
+    if dry_run {
+        let suffix = cluster
+            .map(|context| format!(" --context {context}"))
+            .unwrap_or_default();
+        println!(
+            "  kubectl apply --server-side -f {}{suffix}",
+            cache_file.display()
+        );
+    } else {
+        let client = OasysKubeClient::connect(cluster)?;
+        for label in client.apply_yaml_file(&cache_file)? {
+            println!("    applied {label}");
+        }
+    }
+
+    let deploy_opts = StackDeployOptions {
+        tld: tld.to_string(),
+        image: None,
+        tls: true,
+        with_postgres,
+    };
+    for &component in ALL_STACK_COMPONENTS {
+        apply_component(paths, component, &deploy_opts, dry_run)?;
+    }
+
+    if with_platform {
+        println!(
+            "\nProfil plateforme `core` (storage, cert-manager, Postgres, Valkey, NATS, Dapr, OpenFeature):"
+        );
+        install_platform(
+            paths,
+            &profile_components(PlatformProfile::Core),
+            &options,
+            dry_run,
+        )?;
+    }
+
+    let db = InternalDb::open(paths)?;
+    db.record_audit("cluster_bootstrap_internal", tld)?;
     Ok(())
 }
 

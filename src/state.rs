@@ -82,8 +82,12 @@ impl OasysPaths {
 /// Writes a regular file after ensuring its parent directory exists.
 pub fn write_file_ensuring_parent(path: &Path, contents: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Création du dossier parent impossible: {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Création du dossier parent impossible: {}",
+                parent.display()
+            )
+        })?;
     }
     fs::write(path, contents).with_context(|| format!("Écriture impossible: {}", path.display()))
 }
@@ -95,8 +99,9 @@ pub fn write_secret_file(path: &Path, contents: &str) -> Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(path, perms)
-            .with_context(|| format!("Application des droits 0600 impossible: {}", path.display()))?;
+        fs::set_permissions(path, perms).with_context(|| {
+            format!("Application des droits 0600 impossible: {}", path.display())
+        })?;
     }
     Ok(())
 }

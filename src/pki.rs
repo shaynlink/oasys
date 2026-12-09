@@ -1,6 +1,6 @@
 use crate::config::validate_dns_name;
-use crate::state::{write_file_ensuring_parent, write_secret_file, OasysPaths};
-use anyhow::{bail, Context, Result};
+use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
+use anyhow::{Context, Result, bail};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, SanType,
@@ -75,9 +75,8 @@ pub fn issue_domain_cert(
     let primary = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     validate_dns_name(&primary)?;
 
-    let ca_cert_pem = fs::read_to_string(paths.root_ca_cert()).with_context(|| {
-        "Root CA absente — lance d'abord `oasys ca init`".to_string()
-    })?;
+    let ca_cert_pem = fs::read_to_string(paths.root_ca_cert())
+        .with_context(|| "Root CA absente — lance d'abord `oasys ca init`".to_string())?;
     let ca_key_pem = fs::read_to_string(paths.root_ca_key()).with_context(|| {
         "Clé privée Root CA absente — lance d'abord `oasys ca init`".to_string()
     })?;
@@ -229,17 +228,15 @@ mod tests {
 
         let status = ca_status(&paths).unwrap();
         assert!(status.initialized);
-        assert!(status
-            .subject
-            .unwrap()
-            .contains("Oasys Local Development Root CA"));
+        assert!(
+            status
+                .subject
+                .unwrap()
+                .contains("Oasys Local Development Root CA")
+        );
 
-        let issued = issue_domain_cert(
-            &paths,
-            "disblock.oasys",
-            &["api.disblock.oasys".into()],
-        )
-        .unwrap();
+        let issued =
+            issue_domain_cert(&paths, "disblock.oasys", &["api.disblock.oasys".into()]).unwrap();
         let leaf_pem = fs::read_to_string(&issued.cert_pem).unwrap();
         let parsed = pem::parse(&leaf_pem).unwrap();
         let (_, x509) = x509_parser::parse_x509_certificate(parsed.contents()).unwrap();

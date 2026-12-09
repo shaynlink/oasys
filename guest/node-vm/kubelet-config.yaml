@@ -1,0 +1,31 @@
+# KubeletConfiguration du nœud oasys-cri (gabarit : {{CLUSTER_DNS}} remplacé par `oasys cri up`).
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+authentication:
+  anonymous:
+    enabled: false
+  webhook:
+    enabled: true
+  x509:
+    clientCAFile: /etc/kubernetes/pki/ca.crt
+authorization:
+  mode: Webhook
+containerRuntimeEndpoint: unix:///run/oasys/cri.sock
+imageServiceEndpoint: unix:///run/oasys/cri.sock
+# Chaque pod est une VM : pas de hiérarchie cgroup côté nœud.
+cgroupDriver: cgroupfs
+cgroupsPerQOS: false
+enforceNodeAllocatable: []
+failSwapOn: false
+localStorageCapacityIsolation: false
+maxPods: 110
+podPidsLimit: 4096
+# RunPodSandbox télécharge les images et prépare les disques (ADR-003).
+runtimeRequestTimeout: 10m
+serializeImagePulls: false
+clusterDomain: cluster.local
+clusterDNS:
+  - "{{CLUSTER_DNS}}"
+tlsCertFile: /etc/kubernetes/pki/kubelet-server.crt
+tlsPrivateKeyFile: /etc/kubernetes/pki/kubelet-server.key
+rotateCertificates: false
