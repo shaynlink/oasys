@@ -24,9 +24,13 @@ jobs:
     # oasys-vmd-client et les tests de rootfs supposent macOS (clonefile, sysctl hw.memsize).
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v5
-        with:
-          path: oasys
+      # Dépôt en SHA-256 : actions/checkout ne sait pas récupérer ses commits, d'où un fetch explicite.
+      - name: Checkout (SHA-256)
+        run: |
+          git init -q --object-format=sha256 "oasys"
+          git -C "oasys" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C "oasys" fetch -q --depth 1 --no-tags origin "$GITHUB_SHA"
+          git -C "oasys" checkout -q --detach FETCH_HEAD
       - uses: actions/checkout@v5
         with:
           repository: shaynlink/lilia
@@ -64,7 +68,14 @@ jobs:
       run:
         working-directory: swift/oasys-vmd
     steps:
-      - uses: actions/checkout@v5
+      # Dépôt en SHA-256 : actions/checkout ne sait pas récupérer ses commits, d'où un fetch explicite.
+      - name: Checkout (SHA-256)
+        working-directory: .
+        run: |
+          git init -q --object-format=sha256 "."
+          git -C "." remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C "." fetch -q --depth 1 --no-tags origin "$GITHUB_SHA"
+          git -C "." checkout -q --detach FETCH_HEAD
       # swift-collections (dépendance de Containerization) exige Swift 6.4, soit Xcode 27.
       - uses: maxim-lobanov/setup-xcode@v1
         with:
