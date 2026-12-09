@@ -190,7 +190,13 @@ impl Vmd for FakeVmd {
     async fn spawn(&self, r: Request<proto::ProcessSpec>) -> Reply<proto::SpawnResponse> {
         let spec = r.into_inner();
         self.running(&spec.vm_id)?;
-        if !self.state().mounted.contains(&spec.rootfs_target) {
+        let foreign = self.state().vms[&spec.vm_id].0.guest_os != proto::GuestOs::Linux as i32;
+        if foreign != spec.rootfs_target.is_empty() {
+            return Err(Status::invalid_argument(
+                "rootfs_target incohérent avec l'invité",
+            ));
+        }
+        if !foreign && !self.state().mounted.contains(&spec.rootfs_target) {
             return Err(Status::failed_precondition("rootfs non monté"));
         }
         let (tx, _) = watch::channel(None);
@@ -342,6 +348,9 @@ async fn harness() -> Harness {
         streaming_addr: "127.0.0.1:0".parse().expect("addr"),
         metrics_addr: "127.0.0.1:0".parse().expect("addr"),
         kubeconfig_context: None,
+        darwin_runtime: Some(oasys_cri::guest::DarwinRuntime { run_as: None }),
+        node_name: "oasys-node".into(),
+        windows_vms: 2,
     };
     let vmd = VmdClient::connect(&vmd_socket).await.expect("vmd");
     let runtime = Runtime::new(config.clone(), vmd, None).expect("runtime");
@@ -359,6 +368,8 @@ async fn harness() -> Harness {
                 ..Default::default()
             },
             architecture: "arm64".into(),
+            os: "linux".into(),
+            vm: None,
             size_bytes: 0,
             pulled_at_ms: 0,
         })
@@ -487,8 +498,9 @@ async fn kubelet_lifecycle_end_to_end() {
             .iter()
             .map(|d| d.id.as_str())
             .collect::<Vec<_>>(),
-        ["c-app"]
+        ["c-app", "oasys-scratch"]
     );
+    assert!(h.fake.state().mounted.contains("/run/oasys/scratch"));
     assert_eq!(vm_spec.memory_mib, 128 + 48);
 
     let refused = h
@@ -936,4 +948,136 @@ async fn exec_over_websocket_v5() {
         String::from_utf8_lossy(&status),
         r#"{"metadata":{},"status":"Success"}"#
     );
+}
+
+#[tokio::test]
+async fn foreign_guests_route_by_runtime_handler() {
+    let mut h = harness().await;
+    h.runtime
+        .images
+        .put(&ImageRecord {
+            id: format!("sha256:{}", "d".repeat(64)),
+            repo_tags: vec!["ghcr.io/acme/runner-darwin:1".into()],
+            repo_digests: vec![],
+            manifest_digest: format!("sha256:{}", "e".repeat(64)),
+            layers: vec![],
+            config: RuntimeConfig {
+                cmd: vec!["/bin/echo".into(), "hi".into()],
+                ..Default::default()
+            },
+            architecture: "arm64".into(),
+            os: "darwin".into(),
+            vm: None,
+            size_bytes: 0,
+            pulled_at_ms: 0,
+        })
+        .expect("image darwin");
+    let run = |name: &str, handler: &str, image: &str| cri::RunPodSandboxRequest {
+        config: Some(sandbox_config(
+            name,
+            &[("oasys.dev/images", &format!("runner={image}"))],
+        )),
+        runtime_handler: handler.into(),
+    };
+
+    let unknown = h
+        .client
+        .run_pod_sandbox(run("k", "kata", "ghcr.io/acme/runner-darwin:1"))
+        .await
+        .expect_err("handler inconnu");
+    assert_eq!(unknown.code(), Code::InvalidArgument);
+    let wrong_image = h
+        .client
+        .run_pod_sandbox(run("m", "macos", "docker.io/library/busybox:1.37"))
+        .await
+        .expect_err("image Linux pour une VM macOS");
+    assert_eq!(wrong_image.code(), Code::InvalidArgument);
+    assert!(
+        h.fake.state().vms.is_empty(),
+        "aucune VM laissée par les échecs"
+    );
+
+    let sandbox = h
+        .client
+        .run_pod_sandbox(run("dw", "darwin", "ghcr.io/acme/runner-darwin:1"))
+        .await
+        .expect("sandbox darwin")
+        .into_inner()
+        .pod_sandbox_id;
+    let spec = h.fake.state().vms[&sandbox].0.clone();
+    assert_eq!(spec.guest_os, proto::GuestOs::Darwin as i32);
+    assert!(spec.nics.is_empty() && spec.disks.is_empty() && spec.kernel.is_empty());
+    let Some(proto::vm_spec::Boot::Darwin(host)) = &spec.boot else {
+        panic!("boot darwin attendu : {:?}", spec.boot);
+    };
+    assert!(host.sandbox && Path::new(&host.root).is_dir());
+    let status = h
+        .client
+        .pod_sandbox_status(cri::PodSandboxStatusRequest {
+            pod_sandbox_id: sandbox.clone(),
+            verbose: false,
+        })
+        .await
+        .expect("status")
+        .into_inner()
+        .status
+        .expect("status");
+    assert_eq!(
+        status.network.expect("network").ip,
+        "10.244.0.1",
+        "réseau de l'hôte"
+    );
+
+    let mount = cri::Mount {
+        container_path: "/var/run/secrets/kubernetes.io/serviceaccount".into(),
+        host_path: "/var/lib/kubelet/pods/uid-dw/volumes/kubernetes.io~projected/token".into(),
+        readonly: true,
+        ..Default::default()
+    };
+    let container = h
+        .client
+        .create_container(cri::CreateContainerRequest {
+            pod_sandbox_id: sandbox.clone(),
+            config: Some(container_config(
+                "runner",
+                "ghcr.io/acme/runner-darwin:1",
+                &[],
+                vec![mount],
+            )),
+            sandbox_config: Some(sandbox_config("dw", &[])),
+        })
+        .await
+        .expect("conteneur darwin")
+        .into_inner()
+        .container_id;
+    h.client
+        .start_container(cri::StartContainerRequest {
+            container_id: container.clone(),
+        })
+        .await
+        .expect("démarrage");
+    let second = h
+        .client
+        .create_container(cri::CreateContainerRequest {
+            pod_sandbox_id: sandbox.clone(),
+            config: Some(container_config(
+                "sidecar",
+                "ghcr.io/acme/runner-darwin:1",
+                &[],
+                vec![],
+            )),
+            sandbox_config: Some(sandbox_config("dw", &[])),
+        })
+        .await
+        .expect_err("un seul conteneur hors Linux");
+    assert_eq!(second.code(), Code::FailedPrecondition);
+    let handlers = h
+        .client
+        .status(cri::StatusRequest { verbose: false })
+        .await
+        .expect("status")
+        .into_inner()
+        .runtime_handlers;
+    assert!(handlers.iter().any(|r| r.name == "darwin"));
+    assert!(handlers.iter().any(|r| r.name == "macos"));
 }

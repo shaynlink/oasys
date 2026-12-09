@@ -70,8 +70,10 @@ public enum OciSpecBuilder {
             args: spec.args,
             cwd: spec.cwd.isEmpty ? "/" : spec.cwd,
             env: env,
-            noNewPrivileges: spec.noNewPrivileges,
-            capabilities: capabilities(add: spec.addCapabilities, drop: spec.dropCapabilities),
+            noNewPrivileges: spec.privileged ? false : spec.noNewPrivileges,
+            capabilities: spec.privileged
+                ? Containerization.LinuxCapabilities.allCapabilities.toOCI()
+                : capabilities(add: spec.addCapabilities, drop: spec.dropCapabilities),
             user: ContainerizationOCI.User(
                 uid: spec.user.uid,
                 gid: spec.user.gid,
@@ -135,8 +137,9 @@ public enum OciSpecBuilder {
                         LinuxNamespace(type: .pid),
                         LinuxNamespace(type: .uts),
                     ],
-                    maskedPaths: LinuxContainer.defaultMaskedPaths(),
-                    readonlyPaths: LinuxContainer.defaultReadonlyPaths()
+                    // Privilégié (ADR-008) : /proc et /sys entiers, la frontière est la pod-VM.
+                    maskedPaths: spec.privileged ? [] : LinuxContainer.defaultMaskedPaths(),
+                    readonlyPaths: spec.privileged ? [] : LinuxContainer.defaultReadonlyPaths()
                 )
             )
         }

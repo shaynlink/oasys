@@ -405,7 +405,10 @@ impl RuntimeService for CriService {
                 ],
             }),
             info,
-            runtime_handlers: vec![handler(""), handler(RUNTIME_NAME)],
+            runtime_handlers: crate::guest::GuestKind::handlers(&self.runtime.config)
+                .into_iter()
+                .map(handler)
+                .collect(),
             features: Some(cri::RuntimeFeatures::default()),
         })
     }

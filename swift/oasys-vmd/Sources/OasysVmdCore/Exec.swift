@@ -15,6 +15,10 @@ public enum ExecSession {
         let requests = ExclusiveIterator(requests)
         let spec = start.process
         try validateIdentifier(spec.processID, kind: "exec")
+        if machine.guestOS != .linux {
+            return try await GuestAgentOperations.exec(
+                start: start, requests: requests, response: response, machine: machine)
+        }
         let role = ProcessRole(spec)
         if case .containerInit = role {
             throw VmdError.invalidArgument("exec : process_id doit différer du container_id")

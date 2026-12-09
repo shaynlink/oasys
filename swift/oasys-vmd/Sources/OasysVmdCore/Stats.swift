@@ -78,6 +78,14 @@ public enum VmStatsCollector {
     public static func collect(
         id: String, machine: any Machine, containerIDs: [String]
     ) async throws -> Oasys_Vmd_V1_VmStats {
+        if machine.guestOS != .linux {
+            var stats = try await GuestAgentOperations.stats(id: id, machine: machine, containerIDs: containerIDs)
+            if let pid = machine.hostPid, let usage = VirtualizationProcesses.usage(pid: pid) {
+                stats.hostFootprintBytes = usage.footprintBytes
+                stats.energyMj = usage.energyNanojoules / 1_000_000
+            }
+            return stats
+        }
         var stats = Oasys_Vmd_V1_VmStats.with {
             $0.id = id
             $0.timestampNs = Date().unixNanos

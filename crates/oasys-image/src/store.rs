@@ -14,6 +14,9 @@ pub struct LayerRecord {
     pub digest: String,
     pub media_type: String,
     pub size: u64,
+    /// Annotations OCI de la couche (tailles décompressées des disques de VM Tart).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub annotations: BTreeMap<String, String>,
 }
 
 /// Configuration d'exécution issue de la config OCI de l'image.
@@ -39,8 +42,18 @@ pub struct ImageRecord {
     pub layers: Vec<LayerRecord>,
     pub config: RuntimeConfig,
     pub architecture: String,
+    /// OS de la config OCI : `linux` (conteneur), `darwin` ou `windows` (image de VM).
+    #[serde(default = "linux")]
+    pub os: String,
+    /// Image de VM au format Tart (ADR-010), `None` pour une image de conteneur.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm: Option<crate::vm_image::VmImageInfo>,
     pub size_bytes: u64,
     pub pulled_at_ms: u64,
+}
+
+fn linux() -> String {
+    "linux".into()
 }
 
 impl ImageRecord {
@@ -111,7 +124,7 @@ impl ImageStore {
     }
 
     /// Écrit des octets en mémoire comme blob (config d'image).
-    pub(crate) async fn write_blob(&self, digest: &str, data: &[u8]) -> Result<PathBuf> {
+    pub async fn write_blob(&self, digest: &str, data: &[u8]) -> Result<PathBuf> {
         let temp = self.temp_path(digest_hex(digest)?);
         let mut file = tokio::fs::File::create(&temp).await.map_err(io(&temp))?;
         file.write_all(data).await.map_err(io(&temp))?;

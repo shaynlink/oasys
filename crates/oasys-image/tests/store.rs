@@ -28,10 +28,13 @@ fn record(id: &str, tags: &[&str], layers: &[&str]) -> ImageRecord {
                 digest: d.to_string(),
                 media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
                 size: 3,
+                annotations: Default::default(),
             })
             .collect(),
         config: RuntimeConfig::default(),
         architecture: "arm64".into(),
+        os: "linux".into(),
+        vm: None,
         size_bytes: 3,
         pulled_at_ms: 0,
     }

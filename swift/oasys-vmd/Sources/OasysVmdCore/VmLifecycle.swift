@@ -14,6 +14,8 @@ public enum GuestPaths {
     public static let vmState = "/run/oasys/vm"
     /// Identifiant réservé du disque d'outils invités (nft, agents eBPF), monté en lecture seule.
     public static let toolsDiskID = "oasys-tools"
+    /// Disque ext4 local des emptyDir (ADR-009), monté par `MountRootfs` comme un pseudo-conteneur.
+    public static let scratchID = "oasys-scratch"
     /// Clé `mountsByID` regroupant les partages virtiofs du `VmSpec`.
     public static let sharesID = "oasys-shares"
 
@@ -82,7 +84,7 @@ public struct ContainerizationMachineFactory: MachineFactory {
             mountsByID: mountsByID,
             bootLog: .file(path: bootLogDirectory.appendingPathComponent("\(spec.id).boot.log"), append: false)
         )
-        let instance = try await manager.create(config: StandardVMConfig(configuration: configuration))
+        let instance = try manager.create(config: StandardVMConfig(configuration: configuration))
         return ContainerizationMachine(spec: spec, instance: instance, hostStateDirectory: vmState, logger: logger)
     }
 }

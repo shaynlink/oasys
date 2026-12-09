@@ -57,3 +57,72 @@ Pannes courantes :
   d'outils doit exister (`--tools`).
 - **Volume vide côté pod** : le lien `…/volumes/kubernetes.io~csi/<pv>/mount` doit pointer vers
   `/var/lib/oasys/volumes/<pv>` (ADR-007).
+
+## Docker-in-Docker
+Un conteneur privilégié l'est dans sa pod-VM seulement (ADR-008) :
+```yaml
+spec:
+  runtimeClassName: oasys
+  containers:
+    - name: dind
+      image: docker:dind
+      securityContext: { privileged: true }
+      volumeMounts: [{ name: docker, mountPath: /var/lib/docker }]
+  volumes: [{ name: docker, emptyDir: {} }]   # disque ext4 local de la VM (ADR-009)
+```
+Taille du disque des emptyDir : annotation de pod `oasys.dev/scratch-size: 40Gi` (20 Gio par
+défaut, fichier creux).
+
+## Runners GitHub Actions (ARC)
+1. Crée le Secret toi-même dans le namespace du projet (`<project>-<environment>`) : GitHub App
+   (recommandé : `github_app_id`, `github_app_installation_id`, `github_app_private_key`) ou
+   PAT (`github_token`). Oasys ne saisit jamais ce secret, il le référence.
+2. Déclare les runners dans `oasys.yaml` (voir `examples/oasys.yaml`, section `ci.runners`) ;
+   modes `linux-dind`, `linux-kubernetes`, `macos`, `windows`, `darwin`.
+3. `oasys env apply -f oasys.yaml` installe le contrôleur ARC (namespace `arc-systems`) puis
+   une scale set par runner (`runs-on: <name>`).
+- **Dépôt public** : exige l'approbation des workflows des forks (Settings → Actions →
+  « Require approval for all outside collaborators ») ; un fork pourrait sinon exécuter du
+  code sur ton Mac.
+- Les runners doivent joindre `github.com` : la politique d'egress du projet doit l'autoriser.
+
+## Pods macOS
+1. Image « oasys-ready » (une fois ; `sudo` demandé pour poser l'agent en root:wheel) :
+   ```bash
+   cargo build --release -p oasys-guest-agent
+   oasys vm image build macos --from ghcr.io/cirruslabs/macos-tahoe-base:latest
+   ```
+2. Pod : `runtimeClassName: oasys-macos`, image `127.0.0.1:5050/oasys/macos-tahoe:oasys`,
+   `resources.limits: {oasys.dev/macos-vm: 1}`. Deux pods macOS au plus (licence).
+- Pas de volumes du kubelet ni de conteneur d'init (ADR-010). Journal de l'agent dans la VM :
+  `/var/log/oasys-guest-agent.log`.
+
+## Pods Windows
+1. Prérequis : `brew install qemu swtpm` (vérifier avec `oasys doctor`), une ISO Windows 11
+   ARM64 et l'ISO virtio-win, fournies par toi.
+2. Agent Windows : `cargo xwin build --release -p oasys-guest-agent --target
+   aarch64-pc-windows-msvc` (cargo-xwin télécharge le CRT et le SDK Microsoft : leur licence
+   est à accepter par toi).
+3. Image dorée (≈ 30–60 min, sans écran ; journal série dans `~/.oasys/vm/images/windows-*/`) :
+   ```bash
+   oasys vm image build windows --iso ~/Downloads/Win11_ARM64.iso --drivers ~/Downloads/virtio-win.iso
+   ```
+4. Pod : `runtimeClassName: oasys-windows`, image `127.0.0.1:5050/oasys/windows-11:arm64`,
+   `resources.limits: {oasys.dev/windows-vm: 1}` (`oasys-cri --windows-vms N`, 2 par défaut).
+- Services TCP joignables par leur ClusterIP, DNS du cluster ; NetworkPolicy non appliquées.
+
+## Runtime Darwin (sans VM)
+1. `oasys cri up --enable-darwin-runtime` (RuntimeClass `oasys-darwin`).
+2. Recommandé : un utilisateur dédié, puis `--darwin-run-as _oasysdarwin` :
+   ```bash
+   sudo dscl . -create /Users/_oasysdarwin
+   sudo dscl . -create /Users/_oasysdarwin UniqueID 450
+   sudo dscl . -create /Users/_oasysdarwin PrimaryGroupID 20
+   sudo dscl . -create /Users/_oasysdarwin UserShell /usr/bin/false
+   sudo dscl . -create /Users/_oasysdarwin NFSHomeDirectory /var/empty
+   sudo dscl . -create /Users/_oasysdarwin IsHidden 1
+   echo "$USER ALL=(_oasysdarwin) NOPASSWD: ALL" | sudo tee /etc/sudoers.d/oasys-darwin
+   sudo chmod 440 /etc/sudoers.d/oasys-darwin
+   ```
+- Réseau de l'hôte : l'IP du pod est la passerelle, les ports ne sont pas isolés. Réservé à du
+  code de confiance (ADR-012).

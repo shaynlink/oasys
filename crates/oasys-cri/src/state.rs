@@ -36,6 +36,9 @@ pub struct SandboxRecord {
     pub rosetta: bool,
     pub cpus: u32,
     pub memory_mib: u64,
+    /// Invité du sandbox (`runtime_handler`), Linux pour les états antérieurs.
+    #[serde(default)]
+    pub guest: crate::guest::GuestKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

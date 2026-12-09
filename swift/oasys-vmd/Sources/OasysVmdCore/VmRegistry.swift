@@ -45,9 +45,7 @@ public actor VmRegistry {
         guard spec.cpus > 0, spec.memoryMib >= 64 else {
             throw VmdError.invalidArgument("vm \(spec.id) : au moins 1 CPU et 64 MiB")
         }
-        guard !spec.kernel.isEmpty, !spec.initfs.isEmpty else {
-            throw VmdError.invalidArgument("vm \(spec.id) : kernel et initfs requis")
-        }
+        try validateGuest(spec)
         var diskIDs = Set<String>()
         for disk in spec.disks {
             try validateIdentifier(disk.id, kind: "disque")
@@ -126,6 +124,57 @@ public actor VmRegistry {
         }
         return (vm.machine, vm.spec)
     }
+
+    /// Contraintes par OS invité (ADR-010 à 012) et affichage réservé (ADR-011).
+    private func validateGuest(_ spec: Oasys_Vmd_V1_VmSpec) throws {
+        if spec.hasDisplay, spec.display.kind != .displayNone {
+            throw VmdError.unsupported("affichage graphique \(String(describing: spec.display.kind)) (ADR-011 : seul DISPLAY_NONE)")
+        }
+        switch spec.guestOs {
+        case .linux:
+            guard spec.boot == nil else {
+                throw VmdError.invalidArgument("vm \(spec.id) : boot macos/uefi incompatible avec un invité Linux")
+            }
+            guard !spec.kernel.isEmpty, !spec.initfs.isEmpty else {
+                throw VmdError.invalidArgument("vm \(spec.id) : kernel et initfs requis")
+            }
+        case .darwin:
+            guard case .darwin = spec.boot else {
+                throw VmdError.invalidArgument("vm \(spec.id) : boot.darwin requis")
+            }
+            guard spec.disks.isEmpty, spec.mounts.isEmpty, spec.nics.isEmpty, !spec.rosetta else {
+                throw VmdError.unsupported("disques, partages, NIC et Rosetta sur le runtime Darwin (réseau de l'hôte)")
+            }
+        case .macos, .windows:
+            let expected: Bool
+            switch spec.boot {
+            case .macos: expected = spec.guestOs == .macos
+            case .uefi: expected = spec.guestOs == .windows
+            default: expected = false
+            }
+            guard expected else {
+                throw VmdError.invalidArgument("vm \(spec.id) : boot.\(spec.guestOs == .macos ? "macos" : "uefi") requis")
+            }
+            guard spec.disks.isEmpty, spec.mounts.isEmpty, !spec.rosetta else {
+                throw VmdError.unsupported("disques, partages virtiofs et Rosetta hors invité Linux")
+            }
+            guard spec.nics.count <= 1 else {
+                throw VmdError.unsupported("plusieurs NIC hors invité Linux")
+            }
+            if spec.guestOs == .macos, vms[spec.id] == nil {
+                let active = vms.values.filter { $0.spec.guestOs == .macos && $0.state != .stopped }.count
+                guard active < Self.maxConcurrentMacOSVMs else {
+                    throw VmdError.failedPrecondition(
+                        "licence macOS : au plus \(Self.maxConcurrentMacOSVMs) VM macOS simultanées par hôte")
+                }
+            }
+        case .UNRECOGNIZED(let value):
+            throw VmdError.invalidArgument("vm \(spec.id) : guest_os \(value) inconnu")
+        }
+    }
+
+    /// Licence macOS : deux instances virtualisées au plus par machine (ADR-010).
+    public static let maxConcurrentMacOSVMs = 2
 
     private func lookup(_ id: String) throws -> ManagedVm {
         guard let vm = vms[id] else {

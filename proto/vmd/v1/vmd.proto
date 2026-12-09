@@ -88,6 +88,72 @@ message VmSpec {
   repeated string dns_servers = 12;
   repeated string dns_search = 13;
   string hostname = 14;
+  // Système invité. LINUX démarre `kernel` + `initfs` (Containerization) ; les autres
+  // systèmes décrivent leur démarrage dans `boot`.
+  GuestOs guest_os = 15;
+  oneof boot {
+    MacOSBoot macos = 16;
+    UefiBoot uefi = 17;
+    DarwinHost darwin = 19;
+  }
+  // Affichage : seul DISPLAY_NONE (sans écran) est servi pour l'instant (ADR-011).
+  Display display = 18;
+}
+
+enum GuestOs {
+  GUEST_OS_LINUX = 0;
+  GUEST_OS_MACOS = 1;
+  GUEST_OS_WINDOWS = 2;
+  // Runtime Darwin sans VM (ADR-012) : processus confinés sur l'hôte, réseau de l'hôte.
+  GUEST_OS_DARWIN = 3;
+}
+
+// VM macOS native (Virtualization.framework). Fichiers issus d'une image OCI au format Tart,
+// clonés par VM.
+message MacOSBoot {
+  // Disque de démarrage (image brute APFS).
+  string disk = 1;
+  // Stockage auxiliaire (NVRAM).
+  string nvram = 2;
+  // VZMacHardwareModel.dataRepresentation en base64 (champ `hardwareModel` d'une image Tart).
+  string hardware_model = 3;
+  // VZMacMachineIdentifier.dataRepresentation en base64 ; vide = identifiant neuf (VM clonée).
+  string machine_identifier = 4;
+}
+
+// VM UEFI exécutée par QEMU + Hypervisor.framework (Windows ARM).
+message UefiBoot {
+  // Disque de démarrage (image brute).
+  string disk = 1;
+  // Variables UEFI propres à la VM (copie du gabarit EDK2).
+  string firmware_vars = 2;
+  // Média supplémentaire en lecture seule (ISO, ex. autounattend lors de la construction
+  // d'image). vmd attache toujours sa propre ISO de configuration (mTLS de l'agent, réseau).
+  string config_disk = 3;
+}
+
+// Conteneur Darwin exécuté sur l'hôte par oasys-guest-agent (pas de VM, pas de NIC).
+message DarwinHost {
+  // Racine du conteneur (rootfs Darwin extrait de l'image, clone APFS par sandbox).
+  string root = 1;
+  // Confinement `sandbox-exec` : écriture limitée à la racine et aux dossiers temporaires.
+  bool sandbox = 2;
+  // Utilisateur dédié (`sudo -n -u`, ex. `_oasysdarwin`) ; vide = utilisateur de vmd.
+  string run_as = 3;
+}
+
+enum DisplayKind {
+  DISPLAY_NONE = 0;
+  // Réservés à l'affichage graphique (ADR-011) : refusés avec Unimplemented.
+  DISPLAY_VNC = 1;
+  DISPLAY_WINDOW = 2;
+}
+
+message Display {
+  DisplayKind kind = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 dpi = 4;
 }
 
 message VmRef {
@@ -179,6 +245,8 @@ message ProcessMount {
   // Chemin cible relatif au rootfs du conteneur.
   string destination = 2;
   bool read_only = 3;
+  // Crée la source dans la VM avant le montage (emptyDir sur le disque scratch, ADR-009).
+  bool ensure_source = 4;
 }
 
 message User {
@@ -213,6 +281,9 @@ message ProcessSpec {
   uint64 memory_limit_bytes = 17;
   uint64 cpu_quota_us = 18;
   uint64 cpu_period_us = 19;
+  // Conteneur privilégié dans sa pod-VM (ADR-008) : toutes les capabilities, /sys et cgroup
+  // en écriture, /dev complet.
+  bool privileged = 20;
 }
 
 message SpawnResponse {
@@ -289,6 +360,18 @@ message ConfigureNetworkRequest {
   string nft_ruleset = 6;
   repeated string dns_servers = 7;
   repeated string dns_search = 8;
+  // Invité macOS : ruleset pf (ancre com.apple/oasys) appliqué par l'agent ; vide = inchangé.
+  string pf_ruleset = 9;
+  // Invité Windows : Services TCP en redirections `netsh interface portproxy` (ADR-012).
+  repeated PortProxy port_proxies = 10;
+}
+
+// Redirection d'un ClusterIP:port vers un endpoint, portée par l'agent invité.
+message PortProxy {
+  string listen_address = 1;
+  uint32 listen_port = 2;
+  string connect_address = 3;
+  uint32 connect_port = 4;
 }
 
 message RelayVsockRequest {

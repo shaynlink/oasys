@@ -49,9 +49,23 @@ import Testing
         try FileManager.default.removeItem(at: dir)
     }
 
+    /// Sans couche : système de fichiers vide, creux (disque scratch des emptyDir).
+    @Test func buildsAnEmptyScratchDisk() async throws {
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)-scratch.ext4")
+        defer { try? FileManager.default.removeItem(at: output) }
+        let response = try await RootfsBuilder.build(
+            .with {
+                $0.outputPath = output.path
+                $0.capacityBytes = 1 << 30
+            })
+        #expect(response.sizeBytes >= 1 << 30)
+        let values = try output.resourceValues(forKeys: [.totalFileAllocatedSizeKey])
+        #expect((values.totalFileAllocatedSize ?? 0) < 64 << 20, "le disque scratch doit rester creux")
+    }
+
     @Test func rejectsRelativeOutputAndMissingLayers() async {
         await #expect(throws: VmdError.self) {
-            try await RootfsBuilder.build(.with { $0.outputPath = "/tmp/x.ext4" })
+            try await RootfsBuilder.build(.with { $0.outputPath = "relative.ext4" })
         }
         await #expect(throws: VmdError.self) {
             try await RootfsBuilder.build(

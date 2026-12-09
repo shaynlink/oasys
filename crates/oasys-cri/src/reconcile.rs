@@ -92,6 +92,7 @@ mod tests {
             rosetta: false,
             cpus: 1,
             memory_mib: 176,
+            guest: crate::guest::GuestKind::Linux,
         }
     }
 

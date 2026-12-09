@@ -1,6 +1,7 @@
 use crate::config::{
-    CriConfig, DEFAULT_CONTAINER_MEMORY_MIB, EBPF_ANNOTATION, GUEST_HOSTPATHS, GUEST_KUBELET_ROOT,
-    GUEST_POD_LOGS, GUEST_VOLUMES, POD_VM_OVERHEAD_MIB, VM_LABEL,
+    CriConfig, DEFAULT_CONTAINER_MEMORY_MIB, DEFAULT_SCRATCH_BYTES, EBPF_ANNOTATION,
+    GUEST_HOSTPATHS, GUEST_KUBELET_ROOT, GUEST_POD_LOGS, GUEST_VOLUMES, POD_VM_OVERHEAD_MIB,
+    SCRATCH_DISK_ID, SCRATCH_SIZE_ANNOTATION, VM_LABEL,
 };
 use crate::error::{CriError, Result};
 use k8s_openapi::api::core::v1::{Container, Pod};
@@ -24,7 +25,8 @@ pub struct PlannedContainer {
     pub init: bool,
 }
 
-/// Refuse ce qu'une pod-vm ne peut pas isoler (section 2.6).
+/// Refuse ce qu'une pod-vm ne peut pas isoler (section 2.6). `privileged` est accepté :
+/// il ne donne de droits que dans la pod-vm (ADR-008).
 pub fn validate_sandbox(config: &cri::PodSandboxConfig) -> Result<()> {
     let metadata = config
         .metadata
@@ -39,11 +41,6 @@ pub fn validate_sandbox(config: &cri::PodSandboxConfig) -> Result<()> {
         .linux
         .as_ref()
         .and_then(|l| l.security_context.as_ref());
-    if security.is_some_and(|s| s.privileged) {
-        return Err(CriError::InvalidArgument(
-            "pods privilégiés refusés par oasys-cri".into(),
-        ));
-    }
     if let Some(ns) = security.and_then(|s| s.namespace_options.as_ref()) {
         let node = cri::NamespaceMode::Node as i32;
         for (mode, what) in [
@@ -189,7 +186,19 @@ pub struct PodVm<'a> {
     pub cpus: u32,
     pub memory_mib: u64,
     pub disks: &'a BTreeMap<String, String>,
+    /// Disque scratch des emptyDir (ADR-009).
+    pub scratch: Option<&'a str>,
     pub rosetta: bool,
+}
+
+/// Capacité du disque scratch : annotation `oasys.dev/scratch-size` (quantité), sinon 20 GiB.
+pub fn scratch_capacity(config: &cri::PodSandboxConfig) -> u64 {
+    config
+        .annotations
+        .get(SCRATCH_SIZE_ANNOTATION)
+        .and_then(|value| quantity_bytes(&Quantity(value.clone())))
+        .filter(|bytes| *bytes > 0)
+        .unwrap_or(DEFAULT_SCRATCH_BYTES)
 }
 
 /// Identifiant de disque (vmd) du conteneur `name`.
@@ -219,6 +228,13 @@ pub fn pod_vm_spec(cri_config: &CriConfig, vm: PodVm<'_>) -> proto::VmSpec {
             read_only: false,
         })
         .collect();
+    if let Some(scratch) = vm.scratch {
+        disks.push(proto::Disk {
+            id: SCRATCH_DISK_ID.into(),
+            host_path: scratch.into(),
+            read_only: false,
+        });
+    }
     if let Some(tools) = &cri_config.guest_tools {
         disks.push(proto::Disk {
             id: "oasys-tools".into(),
@@ -276,6 +292,9 @@ pub fn pod_vm_spec(cri_config: &CriConfig, vm: PodVm<'_>) -> proto::VmSpec {
         } else {
             vm.config.hostname.clone()
         },
+        guest_os: proto::GuestOs::Linux as i32,
+        boot: None,
+        display: None,
     }
 }
 
@@ -347,8 +366,23 @@ mod tests {
     }
 
     #[test]
-    fn host_namespaces_and_privileged_pods_are_refused() {
+    fn host_namespaces_are_refused_but_privileged_pods_run_in_their_vm() {
         assert!(validate_sandbox(&config()).is_ok());
+        let mut privileged = config();
+        privileged.linux = Some(cri::LinuxPodSandboxConfig {
+            security_context: Some(cri::LinuxSandboxSecurityContext {
+                privileged: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(validate_sandbox(&privileged).is_ok());
+        let mut sized = config();
+        sized
+            .annotations
+            .insert(SCRATCH_SIZE_ANNOTATION.into(), "50Gi".into());
+        assert_eq!(scratch_capacity(&sized), 50 << 30);
+        assert_eq!(scratch_capacity(&config()), DEFAULT_SCRATCH_BYTES);
         let mut host_net = config();
         host_net.linux = Some(cri::LinuxPodSandboxConfig {
             security_context: Some(cri::LinuxSandboxSecurityContext {
@@ -437,6 +471,9 @@ mod tests {
             streaming_addr: "10.244.0.1:10010".parse().expect("addr"),
             metrics_addr: "127.0.0.1:9465".parse().expect("addr"),
             kubeconfig_context: None,
+            darwin_runtime: None,
+            node_name: "oasys-node".into(),
+            windows_vms: 2,
         };
         let disks = BTreeMap::from([(
             "app".to_string(),
@@ -453,6 +490,7 @@ mod tests {
                 cpus: 1,
                 memory_mib: 176,
                 disks: &disks,
+                scratch: Some("/s/images/containers/sb/scratch.ext4"),
                 rosetta: false,
             },
         );
@@ -462,7 +500,7 @@ mod tests {
         assert_eq!(spec.nics[0].address_cidr, "10.244.0.5/16");
         assert_eq!(
             spec.disks.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
-            ["c-app", "oasys-tools"]
+            ["c-app", SCRATCH_DISK_ID, "oasys-tools"]
         );
         assert_eq!(spec.dns_servers, ["10.96.0.10"]);
         assert!(

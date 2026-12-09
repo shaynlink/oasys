@@ -17,14 +17,24 @@ public protocol Machine: Sendable {
     var hostPid: Int32? { get }
     /// Dossier hôte propre à la VM, visible en lecture seule dans la VM sous `GuestPaths.vmState`.
     var hostStateDirectory: URL { get }
+    /// Système de l'invité : Linux (vminitd) ou macOS/Windows (`oasys-guest-agent`).
+    var guestOS: Oasys_Vmd_V1_GuestOs { get }
+    /// Point d'accès de l'agent `oasys-guest-agent` (invités macOS et Windows uniquement).
+    func guestAgentEndpoint() throws -> GuestAgentEndpoint
 }
 
-/// Fabrique de VM ; l'implémentation réelle est `ContainerizationMachineFactory`.
+/// Fabrique de VM ; `GuestMachineFactory` aiguille selon `VmSpec.guest_os`.
 public protocol MachineFactory: Sendable {
     func make(spec: Oasys_Vmd_V1_VmSpec) async throws -> any Machine
 }
 
 extension Machine {
+    public var guestOS: Oasys_Vmd_V1_GuestOs { .linux }
+
+    public func guestAgentEndpoint() throws -> GuestAgentEndpoint {
+        throw VmdError.unsupported("agent oasys-guest-agent sur un invité Linux (vminitd)")
+    }
+
     /// Ouvre l'agent, exécute `body`, puis ferme la connexion quoi qu'il arrive.
     public func withAgent<T: Sendable>(_ body: (any VirtualMachineAgent) async throws -> T) async throws -> T {
         let agent = try await dialAgent()

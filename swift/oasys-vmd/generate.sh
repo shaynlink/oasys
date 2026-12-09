@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Régénère le code Swift (messages + service gRPC) depuis proto/vmd/v1/vmd.proto.
+# Régénère le code Swift (messages + services gRPC) depuis proto/vmd/v1/vmd.proto et
+# proto/guest/v1/agent.proto (client de l'agent des invités macOS/Windows).
 # Les plugins protoc sont compilés depuis les dépendances épinglées du package,
 # ce qui garantit que le code généré correspond aux bibliothèques liées.
 set -euo pipefail
@@ -25,5 +26,5 @@ protoc \
   --plugin=protoc-gen-grpc-swift="$gen_grpc" \
   --swift_out="$out" --swift_opt=Visibility=Public \
   --grpc-swift_out="$out" --grpc-swift_opt=Visibility=Public,Client=true,Server=true \
-  vmd/v1/vmd.proto
+  vmd/v1/vmd.proto guest/v1/agent.proto
 echo "Code généré dans $out"

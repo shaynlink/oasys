@@ -5,6 +5,7 @@ import Foundation
 import SystemPackage
 
 /// Construit une image ext4 à partir de couches OCI (whiteouts appliqués par le formatter).
+/// Sans couche, l'image est un système de fichiers vide (disque scratch des emptyDir, ADR-009).
 /// L'image est écrite dans un fichier temporaire puis renommée : un lecteur ne voit
 /// jamais une image partielle, et un rootfs déjà construit est réutilisé tel quel.
 public enum RootfsBuilder {
@@ -24,9 +25,6 @@ public enum RootfsBuilder {
     }
 
     public static func build(_ request: Oasys_Vmd_V1_BuildRootfsRequest) async throws -> Oasys_Vmd_V1_BuildRootfsResponse {
-        guard !request.layers.isEmpty else {
-            throw VmdError.invalidArgument("BuildRootfs : aucune couche")
-        }
         guard request.outputPath.hasPrefix("/") else {
             throw VmdError.invalidArgument("BuildRootfs : output_path doit être absolu")
         }

@@ -55,6 +55,18 @@ struct Args {
     /// Fonctionne sans API Kubernetes (crictl seul).
     #[arg(long)]
     no_kube: bool,
+    /// Active le handler `darwin` : processus confinés sur l'hôte, sans VM (ADR-012).
+    #[arg(long)]
+    enable_darwin_runtime: bool,
+    /// Utilisateur dédié du runtime Darwin (ex. `_oasysdarwin`, règle sudoers du RUNBOOK).
+    #[arg(long, requires = "enable_darwin_runtime")]
+    darwin_run_as: Option<String>,
+    /// Nœud Kubernetes servi (ressources étendues `oasys.dev/macos-vm`, `oasys.dev/windows-vm`).
+    #[arg(long, default_value = "oasys-node")]
+    node_name: String,
+    /// VM Windows simultanées annoncées au scheduler.
+    #[arg(long, default_value_t = 2)]
+    windows_vms: u32,
 }
 
 async fn kube_client(context: &str, kubeconfig: Option<&PathBuf>) -> anyhow::Result<kube::Client> {
@@ -106,6 +118,13 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|| SocketAddr::new(gateway.into(), 10010)),
         metrics_addr: args.metrics_addr,
         kubeconfig_context: (!args.no_kube).then_some(args.kube_context.clone()),
+        darwin_runtime: args
+            .enable_darwin_runtime
+            .then(|| oasys_cri::guest::DarwinRuntime {
+                run_as: args.darwin_run_as.clone(),
+            }),
+        node_name: args.node_name.clone(),
+        windows_vms: args.windows_vms,
     };
 
     let vmd = VmdClient::connect(&config.vmd_socket)
@@ -149,18 +168,38 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("écoute des métriques sur {}", config.metrics_addr))?;
     tokio::spawn(async move { axum::serve(metrics_listener, metrics_router).await });
 
-    match (&kube, &config.guest_tools) {
-        (Some(client), Some(_)) => {
-            tokio::spawn(oasys_net::watcher::run(
-                client.clone(),
-                runtime.ipam.gateway(),
-                runtime.clone(),
-            ));
+    if let Some(client) = &kube {
+        if config.guest_tools.is_none() {
+            tracing::warn!(
+                "--tools absent : pas de nft dans les pod-vm Linux, Services et NetworkPolicy inactifs pour elles"
+            );
         }
-        (Some(_), None) => tracing::warn!(
-            "--tools absent : pas de nft dans les pod-vm, Services et NetworkPolicy inactifs"
-        ),
-        (None, _) => {}
+        let cluster_dns = config
+            .cluster_dns
+            .iter()
+            .filter_map(|ip| ip.parse().ok())
+            .collect();
+        tokio::spawn(oasys_net::watcher::run(
+            client.clone(),
+            runtime.ipam.gateway(),
+            cluster_dns,
+            runtime.clone(),
+        ));
+        let client = client.clone();
+        let node = config.node_name.clone();
+        let windows_vms = config.windows_vms;
+        tokio::spawn(async move {
+            // Le kubelet efface les ressources étendues à son réenregistrement : republication.
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                ticker.tick().await;
+                if let Err(error) =
+                    oasys_cri::guest::publish_capacity(&client, &node, windows_vms).await
+                {
+                    tracing::debug!(%error, %node, "capacité macOS/Windows non publiée");
+                }
+            }
+        });
     }
 
     if let Some(parent) = config.cri_socket.parent() {

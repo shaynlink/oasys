@@ -84,6 +84,74 @@ pub enum Command {
         #[command(subcommand)]
         action: CriCommand,
     },
+    /// Images de VM des pods macOS/Windows (RuntimeClass oasys-macos, oasys-windows)
+    Vm {
+        #[command(subcommand)]
+        action: VmCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VmCommand {
+    /// Images de VM au format OCI de Tart
+    Image {
+        #[command(subcommand)]
+        action: VmImageCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VmImageCommand {
+    /// Construit une image dorée sans écran et la publie
+    Build {
+        #[command(subcommand)]
+        target: VmImageBuild,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VmImageBuild {
+    /// macOS : variante « oasys-ready » d'une image Tart (agent en LaunchDaemon, sudo requis)
+    Macos {
+        /// Image Tart de départ
+        #[arg(long, default_value = "ghcr.io/cirruslabs/macos-tahoe-base:latest")]
+        from: String,
+        /// oasys-guest-agent darwin/arm64 (défaut : target/release/oasys-guest-agent)
+        #[arg(long)]
+        agent: Option<PathBuf>,
+        /// Référence OCI de l'image publiée
+        #[arg(long, default_value = "127.0.0.1:5050/oasys/macos-tahoe:oasys")]
+        tag: String,
+    },
+    /// Windows 11 ARM : installation sans surveillance sous QEMU + Hypervisor.framework
+    Windows {
+        /// ISO Windows 11 ARM64 fournie par toi (licence Microsoft)
+        #[arg(long)]
+        iso: PathBuf,
+        /// ISO des pilotes virtio-win (carte réseau virtio-net ARM64)
+        #[arg(long)]
+        drivers: PathBuf,
+        /// oasys-guest-agent.exe compilé par `cargo xwin` (défaut : target/aarch64-pc-windows-msvc/release)
+        #[arg(long)]
+        agent: Option<PathBuf>,
+        /// Référence OCI de l'image publiée
+        #[arg(long, default_value = "127.0.0.1:5050/oasys/windows-11:arm64")]
+        tag: String,
+        #[arg(long, default_value_t = 4)]
+        cpus: u32,
+        /// Mémoire de la VM d'installation et des pods (Mio)
+        #[arg(long, default_value_t = 8192)]
+        memory_mib: u64,
+        /// Taille du disque (Gio, fichier creux)
+        #[arg(long, default_value_t = 64)]
+        disk_gib: u64,
+        /// Édition installée (`/IMAGE/NAME` de install.wim)
+        #[arg(long, default_value = "Windows 11 Pro")]
+        edition: String,
+        /// Clé de produit (sinon installation sans clé, à activer plus tard)
+        #[arg(long)]
+        product_key: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -105,6 +173,12 @@ pub enum CriCommand {
         cri_bin: Option<PathBuf>,
         #[arg(long)]
         csi_bin: Option<PathBuf>,
+        /// Active le runtime Darwin sans VM (RuntimeClass oasys-darwin, ADR-012)
+        #[arg(long)]
+        enable_darwin_runtime: bool,
+        /// Utilisateur dédié du runtime Darwin (ex. _oasysdarwin, règle sudoers du RUNBOOK)
+        #[arg(long, requires = "enable_darwin_runtime")]
+        darwin_run_as: Option<String>,
     },
     /// Supprime toutes les VM et arrête les démons
     Down {

@@ -2,6 +2,7 @@ import Containerization
 import ContainerizationError
 import ContainerizationExtras
 import Foundation
+import Virtualization
 import vmnet
 
 /// Réseau vmnet partagé `oasys-pods` : un seul réseau pour toutes les VM, DHCP désactivé.
@@ -52,5 +53,19 @@ public final class PodNetwork: Sendable {
             ipv4Gateway: gateway,
             macAddress: mac
         )
+    }
+
+    /// Carte virtio-net branchée sur le réseau (VM Virtualization.framework hors Containerization).
+    public func virtioDevice(for nic: Oasys_Vmd_V1_Nic) throws -> VZVirtioNetworkDeviceConfiguration {
+        guard let interface = try interface(for: nic) as? any VZInterface else {
+            throw VmdError.backend("interface vmnet sans périphérique Virtualization")
+        }
+        return try interface.device()
+    }
+
+    /// Démarre une interface vmnet sur le réseau (adresse MAC attribuée par vmnet), pour un
+    /// hyperviseur hors Virtualization.framework (QEMU, relayé par `VmnetFrameRelay`).
+    public func startInterface() async throws -> VmnetInterface {
+        try await VmnetInterface.start(on: reference)
     }
 }

@@ -12,3 +12,46 @@ overhead:
 scheduling:
   nodeSelector:
     oasys.dev/runtime: micro-vm
+---
+# VM macOS (Virtualization.framework, ADR-010) : un conteneur par pod, deux VM au plus par Mac
+# (licence macOS). Le pod demande `oasys.dev/macos-vm: 1`, publiée sur le nœud par oasys-cri.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: oasys-macos
+handler: macos
+overhead:
+  podFixed:
+    memory: 256Mi
+    cpu: 100m
+scheduling:
+  nodeSelector:
+    oasys.dev/runtime: micro-vm
+---
+# VM Windows ARM (QEMU + Hypervisor.framework, ADR-012) : `oasys.dev/windows-vm: 1` par pod.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: oasys-windows
+handler: windows
+overhead:
+  podFixed:
+    memory: 256Mi
+    cpu: 100m
+scheduling:
+  nodeSelector:
+    oasys.dev/runtime: micro-vm
+---
+# Runtime Darwin sans VM (ADR-012) : servi seulement avec `oasys cri up --enable-darwin-runtime`.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: oasys-darwin
+handler: darwin
+overhead:
+  podFixed:
+    memory: 16Mi
+    cpu: 10m
+scheduling:
+  nodeSelector:
+    oasys.dev/runtime: micro-vm

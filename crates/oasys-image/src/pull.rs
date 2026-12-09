@@ -28,6 +28,8 @@ struct OciConfig {
     #[serde(default)]
     architecture: String,
     #[serde(default)]
+    os: String,
+    #[serde(default)]
     config: Option<OciRuntime>,
 }
 
@@ -52,11 +54,17 @@ struct OciRuntime {
     stop_signal: Option<String>,
 }
 
-pub(crate) fn parse_config(raw: &str) -> Result<(String, RuntimeConfig)> {
+/// (architecture, OS, configuration d'exécution) de la config OCI.
+pub(crate) fn parse_config(raw: &str) -> Result<(String, String, RuntimeConfig)> {
     let parsed: OciConfig = serde_json::from_str(raw)?;
     let runtime = parsed.config.unwrap_or_default();
     Ok((
         parsed.architecture,
+        if parsed.os.is_empty() {
+            "linux".into()
+        } else {
+            parsed.os
+        },
         RuntimeConfig {
             entrypoint: runtime.entrypoint.unwrap_or_default(),
             cmd: runtime.cmd.unwrap_or_default(),
@@ -135,8 +143,20 @@ impl Puller {
         let (manifest, manifest_digest, config_raw, _list_digest) = client
             .pull_manifest_and_config_and_list_digest(&oci_ref, auth)
             .await?;
-        let (architecture, config) = parse_config(&config_raw)?;
-        if architecture != "arm64" && architecture != "amd64" {
+        let (architecture, os, config) = parse_config(&config_raw)?;
+        let media_types: Vec<&str> = manifest
+            .layers
+            .iter()
+            .map(|l| l.media_type.as_str())
+            .collect();
+        let vm_image = crate::vm_image::is_vm_image(&media_types);
+        let supported = match os.as_str() {
+            "linux" => architecture == "arm64" || architecture == "amd64",
+            // Images de VM (Tart) et images de conteneur Darwin (runtime sans VM, ADR-012).
+            "darwin" | "windows" => architecture == "arm64",
+            _ => false,
+        };
+        if !supported || (os == "windows" && !vm_image) {
             return Err(ImageError::UnsupportedPlatform(named.canonical()));
         }
         let config_digest = manifest.config.digest.clone();
@@ -158,8 +178,16 @@ impl Puller {
                 digest: layer.digest.clone(),
                 media_type: layer.media_type.clone(),
                 size: u64::try_from(layer.size).unwrap_or(0),
+                annotations: layer.annotations.clone().unwrap_or_default(),
             });
         }
+        let vm = if vm_image {
+            let config_layer = self.store.blob_path(&layers[0].digest)?;
+            let raw = std::fs::read(&config_layer).map_err(io(&config_layer))?;
+            Some(crate::vm_image::describe(&layers, &raw)?)
+        } else {
+            None
+        };
         let previous = self.store.resolve(&config_digest)?;
         let mut repo_tags = previous
             .as_ref()
@@ -187,6 +215,8 @@ impl Puller {
             layers,
             config,
             architecture,
+            os,
+            vm,
             pulled_at_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
@@ -206,7 +236,8 @@ mod tests {
         let raw = r#"{"architecture":"arm64","os":"linux","config":{"Entrypoint":["/docker-entrypoint.sh"],
             "Cmd":["nginx","-g","daemon off;"],"Env":["PATH=/usr/bin"],"WorkingDir":"/srv","User":"101",
             "ExposedPorts":{"80/tcp":{}},"Labels":{"maintainer":"x"},"StopSignal":"SIGQUIT"}}"#;
-        let (arch, config) = parse_config(raw).expect("config");
+        let (arch, os, config) = parse_config(raw).expect("config");
+        assert_eq!(os, "linux");
         assert_eq!(arch, "arm64");
         assert_eq!(config.entrypoint, ["/docker-entrypoint.sh"]);
         assert_eq!(config.cmd, ["nginx", "-g", "daemon off;"]);
@@ -214,7 +245,7 @@ mod tests {
         assert_eq!(config.user, "101");
         assert_eq!(config.exposed_ports, ["80/tcp"]);
         assert_eq!(config.stop_signal, "SIGQUIT");
-        let (_, empty) = parse_config(r#"{"architecture":"amd64"}"#).expect("minimal");
+        let (_, _, empty) = parse_config(r#"{"architecture":"amd64"}"#).expect("minimal");
         assert!(empty.cmd.is_empty());
     }
 

@@ -256,6 +256,11 @@ pub fn helm_values(
             "prometheus": {"podMonitor": {"create": false}}
         }),
         PlatformComponent::SpinKube => json!({}),
+        PlatformComponent::ActionsRunnerController => json!({
+            "replicaCount": 1,
+            "resources": resources(32, 128),
+            "flags": {"logLevel": "info", "logFormat": "json"}
+        }),
         PlatformComponent::Valkey
         | PlatformComponent::Nats
         | PlatformComponent::Zot
@@ -474,7 +479,8 @@ pub fn component_manifests(
         | PlatformComponent::Kepler
         | PlatformComponent::OpenCost
         | PlatformComponent::ArgoCd
-        | PlatformComponent::Flux => {}
+        | PlatformComponent::Flux
+        | PlatformComponent::ActionsRunnerController => {}
     }
     Ok(docs)
 }

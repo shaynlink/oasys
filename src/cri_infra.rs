@@ -368,6 +368,9 @@ impl Infra {
             dns_servers: vec![vm.gateway.to_string()],
             dns_search: vec![],
             hostname: vm.id.clone(),
+            guest_os: proto::GuestOs::Linux as i32,
+            boot: None,
+            display: None,
         };
         self.vmd.create_vm(spec).await?;
         self.vmd.start_vm(&vm.id).await?;
@@ -408,6 +411,7 @@ impl Infra {
                         source: source.clone(),
                         destination: destination.clone(),
                         read_only: *read_only,
+                        ensure_source: false,
                     })
                     .collect(),
                 log_path: self.layout.log_file(&vm.id).display().to_string(),

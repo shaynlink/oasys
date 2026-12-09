@@ -162,7 +162,13 @@ impl Runtime {
                 kind: "image",
                 id: image_name.clone(),
             })?;
-        let mounts = container_mounts(&self.config, &config.mounts)?;
+        let linux = sandbox.guest.is_linux();
+        // Hors Linux, les volumes du kubelet ne sont pas propagés (ADR-010).
+        let mounts = if linux {
+            container_mounts(&self.config, &config.mounts)?
+        } else {
+            vec![]
+        };
         let log_path_host = if config.log_path.is_empty() {
             String::new()
         } else {
@@ -196,12 +202,6 @@ impl Runtime {
                 )));
             }
         } else {
-            let disk = self.prepare_disk(&sandbox.id, &name, &image).await?;
-            sandbox.disks.insert(name.clone(), disk);
-            sandbox
-                .planned_images
-                .insert(name.clone(), image.id.clone());
-            sandbox.rosetta = image.needs_rosetta();
             let resources = config.linux.as_ref().and_then(|l| l.resources.as_ref());
             let planned = PlannedContainer {
                 name: name.clone(),
@@ -214,10 +214,20 @@ impl Runtime {
                 init: false,
             };
             let sandbox_config = request.sandbox_config.unwrap_or_default();
-            if let Err(error) = self
-                .boot_vm(&mut sandbox, &sandbox_config, &[planned])
-                .await
-            {
+            let booted = if linux {
+                let disk = self.prepare_disk(&sandbox.id, &name, &image).await?;
+                sandbox.disks.insert(name.clone(), disk);
+                sandbox
+                    .planned_images
+                    .insert(name.clone(), image.id.clone());
+                sandbox.rosetta = image.needs_rosetta();
+                self.boot_vm(&mut sandbox, &sandbox_config, &[planned])
+                    .await
+            } else {
+                self.boot_foreign(&mut sandbox, &sandbox_config, &planned, &image)
+                    .await
+            };
+            if let Err(error) = booted {
                 let _ = self.vmd.delete_vm(&sandbox.id).await;
                 return Err(error);
             }
@@ -225,7 +235,7 @@ impl Runtime {
         }
 
         let id = new_id();
-        let process = container_process(ContainerProcess {
+        let mut process = container_process(ContainerProcess {
             sandbox_id: &sandbox.id,
             container_id: &id,
             hostname: &sandbox.hostname,
@@ -234,14 +244,19 @@ impl Runtime {
             config: &config,
             mounts,
         })?;
-        self.vmd
-            .mount_rootfs(proto::MountRootfsRequest {
-                vm_id: sandbox.id.clone(),
-                container_id: id.clone(),
-                disk_id: disk_id(&name),
-                target: rootfs_target(&id),
-            })
-            .await?;
+        if linux {
+            self.vmd
+                .mount_rootfs(proto::MountRootfsRequest {
+                    vm_id: sandbox.id.clone(),
+                    container_id: id.clone(),
+                    disk_id: disk_id(&name),
+                    target: rootfs_target(&id),
+                })
+                .await?;
+        } else {
+            // L'agent invité exécute la commande à la racine de la VM (ou du conteneur Darwin).
+            process.rootfs_target.clear();
+        }
         let resources = config
             .linux
             .as_ref()
@@ -268,6 +283,7 @@ impl Runtime {
             mounts: config
                 .mounts
                 .iter()
+                .filter(|_| linux)
                 .map(|m| MountRecord {
                     container_path: m.container_path.clone(),
                     host_path: m.host_path.clone(),

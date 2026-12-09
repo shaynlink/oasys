@@ -85,6 +85,9 @@ public struct VmdService: Oasys_Vmd_V1_Vmd.SimpleServiceProtocol {
                 throw VmdError.invalidArgument("MountRootfs : target doit être absolu")
             }
             let (machine, spec) = try await registry.runningMachine(request.vmID)
+            guard machine.guestOS == .linux else {
+                throw VmdError.unsupported("MountRootfs hors invité Linux (la VM est le conteneur)")
+            }
             guard let disk = machine.attachedDisk(request.diskID) else {
                 throw VmdError.notFound(kind: "disque", id: request.diskID)
             }
@@ -95,7 +98,7 @@ public struct VmdService: Oasys_Vmd_V1_Vmd.SimpleServiceProtocol {
                     ContainerizationOCI.Mount(
                         type: disk.type, source: disk.source, destination: request.target,
                         options: readOnly ? ["ro"] : []))
-                if !spec.dnsServers.isEmpty {
+                if !spec.dnsServers.isEmpty, request.containerID != GuestPaths.scratchID {
                     try await agent.configureDNS(
                         config: DNS(nameservers: spec.dnsServers, searchDomains: spec.dnsSearch),
                         location: request.target)
@@ -175,8 +178,12 @@ public struct VmdService: Oasys_Vmd_V1_Vmd.SimpleServiceProtocol {
         request: Oasys_Vmd_V1_ConfigureNetworkRequest, context: ServerContext
     ) async throws -> Oasys_Vmd_V1_Empty {
         try await rpcCall {
-            let (machine, _) = try await registry.runningMachine(request.vmID)
-            try await NetworkConfigurator.apply(request, machine: machine, processes: processes)
+            let (machine, spec) = try await registry.runningMachine(request.vmID)
+            if machine.guestOS != .linux {
+                try await GuestAgentOperations.configureNetwork(request, machine: machine, spec: spec)
+            } else {
+                try await NetworkConfigurator.apply(request, machine: machine, processes: processes)
+            }
             return Oasys_Vmd_V1_Empty()
         }
     }

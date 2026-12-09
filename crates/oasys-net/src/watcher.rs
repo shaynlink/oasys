@@ -1,3 +1,4 @@
+use crate::guest::{GuestNetwork, PodRules, render_pf_ruleset, windows_rules};
 use crate::policy::{NamespaceView, PodView};
 use crate::ruleset::render_pod_ruleset;
 use crate::services::service_views;
@@ -22,15 +23,16 @@ pub struct LocalPod {
     pub namespace: String,
     pub name: String,
     pub ip: Ipv4Addr,
+    pub guest: GuestNetwork,
 }
 
-/// Fournit les sandboxes prêtes et applique un ruleset dans une pod-vm (via oasys-vmd).
+/// Fournit les sandboxes prêtes et applique les règles d'un pod (via oasys-vmd).
 pub trait PodVmTarget: Send + Sync + 'static {
     fn local_pods(&self) -> Vec<LocalPod>;
-    fn apply_ruleset(
+    fn apply_rules(
         &self,
         sandbox_id: &str,
-        ruleset: String,
+        rules: PodRules,
     ) -> impl Future<Output = Result<(), String>> + Send;
 }
 
@@ -82,7 +84,13 @@ where
 
 /// Boucle de programmation réseau : observe Services, EndpointSlices, NetworkPolicies, Pods et
 /// Namespaces, puis pousse dans chaque pod-vm le ruleset recalculé quand il a changé.
-pub async fn run(client: Client, gateway: Ipv4Addr, target: Arc<impl PodVmTarget>) {
+/// `cluster_dns` : ClusterIP du DNS du cluster (DNS des VM Windows, voir `windows_rules`).
+pub async fn run(
+    client: Client,
+    gateway: Ipv4Addr,
+    cluster_dns: Vec<Ipv4Addr>,
+    target: Arc<impl PodVmTarget>,
+) {
     let generation = Arc::new(AtomicU64::new(0));
     let services = spawn_reflector(Api::<Service>::all(client.clone()), generation.clone());
     let slices = spawn_reflector(
@@ -96,7 +104,7 @@ pub async fn run(client: Client, gateway: Ipv4Addr, target: Arc<impl PodVmTarget
     let pods = spawn_reflector(Api::<Pod>::all(client.clone()), generation.clone());
     let namespaces = spawn_reflector(Api::<Namespace>::all(client), generation.clone());
 
-    let mut applied: HashMap<String, String> = HashMap::new();
+    let mut applied: HashMap<String, PodRules> = HashMap::new();
     let mut seen_generation = u64::MAX;
     let mut seen_locals = Vec::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(500));
@@ -134,23 +142,32 @@ pub async fn run(client: Client, gateway: Ipv4Addr, target: Arc<impl PodVmTarget
                     labels: BTreeMap::new(),
                     named_ports: BTreeMap::new(),
                 });
-            let ruleset = render_pod_ruleset(
-                &view,
-                gateway,
-                &views,
-                &policy_list,
-                &pod_views,
-                &namespace_views,
-            );
-            if applied.get(&local.sandbox_id) == Some(&ruleset) {
+            let rules = match local.guest {
+                GuestNetwork::Host => continue,
+                GuestNetwork::Linux => PodRules::Nftables(render_pod_ruleset(
+                    &view,
+                    gateway,
+                    &views,
+                    &policy_list,
+                    &pod_views,
+                    &namespace_views,
+                )),
+                GuestNetwork::MacOs => PodRules::Pf(render_pf_ruleset(
+                    &view,
+                    gateway,
+                    &views,
+                    &policy_list,
+                    &pod_views,
+                    &namespace_views,
+                )),
+                GuestNetwork::Windows => windows_rules(&views, &cluster_dns),
+            };
+            if applied.get(&local.sandbox_id) == Some(&rules) {
                 continue;
             }
-            match target
-                .apply_ruleset(&local.sandbox_id, ruleset.clone())
-                .await
-            {
+            match target.apply_rules(&local.sandbox_id, rules.clone()).await {
                 Ok(()) => {
-                    applied.insert(local.sandbox_id.clone(), ruleset);
+                    applied.insert(local.sandbox_id.clone(), rules);
                 }
                 Err(_) => all_applied = false,
             }

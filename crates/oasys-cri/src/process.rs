@@ -1,4 +1,4 @@
-use crate::config::CriConfig;
+use crate::config::{CriConfig, GUEST_KUBELET_ROOT, GUEST_SCRATCH};
 use crate::error::{CriError, Result};
 use oasys_cri_proto::runtime::v1 as cri;
 use oasys_image::RuntimeConfig;
@@ -94,8 +94,23 @@ pub fn effective_user(
     Ok(user)
 }
 
+/// Segment des emptyDir dans l'arborescence du kubelet.
+const EMPTY_DIR_SEGMENT: &str = "/volumes/kubernetes.io~empty-dir/";
+
+/// Un emptyDir n'est vu que par son pod : il vit sur le disque scratch de la pod-vm
+/// (ext4 local, ADR-009) et non sur le partage virtiofs du kubelet.
+fn scratch_source(host_path: &str) -> Option<String> {
+    let rest = host_path
+        .strip_prefix(GUEST_KUBELET_ROOT)?
+        .strip_prefix("/pods/")?;
+    let (_, name) = rest.split_once(EMPTY_DIR_SEGMENT)?;
+    let valid = !name.is_empty() && !name.contains('/') && name != "." && name != "..";
+    valid.then(|| format!("{GUEST_SCRATCH}/empty-dir/{name}"))
+}
+
 /// Valide et traduit les montages kubelet (I3) : seuls les chemins partagés sont acceptés,
-/// et ils sont identiques dans la node-vm et dans la pod-vm.
+/// et ils sont identiques dans la node-vm et dans la pod-vm. Les emptyDir sont redirigés vers
+/// le disque scratch de la VM.
 pub fn container_mounts(
     config: &CriConfig,
     mounts: &[cri::Mount],
@@ -109,6 +124,14 @@ pub fn container_mounts(
                     reason: "volumes de type image (ADR-005)",
                 });
             }
+            if let Some(source) = scratch_source(&mount.host_path) {
+                return Ok(proto::ProcessMount {
+                    source,
+                    destination: mount.container_path.clone(),
+                    read_only: mount.readonly,
+                    ensure_source: true,
+                });
+            }
             if config.guest_to_host(&mount.host_path).is_none() {
                 return Err(CriError::InvalidArgument(format!(
                     "montage {} refusé : seuls /var/lib/kubelet, /var/log/pods et /var/lib/oasys/hostpaths sont partagés avec les pod-vm",
@@ -119,6 +142,7 @@ pub fn container_mounts(
                 source: mount.host_path.clone(),
                 destination: mount.container_path.clone(),
                 read_only: mount.readonly,
+                ensure_source: false,
             })
         })
         .collect()
@@ -167,11 +191,6 @@ pub fn container_process(input: ContainerProcess<'_>) -> Result<proto::ProcessSp
     }
     let linux = config.linux.as_ref();
     let security = linux.and_then(|l| l.security_context.as_ref());
-    if security.is_some_and(|s| s.privileged) {
-        return Err(CriError::InvalidArgument(
-            "conteneurs privilégiés refusés par oasys-cri".into(),
-        ));
-    }
     let resources = linux.and_then(|l| l.resources.as_ref());
     let capabilities = security.and_then(|s| s.capabilities.as_ref());
     let cwd = if config.working_dir.is_empty() {
@@ -213,6 +232,7 @@ pub fn container_process(input: ContainerProcess<'_>) -> Result<proto::ProcessSp
         cpu_period_us: resources
             .map(|r| u64::try_from(r.cpu_period).unwrap_or(0))
             .unwrap_or(0),
+        privileged: security.is_some_and(|s| s.privileged),
     })
 }
 
@@ -332,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn privileged_containers_are_refused() {
+    fn privileged_containers_are_flagged_for_their_vm() {
         let config = cri::ContainerConfig {
             linux: Some(cri::LinuxContainerConfig {
                 security_context: Some(cri::LinuxContainerSecurityContext {
@@ -352,6 +372,24 @@ mod tests {
             config: &config,
             mounts: vec![],
         });
-        assert!(matches!(result, Err(CriError::InvalidArgument(_))));
+        assert!(result.expect("privileged").privileged);
+    }
+
+    #[test]
+    fn empty_dirs_move_to_the_scratch_disk() {
+        let base = "/var/lib/kubelet/pods/uid/volumes";
+        assert_eq!(
+            scratch_source(&format!("{base}/kubernetes.io~empty-dir/docker-sock")).as_deref(),
+            Some("/run/oasys/scratch/empty-dir/docker-sock")
+        );
+        assert_eq!(
+            scratch_source(&format!("{base}/kubernetes.io~configmap/cfg")),
+            None
+        );
+        assert_eq!(
+            scratch_source(&format!("{base}/kubernetes.io~empty-dir/../x")),
+            None
+        );
+        assert_eq!(scratch_source("/etc/kubernetes.io~empty-dir/x"), None);
     }
 }

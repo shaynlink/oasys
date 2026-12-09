@@ -111,3 +111,114 @@ chacun dans une pod-vm, pour un seul pilote local.
 - `fsGroupPolicy: None` (le kubelet ne suit pas le lien) ; les volumes sont créés en 0777.
 ### Conséquences
 Pas de volumes bloc ni de quotas stricts ; une seule classe de stockage, un seul nœud.
+
+## ADR-008 — Conteneurs privilégiés : privilégiés dans la pod-VM
+### Contexte
+Docker-in-Docker (runners CI `docker:dind`, BuildKit, Kind) exige `privileged: true`. Sur un
+nœud Linux classique, un conteneur privilégié a les droits de l'hôte.
+### Décision
+- La frontière d'isolation est la pod-VM (ADR-001) : `privileged` est accepté et donne toutes
+  les capabilities, `/proc` et `/sys` sans masque, `/dev` entier et `noNewPrivileges: false`,
+  **dans la VM du pod uniquement**.
+- `hostNetwork`, `hostPID` et `hostIPC` restent refusés : ils désigneraient la node-vm, que la
+  pod-VM ne partage pas.
+- Le noyau invité active ce qu'attend dockerd : bridge, veth, netfilter (iptables-nft et
+  legacy, conntrack, MASQUERADE), cgroups devices/freezer/blkio, files POSIX, keyrings.
+### Conséquences
+Un pod privilégié ne peut ni voir les autres pods ni l'hôte ; le prix est une VM par pod, déjà
+payé. Les images qui chargent des modules noyau (`modprobe`) échouent : le noyau est monolithique.
+
+## ADR-009 — emptyDir sur un disque local de la VM
+### Contexte
+Les emptyDir vivaient sur le partage virtiofs du kubelet : overlayfs (dockerd), les sockets
+Unix et les verrous `flock` y sont refusés ou lents.
+### Décision
+- Chaque pod-VM Linux reçoit un disque ext4 creux `oasys-scratch`, créé par `BuildRootfs` sans
+  couche et monté sur `/run/oasys/scratch` avant le premier conteneur.
+- `container_mounts` réécrit `…/volumes/kubernetes.io~empty-dir/<nom>` en
+  `/run/oasys/scratch/empty-dir/<nom>` ; vmd crée la source à la demande (`ensure_source`).
+- Taille : annotation de pod `oasys.dev/scratch-size` (quantité Kubernetes), 20 Gio par défaut.
+  Écart au plan initial (somme des `ephemeral-storage`) : le kubelet ne transmet pas ces
+  limites au CRI, et le fichier étant creux, seule l'écriture réelle consomme le disque hôte.
+### Conséquences
+emptyDir rapides et compatibles overlayfs ; `medium: Memory` reste un tmpfs. Le contenu d'un
+emptyDir n'est plus visible depuis la node-vm (le kubelet ne le lit pas).
+
+## ADR-010 — Pods macOS : VM Virtualization.framework, images Tart
+### Contexte
+Les runners GitHub macOS arm64 manquent ; Apple Silicon virtualise macOS nativement.
+### Décision
+- RuntimeClass `oasys-macos` (handler `macos`) : la pod-VM est une VM macOS
+  (`VZMacPlatformConfiguration`, identifiant machine neuf par pod, aucun périphérique graphique).
+- Images OCI au format de Tart (config, morceaux `disk.v2` en LZ4 d'Apple, NVRAM) : le disque
+  est décodé une fois dans le store puis cloné (`clonefile`) par pod. `oasys vm image build
+  macos` produit la variante « oasys-ready » en installant `oasys-guest-agent` en LaunchDaemon
+  sur le volume Data de l'image montée sur l'hôte (ni démarrage, ni SSH, ni identifiants).
+- L'agent écoute en vsock (port `0x4f47`) ; vmd le relaie sur un socket Unix. Il exécute les
+  processus (pty, signaux, stats), applique l'IP du pod (`networksetup`) et charge le ruleset
+  pf de l'ancre `com.apple/oasys` : ClusterIP par `route-to lo0` + `rdr` round-robin,
+  NetworkPolicy d'entrée par tables pf.
+- Licence macOS : deux VM macOS au plus par Mac, imposé par vmd et annoncé au scheduler par la
+  ressource étendue `oasys.dev/macos-vm: 2` (republiée par oasys-cri).
+- Un seul conteneur par pod, sans conteneur d'init ; l'image du conteneur est celle de la VM.
+### Conséquences
+Les volumes du kubelet (secrets, configMaps, PVC, jeton de compte de service) ne sont pas
+propagés : virtiofs vers l'agent n'est pas implémenté. Ni Rosetta ni disque supplémentaire.
+Le premier pod d'une image décode des dizaines de Gio (plusieurs minutes).
+
+## ADR-011 — Affichage graphique (préparé, non servi)
+### Contexte
+Aujourd'hui tout est sans écran ; plus tard, de vraies VM Windows et macOS avec affichage.
+### Décision
+- L'API porte `VmSpec.display` (`DISPLAY_NONE`, `DISPLAY_VNC`, `DISPLAY_WINDOW`, taille, dpi) ;
+  seul `DISPLAY_NONE` est accepté, les autres renvoient `Unimplemented`.
+- Voie prévue : VZ `VZMacGraphicsDeviceConfiguration` (macOS) ou virtio-gpu (Linux) rendus par
+  une app console `OasysConsole.app` ; QEMU `-display vnc=unix:<socket>` + virtio-gpu (Windows).
+  Le choix par pod passera par l'annotation `oasys.dev/display`.
+### Conséquences
+Aucun périphérique d'entrée ni GPU n'est attaché : les images doivent démarrer sans session.
+
+## ADR-012 — Pods Windows (QEMU + HVF) et runtime Darwin sans VM
+### Contexte
+Virtualization.framework ne démarre pas Windows ; certains jobs macOS n'ont pas besoin d'une VM.
+### Décision
+- **Windows ARM** (RuntimeClass `oasys-windows`) : `qemu-system-aarch64 -accel hvf`, machine
+  `virt`, firmware EDK2 de QEMU, disque NVMe cloné, TPM par `swtpm` s'il est installé, sans
+  écran, arrêt propre par QMP `system_powerdown`.
+  - Réseau sans privilège : QEMU en `-netdev stream` sur un socket Unix, relayé par vmd vers
+    une interface vmnet du réseau des pods (trames préfixées de leur longueur).
+  - L'agent tourne en tâche planifiée SYSTEM au démarrage, écoute en TCP 7447 sur l'IP du pod
+    avec mTLS : certificats par VM (CA de vmd) et `network.conf` sur une ISO `OASYSCFG`.
+  - Services : redirections TCP `netsh interface portproxy` (un endpoint par port), DNS du
+    cluster pointé sur les endpoints de kube-dns. NetworkPolicy non appliquées. Le nom d'hôte
+    reste celui de l'image (un renommage exige un redémarrage).
+  - Image dorée : `oasys vm image build windows --iso … --drivers …` (ISO fournies par
+    l'utilisateur), installation `autounattend.xml` sans écran, publiée au format Tart
+    (`os: windows`, variables UEFI en guise de NVRAM). Ressource `oasys.dev/windows-vm`.
+- **Runtime Darwin** (RuntimeClass `oasys-darwin`, `oasys cri up --enable-darwin-runtime`) :
+  vmd lance `oasys-guest-agent --unix … --root …` sur l'hôte ; l'image `darwin/arm64` est
+  extraite une fois (whiteouts OCI) puis clonée par conteneur.
+  - Confinement `sandbox-exec` : écriture limitée à la racine, `/private/tmp`,
+    `/private/var/folders` et aux terminaux ; option `--darwin-run-as _oasysdarwin` (`sudo -n
+    -u`, environnement repassé par `/usr/bin/env`, ACL héritée sur la racine).
+  - Réseau de l'hôte : l'IP du pod est la passerelle, les ports sont partagés ; l'agent refuse
+    toute modification réseau ou pare-feu. Stats : descendants de l'agent.
+### Conséquences
+Windows et Darwin portent un seul conteneur par pod, sans volumes du kubelet. Le runtime
+Darwin n'isole ni le réseau ni les processus (lecture de tout le système possible) : à
+réserver à du code de confiance, d'où l'activation explicite.
+
+## ADR-013 — iOS, Android, ChromeOS (réflexion)
+### Contexte
+Demande d'étendre les « conteneurs » à tout OS, sans affichage pour l'instant.
+### Décision
+- **iOS** : aucun iOS virtualisable. Les tests passent par le Simulateur (`xcrun simctl`) dans
+  un pod `oasys-macos` (ou `oasys-darwin`), image Xcode ; c'est le modèle des runners macOS.
+- **Android** : deux voies, non livrées. redroid dans une pod-VM Linux privilégiée (exige
+  `binderfs` et `ashmem` dans le noyau invité) ; ou l'émulateur Android arm64 via le backend
+  QEMU de vmd (même chemin que Windows, image système AOSP).
+- **ChromeOS** : ChromeOS Flex est x86-64 uniquement, et il n'existe pas d'image ChromeOS arm64
+  virtualisable : non pris en charge.
+### Conséquences
+Rien d'exécutable pour ces OS ; l'API (`GuestOs`, `oneof boot`, agent invité) accueille un
+nouvel invité sans changer le CRI.

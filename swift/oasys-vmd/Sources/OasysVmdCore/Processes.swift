@@ -155,6 +155,17 @@ public actor ProcessTable {
         if let existing = processes[key], existing.state.withLock({ $0.exit == nil }) {
             throw VmdError.alreadyExists(kind: "processus", id: spec.processID)
         }
+        if machine.guestOS != .linux {
+            let log = spec.logPath.isEmpty ? nil : try CriLogWriter(path: spec.logPath)
+            do {
+                let (pid, process) = try await GuestAgentOperations.spawn(spec, machine: machine, log: log)
+                processes[key] = process
+                return pid
+            } catch {
+                log?.close()
+                throw error
+            }
+        }
         let role = ProcessRole(spec)
         let oci = try OciSpecBuilder.build(spec, role: role)
         let log = spec.logPath.isEmpty ? nil : try CriLogWriter(path: spec.logPath)
@@ -168,6 +179,10 @@ public actor ProcessTable {
         let pid: Int32
         let handles: [FileHandle]
         do {
+            // emptyDir sur le disque scratch : le dossier source est créé à la demande (ADR-009).
+            for mount in spec.mounts where mount.ensureSource {
+                try await agent.mkdir(path: mount.source, all: true, perms: 0o777)
+            }
             async let stdoutHandle = acceptFirst(stdoutListener)
             async let stderrHandle = acceptOptional(stderrListener)
             try await agent.createProcess(
@@ -230,6 +245,9 @@ public actor ProcessTable {
     public func signal(_ key: ProcessKey, signal: Int32, machine: any Machine) async throws {
         let process = try lookup(key)
         guard process.state.withLock({ $0.exit == nil }) else { return }
+        if machine.guestOS != .linux {
+            return try await GuestAgentOperations.signal(key, signal: signal, machine: machine)
+        }
         try await machine.withAgent { agent in
             try await agent.signalProcess(
                 id: key.processID, containerID: key.containerID.isEmpty ? nil : key.containerID, signal: signal)

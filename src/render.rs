@@ -4,7 +4,7 @@ use crate::internal_db::{InternalDb, SPACE_ENVIRONMENTS};
 use crate::kube_client::OasysKubeClient;
 use crate::network::render_network_manifests;
 use crate::pki::{init_root_ca, issue_domain_cert};
-use crate::platform::{PlatformComponent, PlatformInstallOptions, install_platform};
+use crate::platform::{PlatformComponent, PlatformInstallOptions, install_platform, run_helm};
 use crate::services::{
     ensure_service_credentials, render_k8s_credentials_secret, render_postgres_provisioning_sql,
     render_redis_acl,
@@ -123,6 +123,14 @@ pub fn render_environment(
         files.push(wl_path);
     }
 
+    // 5b. Scale sets ARC (valeurs Helm, installées par `apply_environment`)
+    for runner in &manifest.ci.runners {
+        let values_path = out_dir.join(format!("ci-runner-{}.values.json", runner.name));
+        let values = serde_json::to_string_pretty(&crate::ci_runners::scale_set_values(runner))?;
+        write_file_ensuring_parent(&values_path, &values)?;
+        files.push(values_path);
+    }
+
     // 6. CoreDNS internal sync rules + k6 load-test Job template
     let coredns_path = out_dir.join("coredns-rewrite.conf");
     write_file_ensuring_parent(&coredns_path, &render_coredns_snippet(manifest))?;
@@ -176,6 +184,9 @@ pub fn required_platform_components(manifest: &Manifest) -> Vec<PlatformComponen
     if services.openfeature.as_ref().is_some_and(|s| s.enabled) {
         components.push(PlatformComponent::OpenFeature);
     }
+    if !manifest.ci.runners.is_empty() {
+        components.push(PlatformComponent::ActionsRunnerController);
+    }
     components
 }
 
@@ -207,10 +218,25 @@ pub fn apply_environment(paths: &OasysPaths, manifest: &Manifest, dry_run: bool)
         })
         .collect();
 
+    let runner_installs: Vec<Vec<String>> = manifest
+        .ci
+        .runners
+        .iter()
+        .map(|runner| {
+            let values = bundle
+                .output_dir
+                .join(format!("ci-runner-{}.values.json", runner.name));
+            crate::ci_runners::helm_install_args(manifest, runner, &values)
+        })
+        .collect();
+
     if dry_run {
         println!("Bundle généré dans {}", bundle.output_dir.display());
         for f in &k8s_files {
             println!("  kubectl apply --server-side -f {}", f.display());
+        }
+        for args in &runner_installs {
+            run_helm(args, true)?;
         }
         for route in manifest.all_routes() {
             println!("  dns register {route} -> 127.0.0.1");
@@ -230,6 +256,19 @@ pub fn apply_environment(paths: &OasysPaths, manifest: &Manifest, dry_run: bool)
         {
             println!("  applied {label}");
         }
+    }
+    for (runner, args) in manifest.ci.runners.iter().zip(&runner_installs) {
+        let namespace = manifest.namespace();
+        if !client.resource_exists("v1", "Secret", &runner.secret, Some(&namespace))? {
+            anyhow::bail!(
+                "runner {} : le Secret {} est absent du namespace {} — crée-le toi-même \
+                 (GitHub App recommandée, voir docs/oasys-cri/RUNBOOK.md), Oasys ne le saisit jamais",
+                runner.name,
+                runner.secret,
+                namespace
+            );
+        }
+        run_helm(args, false)?;
     }
 
     Ok(())

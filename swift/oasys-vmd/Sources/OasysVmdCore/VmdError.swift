@@ -7,6 +7,8 @@ public enum VmdError: Error, Equatable, CustomStringConvertible {
     case alreadyExists(kind: String, id: String)
     case failedPrecondition(String)
     case backend(String)
+    /// Combinaison OS invité / fonction non prise en charge, ou fonction réservée (affichage).
+    case unsupported(String)
 
     public var description: String {
         switch self {
@@ -15,6 +17,7 @@ public enum VmdError: Error, Equatable, CustomStringConvertible {
         case .alreadyExists(let kind, let id): "\(kind) \(id) existe déjà"
         case .failedPrecondition(let message): message
         case .backend(let message): "erreur Containerization: \(message)"
+        case .unsupported(let message): "non pris en charge : \(message)"
         }
     }
 
@@ -25,6 +28,7 @@ public enum VmdError: Error, Equatable, CustomStringConvertible {
         case .alreadyExists: RPCError(code: .alreadyExists, message: description)
         case .failedPrecondition: RPCError(code: .failedPrecondition, message: description)
         case .backend: RPCError(code: .internalError, message: description)
+        case .unsupported: RPCError(code: .unimplemented, message: description)
         }
     }
 

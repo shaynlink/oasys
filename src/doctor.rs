@@ -70,6 +70,8 @@ pub fn run_doctor(paths: &OasysPaths) -> DoctorReport {
         }
     });
 
+    checks.push(check_qemu());
+    checks.push(check_binary("hdiutil", &["help"], CheckStatus::Warn));
     checks.push(check_container_daemon());
     checks.push(check_resolvers());
     checks.push(check_pki(paths));
@@ -82,6 +84,32 @@ pub fn run_doctor(paths: &OasysPaths) -> DoctorReport {
         cores,
         memory_gb,
         checks,
+    }
+}
+
+/// QEMU + firmware EDK2 (VM Windows ARM, ADR-012) et swtpm (TPM émulé, facultatif).
+fn check_qemu() -> DiagnosticItem {
+    match crate::vm_images::locate_qemu() {
+        Some(tools) => DiagnosticItem {
+            name: "qemu (pods Windows)".into(),
+            status: CheckStatus::Ok,
+            detail: format!(
+                "{} ; firmware {} ; swtpm {}",
+                tools.binary.display(),
+                tools.firmware.display(),
+                tools.swtpm.map_or_else(
+                    || "absent (contrôle TPM levé)".into(),
+                    |p| p.display().to_string()
+                )
+            ),
+        },
+        None => DiagnosticItem {
+            name: "qemu (pods Windows)".into(),
+            status: CheckStatus::Warn,
+            detail:
+                "qemu-system-aarch64 ou edk2-aarch64-code.fd absent : `brew install qemu swtpm`"
+                    .into(),
+        },
     }
 }
 

@@ -11,7 +11,9 @@ pub enum ImageError {
     NotFound(String),
     #[error("registre: {0}")]
     Registry(#[from] oci_client::errors::OciDistributionError),
-    #[error("aucune variante linux/arm64 ni linux/amd64 pour {0}")]
+    #[error(
+        "aucune variante prise en charge (linux/arm64, linux/amd64, darwin/arm64, VM Tart arm64) pour {0}"
+    )]
     UnsupportedPlatform(String),
     #[error("configuration d'image illisible: {0}")]
     Config(#[from] serde_json::Error),
@@ -27,6 +29,8 @@ pub enum ImageError {
     },
     #[error("store d'état: {0}")]
     State(#[from] oasys_cri_state::StateError),
+    #[error("image de VM invalide : {0}")]
+    VmImage(String),
     #[error("construction du rootfs {output}: {message}")]
     Rootfs { output: PathBuf, message: String },
 }

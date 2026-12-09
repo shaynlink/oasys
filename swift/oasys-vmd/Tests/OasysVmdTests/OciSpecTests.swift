@@ -53,6 +53,20 @@ import Testing
         #expect(none.effective?.isEmpty == true)
     }
 
+    @Test func privilegedContainersOwnTheirVm() throws {
+        var privileged = spec(container: "dind", process: "dind")
+        privileged.privileged = true
+        privileged.noNewPrivileges = true
+        let oci = try OciSpecBuilder.build(privileged, role: .containerInit(containerID: "dind"))
+        #expect(oci.process?.capabilities?.bounding?.contains("CAP_SYS_ADMIN") == true)
+        #expect(oci.process?.noNewPrivileges == false)
+        #expect(oci.linux?.maskedPaths.isEmpty == true)
+        #expect(oci.linux?.readonlyPaths.isEmpty == true)
+        let regular = try OciSpecBuilder.build(spec(container: "app", process: "app"), role: .containerInit(containerID: "app"))
+        #expect(regular.process?.capabilities?.bounding?.contains("CAP_SYS_ADMIN") == false)
+        #expect(regular.linux?.maskedPaths.isEmpty == false)
+    }
+
     @Test func initProcessNeedsAMountedRootfs() {
         var missing = spec(container: "app", process: "app")
         missing.rootfsTarget = ""

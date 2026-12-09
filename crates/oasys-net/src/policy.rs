@@ -100,9 +100,38 @@ fn peer_sources(
     Source::Pods(ips)
 }
 
-fn port_matchers(ports: &[NetworkPolicyPort], pod: &PodView) -> Vec<String> {
+/// Source d'une règle d'entrée, indépendante du pare-feu cible (nftables ou pf).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngressSource {
+    Any,
+    Pods(Vec<Ipv4Addr>),
+    Block { cidr: String, except: Vec<String> },
+}
+
+/// Ports d'une règle d'entrée.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngressPort {
+    Any,
+    /// Tout le protocole (`tcp`, `udp`, `sctp`, en minuscules).
+    Protocol(String),
+    Ports {
+        protocol: String,
+        from: u16,
+        to: Option<u16>,
+    },
+}
+
+/// Règle d'entrée autorisée par une NetworkPolicy (`policy` = `namespace/nom`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngressRule {
+    pub policy: String,
+    pub source: IngressSource,
+    pub port: IngressPort,
+}
+
+fn ingress_ports(ports: &[NetworkPolicyPort], pod: &PodView) -> Vec<IngressPort> {
     if ports.is_empty() {
-        return vec![String::new()];
+        return vec![IngressPort::Any];
     }
     ports
         .iter()
@@ -113,18 +142,109 @@ fn port_matchers(ports: &[NetworkPolicyPort], pod: &PodView) -> Vec<String> {
                 .unwrap_or_else(|| "TCP".into())
                 .to_lowercase();
             match &p.port {
-                None => Some(format!("meta l4proto {protocol}")),
-                Some(IntOrString::Int(port)) => match p.end_port {
-                    Some(end) => Some(format!("{protocol} dport {port}-{end}")),
-                    None => Some(format!("{protocol} dport {port}")),
-                },
-                Some(IntOrString::String(name)) => pod
-                    .named_ports
-                    .get(name)
-                    .map(|(proto, port)| format!("{} dport {port}", proto.to_lowercase())),
+                None => Some(IngressPort::Protocol(protocol)),
+                Some(IntOrString::Int(port)) => Some(IngressPort::Ports {
+                    protocol,
+                    from: u16::try_from(*port).ok()?,
+                    to: p.end_port.and_then(|end| u16::try_from(end).ok()),
+                }),
+                Some(IntOrString::String(name)) => {
+                    pod.named_ports
+                        .get(name)
+                        .map(|(proto, port)| IngressPort::Ports {
+                            protocol: proto.to_lowercase(),
+                            from: *port,
+                            to: None,
+                        })
+                }
             }
         })
         .collect()
+}
+
+/// Règles d'entrée du pod. `None` : aucune politique ne le sélectionne (tout est accepté).
+/// `Some(rules)` : le pod est isolé ; seules ces règles acceptent du trafic.
+pub fn ingress_rules(
+    pod: &PodView,
+    policies: &[NetworkPolicy],
+    pods: &[PodView],
+    namespaces: &[NamespaceView],
+) -> Option<Vec<IngressRule>> {
+    let selecting: Vec<&NetworkPolicy> = policies
+        .iter()
+        .filter(|p| selects_ingress(p, pod))
+        .collect();
+    if selecting.is_empty() {
+        return None;
+    }
+    let mut rules = Vec::new();
+    for policy in selecting {
+        let name = policy.metadata.name.clone().unwrap_or_default();
+        let namespace = policy.metadata.namespace.clone().unwrap_or_default();
+        for rule in policy.spec.iter().flat_map(|s| s.ingress.iter().flatten()) {
+            let ports = ingress_ports(rule.ports.as_deref().unwrap_or_default(), pod);
+            let sources: Vec<IngressSource> = match rule.from.as_deref() {
+                None | Some([]) => vec![IngressSource::Any],
+                Some(peers) => peers
+                    .iter()
+                    .filter_map(
+                        |peer| match peer_sources(peer, &namespace, pods, namespaces) {
+                            Source::Pods(ips) if ips.is_empty() => None,
+                            Source::Pods(ips) => Some(IngressSource::Pods(ips)),
+                            Source::Block { cidr, except } => {
+                                Some(IngressSource::Block { cidr, except })
+                            }
+                        },
+                    )
+                    .collect(),
+            };
+            for source in &sources {
+                for port in &ports {
+                    rules.push(IngressRule {
+                        policy: format!("{namespace}/{name}"),
+                        source: source.clone(),
+                        port: port.clone(),
+                    });
+                }
+            }
+        }
+    }
+    Some(rules)
+}
+
+fn nft_source(source: &IngressSource) -> String {
+    match source {
+        IngressSource::Any => String::new(),
+        IngressSource::Pods(ips) => {
+            let set = ips
+                .iter()
+                .map(Ipv4Addr::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("ip saddr {{ {set} }}")
+        }
+        IngressSource::Block { cidr, except } if except.is_empty() => format!("ip saddr {cidr}"),
+        IngressSource::Block { cidr, except } => {
+            format!("ip saddr {cidr} ip saddr != {{ {} }}", except.join(", "))
+        }
+    }
+}
+
+fn nft_port(port: &IngressPort) -> String {
+    match port {
+        IngressPort::Any => String::new(),
+        IngressPort::Protocol(protocol) => format!("meta l4proto {protocol}"),
+        IngressPort::Ports {
+            protocol,
+            from,
+            to: Some(to),
+        } => format!("{protocol} dport {from}-{to}"),
+        IngressPort::Ports {
+            protocol,
+            from,
+            to: None,
+        } => format!("{protocol} dport {from}"),
+    }
 }
 
 /// Règles d'entrée nftables du pod (chaîne `policy` de la table `inet oasys-filter`).
@@ -136,63 +256,16 @@ pub fn render_policy_rules(
     pods: &[PodView],
     namespaces: &[NamespaceView],
 ) -> Option<String> {
-    let selecting: Vec<&NetworkPolicy> = policies
-        .iter()
-        .filter(|p| selects_ingress(p, pod))
-        .collect();
-    if selecting.is_empty() {
-        return None;
-    }
+    let rules = ingress_rules(pod, policies, pods, namespaces)?;
     let mut out = String::new();
-    for policy in selecting {
-        let name = policy.metadata.name.clone().unwrap_or_default();
-        let namespace = policy.metadata.namespace.clone().unwrap_or_default();
-        for rule in policy.spec.iter().flat_map(|s| s.ingress.iter().flatten()) {
-            let ports = port_matchers(rule.ports.as_deref().unwrap_or_default(), pod);
-            let sources: Vec<String> = match rule.from.as_deref() {
-                None | Some([]) => vec![String::new()],
-                Some(peers) => peers
-                    .iter()
-                    .flat_map(
-                        |peer| match peer_sources(peer, &namespace, pods, namespaces) {
-                            Source::Pods(ips) if ips.is_empty() => vec![],
-                            Source::Pods(ips) => {
-                                let set = ips
-                                    .iter()
-                                    .map(Ipv4Addr::to_string)
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                vec![format!("ip saddr {{ {set} }}")]
-                            }
-                            Source::Block { cidr, except } if except.is_empty() => {
-                                vec![format!("ip saddr {cidr}")]
-                            }
-                            Source::Block { cidr, except } => {
-                                vec![format!(
-                                    "ip saddr {cidr} ip saddr != {{ {} }}",
-                                    except.join(", ")
-                                )]
-                            }
-                        },
-                    )
-                    .collect(),
-            };
-            for source in &sources {
-                for port in &ports {
-                    let matcher = [source.as_str(), port.as_str()]
-                        .iter()
-                        .filter(|s| !s.is_empty())
-                        .copied()
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let sep = if matcher.is_empty() { "" } else { " " };
-                    let _ = writeln!(
-                        out,
-                        "    {matcher}{sep}accept comment \"{namespace}/{name}\""
-                    );
-                }
-            }
-        }
+    for rule in rules {
+        let matcher = [nft_source(&rule.source), nft_port(&rule.port)]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let sep = if matcher.is_empty() { "" } else { " " };
+        let _ = writeln!(out, "    {matcher}{sep}accept comment \"{}\"", rule.policy);
     }
     Some(out)
 }

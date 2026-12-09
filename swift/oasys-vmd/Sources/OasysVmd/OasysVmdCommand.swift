@@ -26,6 +26,9 @@ struct OasysVmdCommand: AsyncParsableCommand {
     @Option(help: "Dossier d'état du démon (journaux de boot, dossiers par VM).")
     var stateDir = "\(NSHomeDirectory())/.oasys/cri/vmd"
 
+    @Option(help: "Binaire oasys-guest-agent du runtime Darwin (par défaut : à côté de vmd, puis PATH).")
+    var guestAgent: String?
+
     @Option(help: "Niveau de journalisation (trace, debug, info, notice, warning, error).")
     var logLevel = "info"
 
@@ -41,10 +44,21 @@ struct OasysVmdCommand: AsyncParsableCommand {
         }
 
         let network = try PodNetwork(name: networkName, subnet: try CIDRv4(podSubnet))
-        let factory = ContainerizationMachineFactory(
-            network: network,
-            stateDirectory: URL(fileURLWithPath: stateDir),
-            logger: logger
+        let state = URL(fileURLWithPath: stateDir)
+        let qemu = QemuInstall.locate()
+        let factory = GuestMachineFactory(
+            linux: ContainerizationMachineFactory(network: network, stateDirectory: state, logger: logger),
+            macos: MacOSMachineFactory(network: network, stateDirectory: state, logger: logger),
+            windows: QemuMachineFactory(
+                network: network,
+                stateDirectory: state,
+                pki: try AgentPki.loadOrCreate(directory: state.appendingPathComponent("pki")),
+                install: qemu,
+                logger: logger),
+            darwin: DarwinHostMachineFactory(
+                stateDirectory: state,
+                agentBinary: guestAgent ?? DarwinHostMachineFactory.locateAgent(),
+                logger: logger)
         )
         let service = VmdService(registry: VmRegistry(factory: factory))
         let server = GRPCServer(
@@ -55,6 +69,7 @@ struct OasysVmdCommand: AsyncParsableCommand {
             services: [service]
         )
         logger.info("oasys-vmd \(VmdVersion.daemon) écoute sur \(socket), réseau \(networkName) \(podSubnet)")
+        logger.info("invités : linux, macos, windows (qemu \(qemu?.binary ?? "absent")), darwin")
         try await server.serve()
     }
 }

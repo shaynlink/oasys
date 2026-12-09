@@ -4,6 +4,7 @@
 pub mod config;
 mod containers;
 pub mod error;
+pub mod guest;
 mod images;
 pub mod kube_pods;
 pub mod metrics;

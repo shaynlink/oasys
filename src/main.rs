@@ -1,4 +1,5 @@
 mod cache;
+mod ci_runners;
 mod cli;
 mod cluster;
 mod config;
@@ -22,12 +23,14 @@ mod services;
 mod stack;
 mod state;
 mod telemetry;
+mod vm_images;
 
 use anyhow::{Result, bail};
 use clap::{Parser, ValueEnum};
 use cli::{
     CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand, DnsCommand, EnvCommand,
     GatewayCommand, GrafanaCommand, NetworkCommand, PlatformCommand, StackCommand, StateCommand,
+    VmCommand, VmImageBuild, VmImageCommand,
 };
 use cluster::ClusterSpec;
 use config::{ConfigError, Manifest, default_manifest_template, normalize_tld};
@@ -78,6 +81,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Platform { .. } => "platform",
         Command::Gateway { .. } => "gateway",
         Command::Cri { .. } => "cri",
+        Command::Vm { .. } => "vm",
     }
 }
 
@@ -769,6 +773,8 @@ fn run_cli(cli: Cli) -> Result<()> {
                 vmd_bin,
                 cri_bin,
                 csi_bin,
+                enable_darwin_runtime,
+                darwin_run_as,
             } => cri_cluster::up(
                 &paths,
                 &cri_cluster::UpOptions {
@@ -778,11 +784,54 @@ fn run_cli(cli: Cli) -> Result<()> {
                     vmd_bin,
                     cri_bin,
                     csi_bin,
+                    darwin_runtime: enable_darwin_runtime.then_some(darwin_run_as),
                 },
             )?,
             CriCommand::Down { purge } => cri_cluster::down(&paths, purge)?,
             CriCommand::Status => cri_cluster::status(&paths)?,
         },
+        Command::Vm {
+            action:
+                VmCommand::Image {
+                    action:
+                        VmImageCommand::Build {
+                            target: VmImageBuild::Macos { from, agent, tag },
+                        },
+                },
+        } => vm_images::build_macos(&paths, &vm_images::MacosBuildOptions { from, agent, tag })?,
+        Command::Vm {
+            action:
+                VmCommand::Image {
+                    action:
+                        VmImageCommand::Build {
+                            target:
+                                VmImageBuild::Windows {
+                                    iso,
+                                    drivers,
+                                    agent,
+                                    tag,
+                                    cpus,
+                                    memory_mib,
+                                    disk_gib,
+                                    edition,
+                                    product_key,
+                                },
+                        },
+                },
+        } => vm_images::build_windows(
+            &paths,
+            &vm_images::WindowsBuildOptions {
+                iso,
+                drivers,
+                agent,
+                tag,
+                cpus,
+                memory_mib,
+                disk_gib,
+                edition,
+                product_key,
+            },
+        )?,
     }
 
     Ok(())

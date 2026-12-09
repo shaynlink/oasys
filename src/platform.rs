@@ -85,6 +85,8 @@ pub enum PlatformComponent {
     Microcks,
     #[value(name = "spinkube", alias = "spin")]
     SpinKube,
+    #[value(name = "arc", alias = "actions-runner-controller")]
+    ActionsRunnerController,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -644,7 +646,7 @@ fn helm_supports_force_conflicts() -> bool {
     })
 }
 
-fn run_helm(args: &[String], dry_run: bool) -> Result<()> {
+pub(crate) fn run_helm(args: &[String], dry_run: bool) -> Result<()> {
     let mut effective_args = args.to_vec();
     if !dry_run {
         if effective_args.first().map(String::as_str) == Some("upgrade")

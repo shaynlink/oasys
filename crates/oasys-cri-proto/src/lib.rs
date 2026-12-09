@@ -2,7 +2,8 @@
 //! - `runtime::v1` : CRI v1 parlé par le kubelet (cri-api v0.36.7) ;
 //! - `vmd::v1` : API du démon de VM `oasys-vmd` ;
 //! - `csi::v1` : Container Storage Interface v1.12 (oasys-csi) ;
-//! - `pluginregistration` : enregistrement des plugins auprès du kubelet.
+//! - `pluginregistration` : enregistrement des plugins auprès du kubelet ;
+//! - `guest::v1` : agent des invités macOS et Windows (`oasys-guest-agent`).
 
 pub mod runtime {
     #[allow(
@@ -32,6 +33,12 @@ pub mod csi {
 
 pub mod pluginregistration {
     tonic::include_proto!("pluginregistration");
+}
+
+pub mod guest {
+    pub mod v1 {
+        tonic::include_proto!("oasys.guest.v1");
+    }
 }
 
 #[cfg(test)]
@@ -135,6 +142,7 @@ mod tests {
             dns_servers: vec!["10.244.0.1".into()],
             dns_search: vec!["default.svc.cluster.local".into()],
             hostname: "web-0".into(),
+            ..Default::default()
         };
         let decoded = vmd::VmSpec::decode(spec.encode_to_vec().as_slice()).expect("decode");
         assert_eq!(decoded, spec);

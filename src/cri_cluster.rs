@@ -44,6 +44,8 @@ pub struct UpOptions {
     pub vmd_bin: Option<PathBuf>,
     pub cri_bin: Option<PathBuf>,
     pub csi_bin: Option<PathBuf>,
+    /// Runtime Darwin activé, avec son utilisateur dédié éventuel (ADR-012).
+    pub darwin_runtime: Option<Option<String>>,
 }
 
 struct Network {
@@ -338,35 +340,14 @@ pub fn up(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
             .with_context(|| format!("CRD de snapshots {url}"))?;
     }
     kube_admin.apply_yaml_str(STORAGE)?;
-    println!("✔ RuntimeClass oasys, CoreDNS, StorageClass oasys-apfs");
+    println!("✔ RuntimeClass oasys(-macos/-windows/-darwin), CoreDNS, StorageClass oasys-apfs");
 
     let cri_bin = find_binary(paths, "oasys-cri", options.cri_bin.as_deref())?;
     start_daemon(
         &layout,
         "oasys-cri",
         &cri_bin,
-        &[
-            "--socket".into(),
-            layout.socket("cri").display().to_string(),
-            "--vmd-socket".into(),
-            layout.socket("vmd").display().to_string(),
-            "--state-dir".into(),
-            layout.root.display().to_string(),
-            "--kernel".into(),
-            layout.guest("vmlinux").display().to_string(),
-            "--initfs".into(),
-            layout.guest("initfs.ext4").display().to_string(),
-            "--tools".into(),
-            tools.display().to_string(),
-            "--pod-subnet".into(),
-            POD_SUBNET.into(),
-            "--cluster-dns".into(),
-            CLUSTER_DNS.into(),
-            "--registry-mirror".into(),
-            options.registry.clone(),
-            "--kubeconfig".into(),
-            layout.kubeconfig().display().to_string(),
-        ],
+        &cri_args(&layout, &tools, options),
         &layout.socket("cri"),
     )?;
     let csi_bin = find_binary(paths, "oasys-csi", options.csi_bin.as_deref())?;
@@ -538,6 +519,40 @@ pub fn status(paths: &OasysPaths) -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// Arguments d'oasys-cri : sockets, invité Linux, réseau, et runtime Darwin optionnel.
+fn cri_args(layout: &CriLayout, tools: &std::path::Path, options: &UpOptions) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "--socket".into(),
+        layout.socket("cri").display().to_string(),
+        "--vmd-socket".into(),
+        layout.socket("vmd").display().to_string(),
+        "--state-dir".into(),
+        layout.root.display().to_string(),
+        "--kernel".into(),
+        layout.guest("vmlinux").display().to_string(),
+        "--initfs".into(),
+        layout.guest("initfs.ext4").display().to_string(),
+        "--tools".into(),
+        tools.display().to_string(),
+        "--pod-subnet".into(),
+        POD_SUBNET.into(),
+        "--cluster-dns".into(),
+        CLUSTER_DNS.into(),
+        "--registry-mirror".into(),
+        options.registry.clone(),
+        "--kubeconfig".into(),
+        layout.kubeconfig().display().to_string(),
+    ];
+    if let Some(run_as) = &options.darwin_runtime {
+        args.push("--enable-darwin-runtime".into());
+        if let Some(user) = run_as {
+            args.push("--darwin-run-as".into());
+            args.push(user.clone());
+        }
+    }
+    args
 }
 
 #[cfg(test)]

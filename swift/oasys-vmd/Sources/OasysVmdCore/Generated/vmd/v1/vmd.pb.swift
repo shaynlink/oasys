@@ -70,6 +70,90 @@ public nonisolated enum Oasys_Vmd_V1_VmState: SwiftProtobuf.Enum, Swift.CaseIter
 
 }
 
+public nonisolated enum Oasys_Vmd_V1_GuestOs: SwiftProtobuf.Enum, Swift.CaseIterable {
+  public typealias RawValue = Int
+  case linux // = 0
+  case macos // = 1
+  case windows // = 2
+
+  /// Runtime Darwin sans VM (ADR-012) : processus confinés sur l'hôte, réseau de l'hôte.
+  case darwin // = 3
+  case UNRECOGNIZED(Int)
+
+  public init() {
+    self = .linux
+  }
+
+  public init?(rawValue: Int) {
+    switch rawValue {
+    case 0: self = .linux
+    case 1: self = .macos
+    case 2: self = .windows
+    case 3: self = .darwin
+    default: self = .UNRECOGNIZED(rawValue)
+    }
+  }
+
+  public var rawValue: Int {
+    switch self {
+    case .linux: return 0
+    case .macos: return 1
+    case .windows: return 2
+    case .darwin: return 3
+    case .UNRECOGNIZED(let i): return i
+    }
+  }
+
+  // The compiler won't synthesize support with the UNRECOGNIZED case.
+  public static let allCases: [Oasys_Vmd_V1_GuestOs] = [
+    .linux,
+    .macos,
+    .windows,
+    .darwin,
+  ]
+
+}
+
+public nonisolated enum Oasys_Vmd_V1_DisplayKind: SwiftProtobuf.Enum, Swift.CaseIterable {
+  public typealias RawValue = Int
+  case displayNone // = 0
+
+  /// Réservés à l'affichage graphique (ADR-011) : refusés avec Unimplemented.
+  case displayVnc // = 1
+  case displayWindow // = 2
+  case UNRECOGNIZED(Int)
+
+  public init() {
+    self = .displayNone
+  }
+
+  public init?(rawValue: Int) {
+    switch rawValue {
+    case 0: self = .displayNone
+    case 1: self = .displayVnc
+    case 2: self = .displayWindow
+    default: self = .UNRECOGNIZED(rawValue)
+    }
+  }
+
+  public var rawValue: Int {
+    switch self {
+    case .displayNone: return 0
+    case .displayVnc: return 1
+    case .displayWindow: return 2
+    case .UNRECOGNIZED(let i): return i
+    }
+  }
+
+  // The compiler won't synthesize support with the UNRECOGNIZED case.
+  public static let allCases: [Oasys_Vmd_V1_DisplayKind] = [
+    .displayNone,
+    .displayVnc,
+    .displayWindow,
+  ]
+
+}
+
 public nonisolated struct Oasys_Vmd_V1_Empty: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -164,40 +248,220 @@ public nonisolated struct Oasys_Vmd_V1_Disk: Sendable {
   public init() {}
 }
 
-public nonisolated struct Oasys_Vmd_V1_VmSpec: Sendable {
+public nonisolated struct Oasys_Vmd_V1_VmSpec: @unchecked Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  public var id: String = String()
+  public var id: String {
+    get {_storage._id}
+    set {_uniqueStorage()._id = newValue}
+  }
 
-  public var cpus: UInt32 = 0
+  public var cpus: UInt32 {
+    get {_storage._cpus}
+    set {_uniqueStorage()._cpus = newValue}
+  }
 
-  public var memoryMib: UInt64 = 0
+  public var memoryMib: UInt64 {
+    get {_storage._memoryMib}
+    set {_uniqueStorage()._memoryMib = newValue}
+  }
 
   /// Chemin hôte du noyau (vmlinux) et de l'initfs (image vminitd).
-  public var kernel: String = String()
+  public var kernel: String {
+    get {_storage._kernel}
+    set {_uniqueStorage()._kernel = newValue}
+  }
 
-  public var initfs: String = String()
+  public var initfs: String {
+    get {_storage._initfs}
+    set {_uniqueStorage()._initfs = newValue}
+  }
 
-  public var mounts: [Oasys_Vmd_V1_Mount] = []
+  public var mounts: [Oasys_Vmd_V1_Mount] {
+    get {_storage._mounts}
+    set {_uniqueStorage()._mounts = newValue}
+  }
 
-  public var nics: [Oasys_Vmd_V1_Nic] = []
+  public var nics: [Oasys_Vmd_V1_Nic] {
+    get {_storage._nics}
+    set {_uniqueStorage()._nics = newValue}
+  }
 
-  public var vsockPorts: [UInt32] = []
+  public var vsockPorts: [UInt32] {
+    get {_storage._vsockPorts}
+    set {_uniqueStorage()._vsockPorts = newValue}
+  }
 
-  public var labels: Dictionary<String,String> = [:]
+  public var labels: Dictionary<String,String> {
+    get {_storage._labels}
+    set {_uniqueStorage()._labels = newValue}
+  }
 
   /// Active Rosetta pour les binaires linux/amd64.
-  public var rosetta: Bool = false
+  public var rosetta: Bool {
+    get {_storage._rosetta}
+    set {_uniqueStorage()._rosetta = newValue}
+  }
 
-  public var disks: [Oasys_Vmd_V1_Disk] = []
+  public var disks: [Oasys_Vmd_V1_Disk] {
+    get {_storage._disks}
+    set {_uniqueStorage()._disks = newValue}
+  }
 
-  public var dnsServers: [String] = []
+  public var dnsServers: [String] {
+    get {_storage._dnsServers}
+    set {_uniqueStorage()._dnsServers = newValue}
+  }
 
-  public var dnsSearch: [String] = []
+  public var dnsSearch: [String] {
+    get {_storage._dnsSearch}
+    set {_uniqueStorage()._dnsSearch = newValue}
+  }
 
-  public var hostname: String = String()
+  public var hostname: String {
+    get {_storage._hostname}
+    set {_uniqueStorage()._hostname = newValue}
+  }
+
+  /// Système invité. LINUX démarre `kernel` + `initfs` (Containerization) ; les autres
+  /// systèmes décrivent leur démarrage dans `boot`.
+  public var guestOs: Oasys_Vmd_V1_GuestOs {
+    get {_storage._guestOs}
+    set {_uniqueStorage()._guestOs = newValue}
+  }
+
+  public var boot: OneOf_Boot? {
+    get {return _storage._boot}
+    set {_uniqueStorage()._boot = newValue}
+  }
+
+  public var macos: Oasys_Vmd_V1_MacOSBoot {
+    get {
+      if case .macos(let v)? = _storage._boot {return v}
+      return Oasys_Vmd_V1_MacOSBoot()
+    }
+    set {_uniqueStorage()._boot = .macos(newValue)}
+  }
+
+  public var uefi: Oasys_Vmd_V1_UefiBoot {
+    get {
+      if case .uefi(let v)? = _storage._boot {return v}
+      return Oasys_Vmd_V1_UefiBoot()
+    }
+    set {_uniqueStorage()._boot = .uefi(newValue)}
+  }
+
+  public var darwin: Oasys_Vmd_V1_DarwinHost {
+    get {
+      if case .darwin(let v)? = _storage._boot {return v}
+      return Oasys_Vmd_V1_DarwinHost()
+    }
+    set {_uniqueStorage()._boot = .darwin(newValue)}
+  }
+
+  /// Affichage : seul DISPLAY_NONE (sans écran) est servi pour l'instant (ADR-011).
+  public var display: Oasys_Vmd_V1_Display {
+    get {_storage._display ?? Oasys_Vmd_V1_Display()}
+    set {_uniqueStorage()._display = newValue}
+  }
+  /// Returns true if `display` has been explicitly set.
+  public var hasDisplay: Bool {_storage._display != nil}
+  /// Clears the value of `display`. Subsequent reads from it will return its default value.
+  public mutating func clearDisplay() {_uniqueStorage()._display = nil}
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public nonisolated enum OneOf_Boot: Equatable, Sendable {
+    case macos(Oasys_Vmd_V1_MacOSBoot)
+    case uefi(Oasys_Vmd_V1_UefiBoot)
+    case darwin(Oasys_Vmd_V1_DarwinHost)
+
+  }
+
+  public init() {}
+
+  fileprivate var _storage = _StorageClass.defaultInstance
+}
+
+/// VM macOS native (Virtualization.framework). Fichiers issus d'une image OCI au format Tart,
+/// clonés par VM.
+public nonisolated struct Oasys_Vmd_V1_MacOSBoot: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Disque de démarrage (image brute APFS).
+  public var disk: String = String()
+
+  /// Stockage auxiliaire (NVRAM).
+  public var nvram: String = String()
+
+  /// VZMacHardwareModel.dataRepresentation en base64 (champ `hardwareModel` d'une image Tart).
+  public var hardwareModel: String = String()
+
+  /// VZMacMachineIdentifier.dataRepresentation en base64 ; vide = identifiant neuf (VM clonée).
+  public var machineIdentifier: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// VM UEFI exécutée par QEMU + Hypervisor.framework (Windows ARM).
+public nonisolated struct Oasys_Vmd_V1_UefiBoot: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Disque de démarrage (image brute).
+  public var disk: String = String()
+
+  /// Variables UEFI propres à la VM (copie du gabarit EDK2).
+  public var firmwareVars: String = String()
+
+  /// Média supplémentaire en lecture seule (ISO, ex. autounattend lors de la construction
+  /// d'image). vmd attache toujours sa propre ISO de configuration (mTLS de l'agent, réseau).
+  public var configDisk: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Conteneur Darwin exécuté sur l'hôte par oasys-guest-agent (pas de VM, pas de NIC).
+public nonisolated struct Oasys_Vmd_V1_DarwinHost: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Racine du conteneur (rootfs Darwin extrait de l'image, clone APFS par sandbox).
+  public var root: String = String()
+
+  /// Confinement `sandbox-exec` : écriture limitée à la racine et aux dossiers temporaires.
+  public var sandbox: Bool = false
+
+  /// Utilisateur dédié (`sudo -n -u`, ex. `_oasysdarwin`) ; vide = utilisateur de vmd.
+  public var runAs: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Oasys_Vmd_V1_Display: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var kind: Oasys_Vmd_V1_DisplayKind = .displayNone
+
+  public var width: UInt32 = 0
+
+  public var height: UInt32 = 0
+
+  public var dpi: UInt32 = 0
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -246,51 +510,36 @@ public nonisolated struct Oasys_Vmd_V1_NicStatus: Sendable {
   public init() {}
 }
 
-public nonisolated struct Oasys_Vmd_V1_VmInfo: @unchecked Sendable {
+public nonisolated struct Oasys_Vmd_V1_VmInfo: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
   public var spec: Oasys_Vmd_V1_VmSpec {
-    get {_storage._spec ?? Oasys_Vmd_V1_VmSpec()}
-    set {_uniqueStorage()._spec = newValue}
+    get {_spec ?? Oasys_Vmd_V1_VmSpec()}
+    set {_spec = newValue}
   }
   /// Returns true if `spec` has been explicitly set.
-  public var hasSpec: Bool {_storage._spec != nil}
+  public var hasSpec: Bool {self._spec != nil}
   /// Clears the value of `spec`. Subsequent reads from it will return its default value.
-  public mutating func clearSpec() {_uniqueStorage()._spec = nil}
+  public mutating func clearSpec() {self._spec = nil}
 
-  public var state: Oasys_Vmd_V1_VmState {
-    get {_storage._state}
-    set {_uniqueStorage()._state = newValue}
-  }
+  public var state: Oasys_Vmd_V1_VmState = .unspecified
 
-  public var nics: [Oasys_Vmd_V1_NicStatus] {
-    get {_storage._nics}
-    set {_uniqueStorage()._nics = newValue}
-  }
+  public var nics: [Oasys_Vmd_V1_NicStatus] = []
 
   /// Horodatages Unix en nanosecondes (0 si l'événement n'a pas eu lieu).
-  public var createdAtNs: Int64 {
-    get {_storage._createdAtNs}
-    set {_uniqueStorage()._createdAtNs = newValue}
-  }
+  public var createdAtNs: Int64 = 0
 
-  public var startedAtNs: Int64 {
-    get {_storage._startedAtNs}
-    set {_uniqueStorage()._startedAtNs = newValue}
-  }
+  public var startedAtNs: Int64 = 0
 
-  public var stoppedAtNs: Int64 {
-    get {_storage._stoppedAtNs}
-    set {_uniqueStorage()._stoppedAtNs = newValue}
-  }
+  public var stoppedAtNs: Int64 = 0
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
-  fileprivate var _storage = _StorageClass.defaultInstance
+  fileprivate var _spec: Oasys_Vmd_V1_VmSpec? = nil
 }
 
 public nonisolated struct Oasys_Vmd_V1_ListVmsRequest: Sendable {
@@ -455,6 +704,9 @@ public nonisolated struct Oasys_Vmd_V1_ProcessMount: Sendable {
 
   public var readOnly: Bool = false
 
+  /// Crée la source dans la VM avant le montage (emptyDir sur le disque scratch, ADR-009).
+  public var ensureSource: Bool = false
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -585,6 +837,13 @@ public nonisolated struct Oasys_Vmd_V1_ProcessSpec: @unchecked Sendable {
   public var cpuPeriodUs: UInt64 {
     get {_storage._cpuPeriodUs}
     set {_uniqueStorage()._cpuPeriodUs = newValue}
+  }
+
+  /// Conteneur privilégié dans sa pod-VM (ADR-008) : toutes les capabilities, /sys et cgroup
+  /// en écriture, /dev complet.
+  public var privileged: Bool {
+    get {_storage._privileged}
+    set {_uniqueStorage()._privileged = newValue}
   }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -857,6 +1116,31 @@ public nonisolated struct Oasys_Vmd_V1_ConfigureNetworkRequest: Sendable {
 
   public var dnsSearch: [String] = []
 
+  /// Invité macOS : ruleset pf (ancre com.apple/oasys) appliqué par l'agent ; vide = inchangé.
+  public var pfRuleset: String = String()
+
+  /// Invité Windows : Services TCP en redirections `netsh interface portproxy` (ADR-012).
+  public var portProxies: [Oasys_Vmd_V1_PortProxy] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Redirection d'un ClusterIP:port vers un endpoint, portée par l'agent invité.
+public nonisolated struct Oasys_Vmd_V1_PortProxy: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var listenAddress: String = String()
+
+  public var listenPort: UInt32 = 0
+
+  public var connectAddress: String = String()
+
+  public var connectPort: UInt32 = 0
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -887,6 +1171,14 @@ fileprivate nonisolated let _protobuf_package = "oasys.vmd.v1"
 
 nonisolated extension Oasys_Vmd_V1_VmState: SwiftProtobuf._ProtoNameProviding {
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0VM_STATE_UNSPECIFIED\0\u{1}VM_STATE_CREATED\0\u{1}VM_STATE_RUNNING\0\u{1}VM_STATE_STOPPED\0")
+}
+
+nonisolated extension Oasys_Vmd_V1_GuestOs: SwiftProtobuf._ProtoNameProviding {
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0GUEST_OS_LINUX\0\u{1}GUEST_OS_MACOS\0\u{1}GUEST_OS_WINDOWS\0\u{1}GUEST_OS_DARWIN\0")
+}
+
+nonisolated extension Oasys_Vmd_V1_DisplayKind: SwiftProtobuf._ProtoNameProviding {
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0DISPLAY_NONE\0\u{1}DISPLAY_VNC\0\u{1}DISPLAY_WINDOW\0")
 }
 
 nonisolated extension Oasys_Vmd_V1_Empty: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
@@ -1099,7 +1391,238 @@ nonisolated extension Oasys_Vmd_V1_Disk: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension Oasys_Vmd_V1_VmSpec: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".VmSpec"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}cpus\0\u{3}memory_mib\0\u{1}kernel\0\u{1}initfs\0\u{1}mounts\0\u{1}nics\0\u{3}vsock_ports\0\u{1}labels\0\u{1}rosetta\0\u{1}disks\0\u{3}dns_servers\0\u{3}dns_search\0\u{1}hostname\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}cpus\0\u{3}memory_mib\0\u{1}kernel\0\u{1}initfs\0\u{1}mounts\0\u{1}nics\0\u{3}vsock_ports\0\u{1}labels\0\u{1}rosetta\0\u{1}disks\0\u{3}dns_servers\0\u{3}dns_search\0\u{1}hostname\0\u{3}guest_os\0\u{1}macos\0\u{1}uefi\0\u{1}display\0\u{1}darwin\0")
+
+  fileprivate class _StorageClass {
+    var _id: String = String()
+    var _cpus: UInt32 = 0
+    var _memoryMib: UInt64 = 0
+    var _kernel: String = String()
+    var _initfs: String = String()
+    var _mounts: [Oasys_Vmd_V1_Mount] = []
+    var _nics: [Oasys_Vmd_V1_Nic] = []
+    var _vsockPorts: [UInt32] = []
+    var _labels: Dictionary<String,String> = [:]
+    var _rosetta: Bool = false
+    var _disks: [Oasys_Vmd_V1_Disk] = []
+    var _dnsServers: [String] = []
+    var _dnsSearch: [String] = []
+    var _hostname: String = String()
+    var _guestOs: Oasys_Vmd_V1_GuestOs = .linux
+    var _boot: Oasys_Vmd_V1_VmSpec.OneOf_Boot?
+    var _display: Oasys_Vmd_V1_Display? = nil
+
+      // This property is used as the initial default value for new instances of the type.
+      // The type itself is protecting the reference to its storage via CoW semantics.
+      // This will force a copy to be made of this reference when the first mutation occurs;
+      // hence, it is safe to mark this as `nonisolated(unsafe)`.
+      static nonisolated(unsafe) let defaultInstance = _StorageClass()
+
+    private init() {}
+
+    init(copying source: _StorageClass) {
+      _id = source._id
+      _cpus = source._cpus
+      _memoryMib = source._memoryMib
+      _kernel = source._kernel
+      _initfs = source._initfs
+      _mounts = source._mounts
+      _nics = source._nics
+      _vsockPorts = source._vsockPorts
+      _labels = source._labels
+      _rosetta = source._rosetta
+      _disks = source._disks
+      _dnsServers = source._dnsServers
+      _dnsSearch = source._dnsSearch
+      _hostname = source._hostname
+      _guestOs = source._guestOs
+      _boot = source._boot
+      _display = source._display
+    }
+  }
+
+  fileprivate mutating func _uniqueStorage() -> _StorageClass {
+    if !isKnownUniquelyReferenced(&_storage) {
+      _storage = _StorageClass(copying: _storage)
+    }
+    return _storage
+  }
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    _ = _uniqueStorage()
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      while let fieldNumber = try decoder.nextFieldNumber() {
+        // The use of inline closures is to circumvent an issue where the compiler
+        // allocates stack space for every case branch when no optimizations are
+        // enabled. https://github.com/apple/swift-protobuf/issues/1034
+        switch fieldNumber {
+        case 1: try { try decoder.decodeSingularStringField(value: &_storage._id) }()
+        case 2: try { try decoder.decodeSingularUInt32Field(value: &_storage._cpus) }()
+        case 3: try { try decoder.decodeSingularUInt64Field(value: &_storage._memoryMib) }()
+        case 4: try { try decoder.decodeSingularStringField(value: &_storage._kernel) }()
+        case 5: try { try decoder.decodeSingularStringField(value: &_storage._initfs) }()
+        case 6: try { try decoder.decodeRepeatedMessageField(value: &_storage._mounts) }()
+        case 7: try { try decoder.decodeRepeatedMessageField(value: &_storage._nics) }()
+        case 8: try { try decoder.decodeRepeatedUInt32Field(value: &_storage._vsockPorts) }()
+        case 9: try { try decoder.decodeMapField(fieldType: SwiftProtobuf._ProtobufMap<SwiftProtobuf.ProtobufString,SwiftProtobuf.ProtobufString>.self, value: &_storage._labels) }()
+        case 10: try { try decoder.decodeSingularBoolField(value: &_storage._rosetta) }()
+        case 11: try { try decoder.decodeRepeatedMessageField(value: &_storage._disks) }()
+        case 12: try { try decoder.decodeRepeatedStringField(value: &_storage._dnsServers) }()
+        case 13: try { try decoder.decodeRepeatedStringField(value: &_storage._dnsSearch) }()
+        case 14: try { try decoder.decodeSingularStringField(value: &_storage._hostname) }()
+        case 15: try { try decoder.decodeSingularEnumField(value: &_storage._guestOs) }()
+        case 16: try {
+          var v: Oasys_Vmd_V1_MacOSBoot?
+          var hadOneofValue = false
+          if let current = _storage._boot {
+            hadOneofValue = true
+            if case .macos(let m) = current {v = m; _storage._boot = nil}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._boot = .macos(v)
+          }
+        }()
+        case 17: try {
+          var v: Oasys_Vmd_V1_UefiBoot?
+          var hadOneofValue = false
+          if let current = _storage._boot {
+            hadOneofValue = true
+            if case .uefi(let m) = current {v = m; _storage._boot = nil}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._boot = .uefi(v)
+          }
+        }()
+        case 18: try { try decoder.decodeSingularMessageField(value: &_storage._display) }()
+        case 19: try {
+          var v: Oasys_Vmd_V1_DarwinHost?
+          var hadOneofValue = false
+          if let current = _storage._boot {
+            hadOneofValue = true
+            if case .darwin(let m) = current {v = m; _storage._boot = nil}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._boot = .darwin(v)
+          }
+        }()
+        default: break
+        }
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every if/case branch local when no optimizations
+      // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+      // https://github.com/apple/swift-protobuf/issues/1182
+      if !_storage._id.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._id, fieldNumber: 1)
+      }
+      if _storage._cpus != 0 {
+        try visitor.visitSingularUInt32Field(value: _storage._cpus, fieldNumber: 2)
+      }
+      if _storage._memoryMib != 0 {
+        try visitor.visitSingularUInt64Field(value: _storage._memoryMib, fieldNumber: 3)
+      }
+      if !_storage._kernel.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._kernel, fieldNumber: 4)
+      }
+      if !_storage._initfs.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._initfs, fieldNumber: 5)
+      }
+      if !_storage._mounts.isEmpty {
+        try visitor.visitRepeatedMessageField(value: _storage._mounts, fieldNumber: 6)
+      }
+      if !_storage._nics.isEmpty {
+        try visitor.visitRepeatedMessageField(value: _storage._nics, fieldNumber: 7)
+      }
+      if !_storage._vsockPorts.isEmpty {
+        try visitor.visitPackedUInt32Field(value: _storage._vsockPorts, fieldNumber: 8)
+      }
+      if !_storage._labels.isEmpty {
+        try visitor.visitMapField(fieldType: SwiftProtobuf._ProtobufMap<SwiftProtobuf.ProtobufString,SwiftProtobuf.ProtobufString>.self, value: _storage._labels, fieldNumber: 9)
+      }
+      if _storage._rosetta != false {
+        try visitor.visitSingularBoolField(value: _storage._rosetta, fieldNumber: 10)
+      }
+      if !_storage._disks.isEmpty {
+        try visitor.visitRepeatedMessageField(value: _storage._disks, fieldNumber: 11)
+      }
+      if !_storage._dnsServers.isEmpty {
+        try visitor.visitRepeatedStringField(value: _storage._dnsServers, fieldNumber: 12)
+      }
+      if !_storage._dnsSearch.isEmpty {
+        try visitor.visitRepeatedStringField(value: _storage._dnsSearch, fieldNumber: 13)
+      }
+      if !_storage._hostname.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._hostname, fieldNumber: 14)
+      }
+      if _storage._guestOs != .linux {
+        try visitor.visitSingularEnumField(value: _storage._guestOs, fieldNumber: 15)
+      }
+      switch _storage._boot {
+      case .macos?: try {
+        guard case .macos(let v)? = _storage._boot else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 16)
+      }()
+      case .uefi?: try {
+        guard case .uefi(let v)? = _storage._boot else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 17)
+      }()
+      default: break
+      }
+      try { if let v = _storage._display {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 18)
+      } }()
+      try { if case .darwin(let v)? = _storage._boot {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 19)
+      } }()
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Oasys_Vmd_V1_VmSpec, rhs: Oasys_Vmd_V1_VmSpec) -> Bool {
+    if lhs._storage !== rhs._storage {
+      let storagesAreEqual: Bool = withExtendedLifetime((lhs._storage, rhs._storage)) { (_args: (_StorageClass, _StorageClass)) in
+        let _storage = _args.0
+        let rhs_storage = _args.1
+        if _storage._id != rhs_storage._id {return false}
+        if _storage._cpus != rhs_storage._cpus {return false}
+        if _storage._memoryMib != rhs_storage._memoryMib {return false}
+        if _storage._kernel != rhs_storage._kernel {return false}
+        if _storage._initfs != rhs_storage._initfs {return false}
+        if _storage._mounts != rhs_storage._mounts {return false}
+        if _storage._nics != rhs_storage._nics {return false}
+        if _storage._vsockPorts != rhs_storage._vsockPorts {return false}
+        if _storage._labels != rhs_storage._labels {return false}
+        if _storage._rosetta != rhs_storage._rosetta {return false}
+        if _storage._disks != rhs_storage._disks {return false}
+        if _storage._dnsServers != rhs_storage._dnsServers {return false}
+        if _storage._dnsSearch != rhs_storage._dnsSearch {return false}
+        if _storage._hostname != rhs_storage._hostname {return false}
+        if _storage._guestOs != rhs_storage._guestOs {return false}
+        if _storage._boot != rhs_storage._boot {return false}
+        if _storage._display != rhs_storage._display {return false}
+        return true
+      }
+      if !storagesAreEqual {return false}
+    }
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Oasys_Vmd_V1_MacOSBoot: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".MacOSBoot"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}disk\0\u{1}nvram\0\u{3}hardware_model\0\u{3}machine_identifier\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -1107,86 +1630,161 @@ nonisolated extension Oasys_Vmd_V1_VmSpec: SwiftProtobuf.Message, SwiftProtobuf.
       // allocates stack space for every case branch when no optimizations are
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
-      case 1: try { try decoder.decodeSingularStringField(value: &self.id) }()
-      case 2: try { try decoder.decodeSingularUInt32Field(value: &self.cpus) }()
-      case 3: try { try decoder.decodeSingularUInt64Field(value: &self.memoryMib) }()
-      case 4: try { try decoder.decodeSingularStringField(value: &self.kernel) }()
-      case 5: try { try decoder.decodeSingularStringField(value: &self.initfs) }()
-      case 6: try { try decoder.decodeRepeatedMessageField(value: &self.mounts) }()
-      case 7: try { try decoder.decodeRepeatedMessageField(value: &self.nics) }()
-      case 8: try { try decoder.decodeRepeatedUInt32Field(value: &self.vsockPorts) }()
-      case 9: try { try decoder.decodeMapField(fieldType: SwiftProtobuf._ProtobufMap<SwiftProtobuf.ProtobufString,SwiftProtobuf.ProtobufString>.self, value: &self.labels) }()
-      case 10: try { try decoder.decodeSingularBoolField(value: &self.rosetta) }()
-      case 11: try { try decoder.decodeRepeatedMessageField(value: &self.disks) }()
-      case 12: try { try decoder.decodeRepeatedStringField(value: &self.dnsServers) }()
-      case 13: try { try decoder.decodeRepeatedStringField(value: &self.dnsSearch) }()
-      case 14: try { try decoder.decodeSingularStringField(value: &self.hostname) }()
+      case 1: try { try decoder.decodeSingularStringField(value: &self.disk) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.nvram) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.hardwareModel) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.machineIdentifier) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    if !self.id.isEmpty {
-      try visitor.visitSingularStringField(value: self.id, fieldNumber: 1)
+    if !self.disk.isEmpty {
+      try visitor.visitSingularStringField(value: self.disk, fieldNumber: 1)
     }
-    if self.cpus != 0 {
-      try visitor.visitSingularUInt32Field(value: self.cpus, fieldNumber: 2)
+    if !self.nvram.isEmpty {
+      try visitor.visitSingularStringField(value: self.nvram, fieldNumber: 2)
     }
-    if self.memoryMib != 0 {
-      try visitor.visitSingularUInt64Field(value: self.memoryMib, fieldNumber: 3)
+    if !self.hardwareModel.isEmpty {
+      try visitor.visitSingularStringField(value: self.hardwareModel, fieldNumber: 3)
     }
-    if !self.kernel.isEmpty {
-      try visitor.visitSingularStringField(value: self.kernel, fieldNumber: 4)
-    }
-    if !self.initfs.isEmpty {
-      try visitor.visitSingularStringField(value: self.initfs, fieldNumber: 5)
-    }
-    if !self.mounts.isEmpty {
-      try visitor.visitRepeatedMessageField(value: self.mounts, fieldNumber: 6)
-    }
-    if !self.nics.isEmpty {
-      try visitor.visitRepeatedMessageField(value: self.nics, fieldNumber: 7)
-    }
-    if !self.vsockPorts.isEmpty {
-      try visitor.visitPackedUInt32Field(value: self.vsockPorts, fieldNumber: 8)
-    }
-    if !self.labels.isEmpty {
-      try visitor.visitMapField(fieldType: SwiftProtobuf._ProtobufMap<SwiftProtobuf.ProtobufString,SwiftProtobuf.ProtobufString>.self, value: self.labels, fieldNumber: 9)
-    }
-    if self.rosetta != false {
-      try visitor.visitSingularBoolField(value: self.rosetta, fieldNumber: 10)
-    }
-    if !self.disks.isEmpty {
-      try visitor.visitRepeatedMessageField(value: self.disks, fieldNumber: 11)
-    }
-    if !self.dnsServers.isEmpty {
-      try visitor.visitRepeatedStringField(value: self.dnsServers, fieldNumber: 12)
-    }
-    if !self.dnsSearch.isEmpty {
-      try visitor.visitRepeatedStringField(value: self.dnsSearch, fieldNumber: 13)
-    }
-    if !self.hostname.isEmpty {
-      try visitor.visitSingularStringField(value: self.hostname, fieldNumber: 14)
+    if !self.machineIdentifier.isEmpty {
+      try visitor.visitSingularStringField(value: self.machineIdentifier, fieldNumber: 4)
     }
     try unknownFields.traverse(visitor: &visitor)
   }
 
-  public static func ==(lhs: Oasys_Vmd_V1_VmSpec, rhs: Oasys_Vmd_V1_VmSpec) -> Bool {
-    if lhs.id != rhs.id {return false}
-    if lhs.cpus != rhs.cpus {return false}
-    if lhs.memoryMib != rhs.memoryMib {return false}
-    if lhs.kernel != rhs.kernel {return false}
-    if lhs.initfs != rhs.initfs {return false}
-    if lhs.mounts != rhs.mounts {return false}
-    if lhs.nics != rhs.nics {return false}
-    if lhs.vsockPorts != rhs.vsockPorts {return false}
-    if lhs.labels != rhs.labels {return false}
-    if lhs.rosetta != rhs.rosetta {return false}
-    if lhs.disks != rhs.disks {return false}
-    if lhs.dnsServers != rhs.dnsServers {return false}
-    if lhs.dnsSearch != rhs.dnsSearch {return false}
-    if lhs.hostname != rhs.hostname {return false}
+  public static func ==(lhs: Oasys_Vmd_V1_MacOSBoot, rhs: Oasys_Vmd_V1_MacOSBoot) -> Bool {
+    if lhs.disk != rhs.disk {return false}
+    if lhs.nvram != rhs.nvram {return false}
+    if lhs.hardwareModel != rhs.hardwareModel {return false}
+    if lhs.machineIdentifier != rhs.machineIdentifier {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Oasys_Vmd_V1_UefiBoot: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".UefiBoot"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}disk\0\u{3}firmware_vars\0\u{3}config_disk\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.disk) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.firmwareVars) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.configDisk) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.disk.isEmpty {
+      try visitor.visitSingularStringField(value: self.disk, fieldNumber: 1)
+    }
+    if !self.firmwareVars.isEmpty {
+      try visitor.visitSingularStringField(value: self.firmwareVars, fieldNumber: 2)
+    }
+    if !self.configDisk.isEmpty {
+      try visitor.visitSingularStringField(value: self.configDisk, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Oasys_Vmd_V1_UefiBoot, rhs: Oasys_Vmd_V1_UefiBoot) -> Bool {
+    if lhs.disk != rhs.disk {return false}
+    if lhs.firmwareVars != rhs.firmwareVars {return false}
+    if lhs.configDisk != rhs.configDisk {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Oasys_Vmd_V1_DarwinHost: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".DarwinHost"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}root\0\u{1}sandbox\0\u{3}run_as\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.root) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.sandbox) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.runAs) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.root.isEmpty {
+      try visitor.visitSingularStringField(value: self.root, fieldNumber: 1)
+    }
+    if self.sandbox != false {
+      try visitor.visitSingularBoolField(value: self.sandbox, fieldNumber: 2)
+    }
+    if !self.runAs.isEmpty {
+      try visitor.visitSingularStringField(value: self.runAs, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Oasys_Vmd_V1_DarwinHost, rhs: Oasys_Vmd_V1_DarwinHost) -> Bool {
+    if lhs.root != rhs.root {return false}
+    if lhs.sandbox != rhs.sandbox {return false}
+    if lhs.runAs != rhs.runAs {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Oasys_Vmd_V1_Display: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".Display"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}kind\0\u{1}width\0\u{1}height\0\u{1}dpi\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularEnumField(value: &self.kind) }()
+      case 2: try { try decoder.decodeSingularUInt32Field(value: &self.width) }()
+      case 3: try { try decoder.decodeSingularUInt32Field(value: &self.height) }()
+      case 4: try { try decoder.decodeSingularUInt32Field(value: &self.dpi) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.kind != .displayNone {
+      try visitor.visitSingularEnumField(value: self.kind, fieldNumber: 1)
+    }
+    if self.width != 0 {
+      try visitor.visitSingularUInt32Field(value: self.width, fieldNumber: 2)
+    }
+    if self.height != 0 {
+      try visitor.visitSingularUInt32Field(value: self.height, fieldNumber: 3)
+    }
+    if self.dpi != 0 {
+      try visitor.visitSingularUInt32Field(value: self.dpi, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Oasys_Vmd_V1_Display, rhs: Oasys_Vmd_V1_Display) -> Bool {
+    if lhs.kind != rhs.kind {return false}
+    if lhs.width != rhs.width {return false}
+    if lhs.height != rhs.height {return false}
+    if lhs.dpi != rhs.dpi {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -1301,102 +1899,56 @@ nonisolated extension Oasys_Vmd_V1_VmInfo: SwiftProtobuf.Message, SwiftProtobuf.
   public static let protoMessageName: String = _protobuf_package + ".VmInfo"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}spec\0\u{1}state\0\u{1}nics\0\u{3}created_at_ns\0\u{3}started_at_ns\0\u{3}stopped_at_ns\0")
 
-  fileprivate class _StorageClass {
-    var _spec: Oasys_Vmd_V1_VmSpec? = nil
-    var _state: Oasys_Vmd_V1_VmState = .unspecified
-    var _nics: [Oasys_Vmd_V1_NicStatus] = []
-    var _createdAtNs: Int64 = 0
-    var _startedAtNs: Int64 = 0
-    var _stoppedAtNs: Int64 = 0
-
-      // This property is used as the initial default value for new instances of the type.
-      // The type itself is protecting the reference to its storage via CoW semantics.
-      // This will force a copy to be made of this reference when the first mutation occurs;
-      // hence, it is safe to mark this as `nonisolated(unsafe)`.
-      static nonisolated(unsafe) let defaultInstance = _StorageClass()
-
-    private init() {}
-
-    init(copying source: _StorageClass) {
-      _spec = source._spec
-      _state = source._state
-      _nics = source._nics
-      _createdAtNs = source._createdAtNs
-      _startedAtNs = source._startedAtNs
-      _stoppedAtNs = source._stoppedAtNs
-    }
-  }
-
-  fileprivate mutating func _uniqueStorage() -> _StorageClass {
-    if !isKnownUniquelyReferenced(&_storage) {
-      _storage = _StorageClass(copying: _storage)
-    }
-    return _storage
-  }
-
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-    _ = _uniqueStorage()
-    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
-      while let fieldNumber = try decoder.nextFieldNumber() {
-        // The use of inline closures is to circumvent an issue where the compiler
-        // allocates stack space for every case branch when no optimizations are
-        // enabled. https://github.com/apple/swift-protobuf/issues/1034
-        switch fieldNumber {
-        case 1: try { try decoder.decodeSingularMessageField(value: &_storage._spec) }()
-        case 2: try { try decoder.decodeSingularEnumField(value: &_storage._state) }()
-        case 3: try { try decoder.decodeRepeatedMessageField(value: &_storage._nics) }()
-        case 4: try { try decoder.decodeSingularInt64Field(value: &_storage._createdAtNs) }()
-        case 5: try { try decoder.decodeSingularInt64Field(value: &_storage._startedAtNs) }()
-        case 6: try { try decoder.decodeSingularInt64Field(value: &_storage._stoppedAtNs) }()
-        default: break
-        }
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._spec) }()
+      case 2: try { try decoder.decodeSingularEnumField(value: &self.state) }()
+      case 3: try { try decoder.decodeRepeatedMessageField(value: &self.nics) }()
+      case 4: try { try decoder.decodeSingularInt64Field(value: &self.createdAtNs) }()
+      case 5: try { try decoder.decodeSingularInt64Field(value: &self.startedAtNs) }()
+      case 6: try { try decoder.decodeSingularInt64Field(value: &self.stoppedAtNs) }()
+      default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
-      // The use of inline closures is to circumvent an issue where the compiler
-      // allocates stack space for every if/case branch local when no optimizations
-      // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
-      // https://github.com/apple/swift-protobuf/issues/1182
-      try { if let v = _storage._spec {
-        try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
-      } }()
-      if _storage._state != .unspecified {
-        try visitor.visitSingularEnumField(value: _storage._state, fieldNumber: 2)
-      }
-      if !_storage._nics.isEmpty {
-        try visitor.visitRepeatedMessageField(value: _storage._nics, fieldNumber: 3)
-      }
-      if _storage._createdAtNs != 0 {
-        try visitor.visitSingularInt64Field(value: _storage._createdAtNs, fieldNumber: 4)
-      }
-      if _storage._startedAtNs != 0 {
-        try visitor.visitSingularInt64Field(value: _storage._startedAtNs, fieldNumber: 5)
-      }
-      if _storage._stoppedAtNs != 0 {
-        try visitor.visitSingularInt64Field(value: _storage._stoppedAtNs, fieldNumber: 6)
-      }
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._spec {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    } }()
+    if self.state != .unspecified {
+      try visitor.visitSingularEnumField(value: self.state, fieldNumber: 2)
+    }
+    if !self.nics.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.nics, fieldNumber: 3)
+    }
+    if self.createdAtNs != 0 {
+      try visitor.visitSingularInt64Field(value: self.createdAtNs, fieldNumber: 4)
+    }
+    if self.startedAtNs != 0 {
+      try visitor.visitSingularInt64Field(value: self.startedAtNs, fieldNumber: 5)
+    }
+    if self.stoppedAtNs != 0 {
+      try visitor.visitSingularInt64Field(value: self.stoppedAtNs, fieldNumber: 6)
     }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Oasys_Vmd_V1_VmInfo, rhs: Oasys_Vmd_V1_VmInfo) -> Bool {
-    if lhs._storage !== rhs._storage {
-      let storagesAreEqual: Bool = withExtendedLifetime((lhs._storage, rhs._storage)) { (_args: (_StorageClass, _StorageClass)) in
-        let _storage = _args.0
-        let rhs_storage = _args.1
-        if _storage._spec != rhs_storage._spec {return false}
-        if _storage._state != rhs_storage._state {return false}
-        if _storage._nics != rhs_storage._nics {return false}
-        if _storage._createdAtNs != rhs_storage._createdAtNs {return false}
-        if _storage._startedAtNs != rhs_storage._startedAtNs {return false}
-        if _storage._stoppedAtNs != rhs_storage._stoppedAtNs {return false}
-        return true
-      }
-      if !storagesAreEqual {return false}
-    }
+    if lhs._spec != rhs._spec {return false}
+    if lhs.state != rhs.state {return false}
+    if lhs.nics != rhs.nics {return false}
+    if lhs.createdAtNs != rhs.createdAtNs {return false}
+    if lhs.startedAtNs != rhs.startedAtNs {return false}
+    if lhs.stoppedAtNs != rhs.stoppedAtNs {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -1738,7 +2290,7 @@ nonisolated extension Oasys_Vmd_V1_MountRootfsRequest: SwiftProtobuf.Message, Sw
 
 nonisolated extension Oasys_Vmd_V1_ProcessMount: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProcessMount"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}source\0\u{1}destination\0\u{3}read_only\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}source\0\u{1}destination\0\u{3}read_only\0\u{3}ensure_source\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -1749,6 +2301,7 @@ nonisolated extension Oasys_Vmd_V1_ProcessMount: SwiftProtobuf.Message, SwiftPro
       case 1: try { try decoder.decodeSingularStringField(value: &self.source) }()
       case 2: try { try decoder.decodeSingularStringField(value: &self.destination) }()
       case 3: try { try decoder.decodeSingularBoolField(value: &self.readOnly) }()
+      case 4: try { try decoder.decodeSingularBoolField(value: &self.ensureSource) }()
       default: break
       }
     }
@@ -1764,6 +2317,9 @@ nonisolated extension Oasys_Vmd_V1_ProcessMount: SwiftProtobuf.Message, SwiftPro
     if self.readOnly != false {
       try visitor.visitSingularBoolField(value: self.readOnly, fieldNumber: 3)
     }
+    if self.ensureSource != false {
+      try visitor.visitSingularBoolField(value: self.ensureSource, fieldNumber: 4)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -1771,6 +2327,7 @@ nonisolated extension Oasys_Vmd_V1_ProcessMount: SwiftProtobuf.Message, SwiftPro
     if lhs.source != rhs.source {return false}
     if lhs.destination != rhs.destination {return false}
     if lhs.readOnly != rhs.readOnly {return false}
+    if lhs.ensureSource != rhs.ensureSource {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -1823,7 +2380,7 @@ nonisolated extension Oasys_Vmd_V1_User: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension Oasys_Vmd_V1_ProcessSpec: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProcessSpec"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}vm_id\0\u{3}process_id\0\u{1}args\0\u{1}env\0\u{1}cwd\0\u{1}user\0\u{1}terminal\0\u{3}rootfs_target\0\u{1}mounts\0\u{3}log_path\0\u{1}hostname\0\u{3}container_id\0\u{3}add_capabilities\0\u{3}drop_capabilities\0\u{3}read_only_rootfs\0\u{3}no_new_privileges\0\u{3}memory_limit_bytes\0\u{3}cpu_quota_us\0\u{3}cpu_period_us\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}vm_id\0\u{3}process_id\0\u{1}args\0\u{1}env\0\u{1}cwd\0\u{1}user\0\u{1}terminal\0\u{3}rootfs_target\0\u{1}mounts\0\u{3}log_path\0\u{1}hostname\0\u{3}container_id\0\u{3}add_capabilities\0\u{3}drop_capabilities\0\u{3}read_only_rootfs\0\u{3}no_new_privileges\0\u{3}memory_limit_bytes\0\u{3}cpu_quota_us\0\u{3}cpu_period_us\0\u{1}privileged\0")
 
   fileprivate class _StorageClass {
     var _vmID: String = String()
@@ -1845,6 +2402,7 @@ nonisolated extension Oasys_Vmd_V1_ProcessSpec: SwiftProtobuf.Message, SwiftProt
     var _memoryLimitBytes: UInt64 = 0
     var _cpuQuotaUs: UInt64 = 0
     var _cpuPeriodUs: UInt64 = 0
+    var _privileged: Bool = false
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -1874,6 +2432,7 @@ nonisolated extension Oasys_Vmd_V1_ProcessSpec: SwiftProtobuf.Message, SwiftProt
       _memoryLimitBytes = source._memoryLimitBytes
       _cpuQuotaUs = source._cpuQuotaUs
       _cpuPeriodUs = source._cpuPeriodUs
+      _privileged = source._privileged
     }
   }
 
@@ -1911,6 +2470,7 @@ nonisolated extension Oasys_Vmd_V1_ProcessSpec: SwiftProtobuf.Message, SwiftProt
         case 17: try { try decoder.decodeSingularUInt64Field(value: &_storage._memoryLimitBytes) }()
         case 18: try { try decoder.decodeSingularUInt64Field(value: &_storage._cpuQuotaUs) }()
         case 19: try { try decoder.decodeSingularUInt64Field(value: &_storage._cpuPeriodUs) }()
+        case 20: try { try decoder.decodeSingularBoolField(value: &_storage._privileged) }()
         default: break
         }
       }
@@ -1980,6 +2540,9 @@ nonisolated extension Oasys_Vmd_V1_ProcessSpec: SwiftProtobuf.Message, SwiftProt
       if _storage._cpuPeriodUs != 0 {
         try visitor.visitSingularUInt64Field(value: _storage._cpuPeriodUs, fieldNumber: 19)
       }
+      if _storage._privileged != false {
+        try visitor.visitSingularBoolField(value: _storage._privileged, fieldNumber: 20)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -2008,6 +2571,7 @@ nonisolated extension Oasys_Vmd_V1_ProcessSpec: SwiftProtobuf.Message, SwiftProt
         if _storage._memoryLimitBytes != rhs_storage._memoryLimitBytes {return false}
         if _storage._cpuQuotaUs != rhs_storage._cpuQuotaUs {return false}
         if _storage._cpuPeriodUs != rhs_storage._cpuPeriodUs {return false}
+        if _storage._privileged != rhs_storage._privileged {return false}
         return true
       }
       if !storagesAreEqual {return false}
@@ -2507,7 +3071,7 @@ nonisolated extension Oasys_Vmd_V1_Route: SwiftProtobuf.Message, SwiftProtobuf._
 
 nonisolated extension Oasys_Vmd_V1_ConfigureNetworkRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ConfigureNetworkRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}vm_id\0\u{1}nic\0\u{3}address_cidr\0\u{1}gateway\0\u{1}routes\0\u{3}nft_ruleset\0\u{3}dns_servers\0\u{3}dns_search\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}vm_id\0\u{1}nic\0\u{3}address_cidr\0\u{1}gateway\0\u{1}routes\0\u{3}nft_ruleset\0\u{3}dns_servers\0\u{3}dns_search\0\u{3}pf_ruleset\0\u{3}port_proxies\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2523,6 +3087,8 @@ nonisolated extension Oasys_Vmd_V1_ConfigureNetworkRequest: SwiftProtobuf.Messag
       case 6: try { try decoder.decodeSingularStringField(value: &self.nftRuleset) }()
       case 7: try { try decoder.decodeRepeatedStringField(value: &self.dnsServers) }()
       case 8: try { try decoder.decodeRepeatedStringField(value: &self.dnsSearch) }()
+      case 9: try { try decoder.decodeSingularStringField(value: &self.pfRuleset) }()
+      case 10: try { try decoder.decodeRepeatedMessageField(value: &self.portProxies) }()
       default: break
       }
     }
@@ -2553,6 +3119,12 @@ nonisolated extension Oasys_Vmd_V1_ConfigureNetworkRequest: SwiftProtobuf.Messag
     if !self.dnsSearch.isEmpty {
       try visitor.visitRepeatedStringField(value: self.dnsSearch, fieldNumber: 8)
     }
+    if !self.pfRuleset.isEmpty {
+      try visitor.visitSingularStringField(value: self.pfRuleset, fieldNumber: 9)
+    }
+    if !self.portProxies.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.portProxies, fieldNumber: 10)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -2565,6 +3137,53 @@ nonisolated extension Oasys_Vmd_V1_ConfigureNetworkRequest: SwiftProtobuf.Messag
     if lhs.nftRuleset != rhs.nftRuleset {return false}
     if lhs.dnsServers != rhs.dnsServers {return false}
     if lhs.dnsSearch != rhs.dnsSearch {return false}
+    if lhs.pfRuleset != rhs.pfRuleset {return false}
+    if lhs.portProxies != rhs.portProxies {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Oasys_Vmd_V1_PortProxy: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".PortProxy"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}listen_address\0\u{3}listen_port\0\u{3}connect_address\0\u{3}connect_port\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.listenAddress) }()
+      case 2: try { try decoder.decodeSingularUInt32Field(value: &self.listenPort) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.connectAddress) }()
+      case 4: try { try decoder.decodeSingularUInt32Field(value: &self.connectPort) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.listenAddress.isEmpty {
+      try visitor.visitSingularStringField(value: self.listenAddress, fieldNumber: 1)
+    }
+    if self.listenPort != 0 {
+      try visitor.visitSingularUInt32Field(value: self.listenPort, fieldNumber: 2)
+    }
+    if !self.connectAddress.isEmpty {
+      try visitor.visitSingularStringField(value: self.connectAddress, fieldNumber: 3)
+    }
+    if self.connectPort != 0 {
+      try visitor.visitSingularUInt32Field(value: self.connectPort, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Oasys_Vmd_V1_PortProxy, rhs: Oasys_Vmd_V1_PortProxy) -> Bool {
+    if lhs.listenAddress != rhs.listenAddress {return false}
+    if lhs.listenPort != rhs.listenPort {return false}
+    if lhs.connectAddress != rhs.connectAddress {return false}
+    if lhs.connectPort != rhs.connectPort {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

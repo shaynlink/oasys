@@ -10,6 +10,13 @@ pub const GUEST_HOSTPATHS: &str = "/var/lib/oasys/hostpaths";
 /// Volumes persistants d'oasys-csi (dossiers APFS `<state>/volumes/<pv>`), cibles des liens
 /// symboliques posés sous `/var/lib/kubelet/pods/…/volumes` par `NodePublishVolume`.
 pub const GUEST_VOLUMES: &str = "/var/lib/oasys/volumes";
+/// Disque ext4 local de la pod-vm qui porte les emptyDir (ADR-009).
+pub const GUEST_SCRATCH: &str = "/run/oasys/scratch";
+/// Identifiant vmd du disque scratch (et pseudo-conteneur de son montage).
+pub const SCRATCH_DISK_ID: &str = "oasys-scratch";
+/// Capacité (creuse) du disque scratch, surchargée par l'annotation `oasys.dev/scratch-size`.
+pub const DEFAULT_SCRATCH_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+pub const SCRATCH_SIZE_ANNOTATION: &str = "oasys.dev/scratch-size";
 /// Annotation d'activation de l'agent eBPF invité (PR 29).
 pub const EBPF_ANNOTATION: &str = "oasys.dev/ebpf";
 /// Label posé sur toutes les VM créées par oasys-cri (réconciliation I5).
@@ -36,6 +43,12 @@ pub struct CriConfig {
     pub streaming_addr: SocketAddr,
     pub metrics_addr: SocketAddr,
     pub kubeconfig_context: Option<String>,
+    /// Runtime Darwin sans VM (handler `darwin`), désactivé par défaut (ADR-012).
+    pub darwin_runtime: Option<crate::guest::DarwinRuntime>,
+    /// Nœud Kubernetes servi (publication des ressources `oasys.dev/*-vm`).
+    pub node_name: String,
+    /// VM Windows simultanées annoncées (`oasys.dev/windows-vm`).
+    pub windows_vms: u32,
 }
 
 impl CriConfig {
@@ -81,10 +94,10 @@ impl CriConfig {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn config() -> CriConfig {
+    pub(crate) fn config() -> CriConfig {
         CriConfig {
             cri_socket: "/var/run/oasys/cri.sock".into(),
             vmd_socket: "/var/run/oasys/vmd.sock".into(),
@@ -98,6 +111,9 @@ mod tests {
             streaming_addr: "10.244.0.1:10010".parse().expect("addr"),
             metrics_addr: "127.0.0.1:9465".parse().expect("addr"),
             kubeconfig_context: None,
+            darwin_runtime: None,
+            node_name: "oasys-node".into(),
+            windows_vms: 2,
         }
     }
 

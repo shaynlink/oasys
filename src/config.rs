@@ -52,6 +52,12 @@ pub enum ConfigError {
 
     #[error("Préfixe invalide pour {field} ('{value}'): autorisé [a-z0-9][a-z0-9._-]{{0,99}}")]
     InvalidPrefix { field: &'static str, value: String },
+
+    #[error("Runner CI '{name}' invalide: {reason}")]
+    InvalidRunner { name: String, reason: String },
+
+    #[error("Nom de runner CI dupliqué: '{0}'")]
+    DuplicateRunner(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -67,6 +73,98 @@ pub struct Manifest {
     pub cache: CacheConfig,
     #[serde(default)]
     pub workloads: Vec<WorkloadConfig>,
+    #[serde(default)]
+    pub ci: CiConfig,
+}
+
+/// Intégration continue : runners GitHub Actions auto-scalés par ARC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CiConfig {
+    #[serde(default)]
+    pub runners: Vec<RunnerConfig>,
+}
+
+/// Où s'exécutent les jobs d'un runner.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunnerMode {
+    /// Pod-VM Linux, Docker-in-Docker (conteneur dind privilégié dans la VM).
+    LinuxDind,
+    /// Pod-VM Linux, jobs conteneurisés lancés en pods (volume de travail oasys-apfs).
+    LinuxKubernetes,
+    /// VM macOS (image OCI au format Tart), deux au plus par Mac.
+    Macos,
+    /// VM Windows ARM (QEMU + Hypervisor.framework).
+    Windows,
+    /// Processus confinés sur l'hôte macOS, sans VM (`oasys cri up --enable-darwin-runtime`).
+    Darwin,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerConfig {
+    /// Nom de la scale set, utilisé tel quel dans `runs-on:`.
+    pub name: String,
+    /// Organisation, dépôt ou entreprise (`https://github.com/<org>[/<repo>]`).
+    pub github_url: String,
+    /// Secret Kubernetes existant du namespace du projet (GitHub App ou PAT), jamais créé par Oasys.
+    pub secret: String,
+    pub mode: RunnerMode,
+    /// Image du runner : obligatoire hors Linux (image de VM ou image darwin/arm64).
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub min: u32,
+    #[serde(default = "default_runner_max")]
+    pub max: u32,
+    /// Taille du volume de travail en mode `linux-kubernetes`.
+    #[serde(default = "default_work_volume")]
+    pub work_volume: String,
+}
+
+fn default_runner_max() -> u32 {
+    2
+}
+
+fn default_work_volume() -> String {
+    "10Gi".into()
+}
+
+impl RunnerConfig {
+    fn validate(&self) -> std::result::Result<(), ConfigError> {
+        validate_identifier("ci.runners.name", &self.name, 40)?;
+        let invalid = |reason: &str| ConfigError::InvalidRunner {
+            name: self.name.clone(),
+            reason: reason.into(),
+        };
+        let path = self
+            .github_url
+            .strip_prefix("https://github.com/")
+            .ok_or_else(|| invalid("github_url doit commencer par https://github.com/"))?;
+        if path.trim_matches('/').is_empty() || path.split('/').count() > 3 {
+            return Err(invalid(
+                "github_url doit viser une organisation, un dépôt ou une entreprise",
+            ));
+        }
+        validate_identifier("ci.runners.secret", &self.secret, 62)?;
+        if self.max == 0 || self.min > self.max {
+            return Err(invalid("0 <= min <= max et max > 0"));
+        }
+        let foreign = !matches!(
+            self.mode,
+            RunnerMode::LinuxDind | RunnerMode::LinuxKubernetes
+        );
+        if foreign && self.image.as_deref().is_none_or(|i| i.trim().is_empty()) {
+            return Err(invalid(
+                "image obligatoire hors Linux (VM macOS/Windows ou image darwin/arm64)",
+            ));
+        }
+        if self.mode == RunnerMode::Macos && self.max > 2 {
+            return Err(invalid(
+                "licence macOS : deux VM macOS au plus par Mac (max <= 2)",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -369,6 +467,14 @@ impl Manifest {
             }
         }
 
+        let mut runner_names = HashSet::new();
+        for runner in &self.ci.runners {
+            runner.validate()?;
+            if !runner_names.insert(runner.name.as_str()) {
+                return Err(ConfigError::DuplicateRunner(runner.name.clone()));
+            }
+        }
+
         Ok(())
     }
 }
@@ -504,6 +610,46 @@ workloads:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn example_manifest_declares_valid_ci_runners() {
+        let manifest: Manifest =
+            serde_yaml_ng::from_str(include_str!("../examples/oasys.yaml")).expect("exemple");
+        manifest.validate().expect("valide");
+        assert_eq!(manifest.ci.runners.len(), 2);
+        assert_eq!(manifest.ci.runners[1].mode, RunnerMode::Macos);
+    }
+
+    #[test]
+    fn ci_runners_are_checked() {
+        let base: Manifest =
+            serde_yaml_ng::from_str(include_str!("../examples/oasys.yaml")).expect("exemple");
+        let broken = |edit: &dyn Fn(&mut RunnerConfig)| {
+            let mut manifest = base.clone();
+            edit(&mut manifest.ci.runners[1]);
+            manifest.validate()
+        };
+        assert!(matches!(
+            broken(&|r| r.max = 3),
+            Err(ConfigError::InvalidRunner { .. })
+        ));
+        assert!(matches!(
+            broken(&|r| r.image = None),
+            Err(ConfigError::InvalidRunner { .. })
+        ));
+        assert!(matches!(
+            broken(&|r| r.github_url = "https://gitlab.com/acme".into()),
+            Err(ConfigError::InvalidRunner { .. })
+        ));
+        assert!(matches!(
+            broken(&|r| r.name = "oasys-linux".into()),
+            Err(ConfigError::DuplicateRunner(_))
+        ));
+        assert!(matches!(
+            broken(&|r| r.secret = "Github_App".into()),
+            Err(ConfigError::InvalidIdentifier { .. })
+        ));
+    }
 
     fn sample_yaml(tld: &str, route: &str) -> String {
         format!(
