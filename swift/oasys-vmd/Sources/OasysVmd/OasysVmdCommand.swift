@@ -7,6 +7,7 @@ import Logging
 import OasysVmdCore
 
 /// Démon de VM d'oasys-cri : seul propriétaire des micro-VM Apple de l'hôte.
+@main
 struct OasysVmdCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "oasys-vmd",
@@ -57,5 +58,3 @@ struct OasysVmdCommand: AsyncParsableCommand {
         try await server.serve()
     }
 }
-
-await OasysVmdCommand.main()

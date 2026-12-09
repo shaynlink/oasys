@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Commit publié de shaynlink/lilia contre lequel oasys compile (dépendances `path = "../liliadb/…"`).
+  # La branche main de lilia a depuis retiré lilia-storage-sqlite : monter cette version avec le code.
+  LILIA_REF: 392ec245de6d7735d6b7829e6608af5d5f6611ba
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, tests)
+    # oasys-vmd-client et les tests de rootfs supposent macOS (clonefile, sysctl hw.memsize).
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: oasys
+      - uses: actions/checkout@v5
+        with:
+          repository: shaynlink/lilia
+          ref: ${{ env.LILIA_REF }}
+          path: liliadb
+      - name: protoc
+        run: brew install protobuf
+      - name: Toolchain Rust (rust-toolchain.toml)
+        working-directory: oasys
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup component add clippy rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: oasys -> target
+      # --all formaterait aussi lilia (dépendance path) : seuls les membres du workspace sont vérifiés.
+      - name: cargo fmt
+        working-directory: oasys
+        run: |
+          cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[].name' \
+            | sed 's/^/-p /' \
+            | xargs cargo fmt --check
+      - name: cargo clippy
+        working-directory: oasys
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: cargo test
+        working-directory: oasys
+        run: cargo test --workspace --locked
+
+  swift:
+    name: Swift (oasys-vmd)
+    runs-on: macos-26
+    defaults:
+      run:
+        working-directory: swift/oasys-vmd
+    steps:
+      - uses: actions/checkout@v5
+      # swift-collections (dépendance de Containerization) exige Swift 6.4, soit Xcode 27.
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - name: Version de Swift
+        run: swift --version
+      - uses: actions/cache@v4
+        with:
+          path: swift/oasys-vmd/.build
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('swift/oasys-vmd/Package.resolved') }}
+          restore-keys: swiftpm-${{ runner.os }}-
+      - name: swift build
+        run: swift build --build-tests
+      - name: swift test
+        run: swift test --skip-build
