@@ -18,12 +18,14 @@ const SCALE_SET_CHART: &str = "gha-runner-scale-set";
 
 /// Runner GitHub Actions installé à la volée dans les VM macOS/Windows et le runtime Darwin.
 pub const RUNNER_VERSION: &str = "2.338.2";
-const RUNNER_OSX_ARM64_SHA256: &str =
+pub(crate) const RUNNER_OSX_ARM64_SHA256: &str =
     "25a065af409ffa317ab4d5a3b614dd15fc9c40f2172bc1b35a1b1258e919a388";
 const RUNNER_WIN_ARM64_SHA256: &str =
     "0790e3f586c2c5388ed8e293e7cef01bd0e8a2c5c68dd0a628f848b61da4b3a7";
 /// Image Linux officielle des runners (modes `linux-*`).
 const LINUX_RUNNER_IMAGE: &str = "ghcr.io/actions/actions-runner";
+/// Image darwin/arm64 du runner, publiée par `oasys vm image build darwin-runner`.
+pub const DARWIN_RUNNER_IMAGE: &str = "127.0.0.1:5050/oasys/darwin-runner";
 
 impl RunnerMode {
     pub fn runtime_class(self) -> &'static str {
@@ -67,10 +69,18 @@ exec sudo -u "$user" -H ./run.sh --jitconfig "$ACTIONS_RUNNER_INPUT_JITCONFIG"
 }
 
 /// Démarrage Darwin : déjà confiné dans la racine du conteneur, sous l'utilisateur du runtime.
+/// Les toolchains de l'hôte (rustup, Xcode, Homebrew) servent en lecture ; tout ce qu'un job
+/// écrit (HOME, caches cargo et SwiftPM) reste dans la racine, seule zone inscriptible.
 fn darwin_bootstrap() -> String {
     format!(
         r#"set -euo pipefail
+host_home="${{HOME:-}}"
+if [ -n "$host_home" ]; then
+  export RUSTUP_HOME="${{RUSTUP_HOME:-$host_home/.rustup}}"
+  export PATH="$host_home/.cargo/bin:$PATH"
+fi
 export HOME="$PWD"
+export CARGO_HOME="$PWD/.cargo"
 dir="$PWD/actions-runner"
 if [ ! -x "$dir/run.sh" ]; then
   mkdir -p "$dir"
@@ -109,8 +119,9 @@ fn runner_container(runner: &RunnerConfig) -> Value {
         RunnerMode::LinuxDind | RunnerMode::LinuxKubernetes => {
             format!("{LINUX_RUNNER_IMAGE}:{RUNNER_VERSION}")
         }
-        // La validation exige une image hors Linux.
-        RunnerMode::Macos | RunnerMode::Windows | RunnerMode::Darwin => String::new(),
+        RunnerMode::Darwin => format!("{DARWIN_RUNNER_IMAGE}:{RUNNER_VERSION}"),
+        // La validation exige une image de VM pour macOS et Windows.
+        RunnerMode::Macos | RunnerMode::Windows => String::new(),
     });
     let command: Vec<String> = match runner.mode {
         RunnerMode::LinuxDind | RunnerMode::LinuxKubernetes => {
@@ -301,6 +312,39 @@ mod tests {
             darwin["template"]["spec"]["containers"][0]
                 .get("resources")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn darwin_runner_defaults_to_the_local_image_and_keeps_host_toolchains() {
+        let darwin = scale_set_values(&runner(RunnerMode::Darwin, None));
+        let container = &darwin["template"]["spec"]["containers"][0];
+        assert_eq!(
+            container["image"],
+            format!("{DARWIN_RUNNER_IMAGE}:{RUNNER_VERSION}")
+        );
+        let dir = tempfile::tempdir().expect("tmp");
+        let script = container["command"][2].as_str().expect("script");
+        let prelude = &script[..script.find("dir=").expect("prélude")];
+        let output = std::process::Command::new("/bin/bash")
+            .arg("-c")
+            .arg(format!(
+                "{prelude}echo \"$HOME|$RUSTUP_HOME|$CARGO_HOME|${{PATH%%:*}}\""
+            ))
+            .current_dir(dir.path())
+            .env("HOME", "/Users/dev")
+            .env_remove("RUSTUP_HOME")
+            .output()
+            .expect("bash");
+        let cwd = dir
+            .path()
+            .canonicalize()
+            .expect("cwd")
+            .display()
+            .to_string();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            format!("{cwd}|/Users/dev/.rustup|{cwd}/.cargo|/Users/dev/.cargo/bin")
         );
     }
 }

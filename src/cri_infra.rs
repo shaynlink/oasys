@@ -288,17 +288,36 @@ impl Infra {
         })
     }
 
+    /// Les images d'infrastructure viennent du registre local et gardent leur tag d'une version
+    /// à l'autre (`oasys upgrade` les reconstruit) : le manifeste est donc relu à chaque
+    /// démarrage, les couches déjà présentes ne sont pas retéléchargées. Registre injoignable :
+    /// la version en cache sert.
     async fn image(&self, reference: &str) -> Result<ImageRecord> {
-        if let Some(record) = self.images.resolve(reference)? {
-            return Ok(record);
-        }
         let parsed = ImageReference::parse(reference)?;
-        self.puller
-            .pull(&parsed, &RegistryAuth::Anonymous)
-            .await
-            .with_context(|| {
-                format!("téléchargement de {reference} (guest/build-images.sh l'a-t-il poussé ?)")
-            })
+        match self.puller.pull(&parsed, &RegistryAuth::Anonymous).await {
+            Ok(record) => Ok(record),
+            Err(error) => match self.images.resolve(reference)? {
+                Some(record) => {
+                    eprintln!("registre injoignable pour {reference}, image en cache : {error}");
+                    Ok(record)
+                }
+                None => Err(error).with_context(|| {
+                    format!(
+                        "téléchargement de {reference} (guest/build-images.sh l'a-t-il poussé ?)"
+                    )
+                }),
+            },
+        }
+    }
+
+    /// Vrai si la VM d'infrastructure `id` tourne.
+    pub async fn running(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .vmd
+            .list_vms(HashMap::from([(INFRA_LABEL.to_string(), id.to_string())]))
+            .await?
+            .iter()
+            .any(|info| info.state == proto::VmState::Running as i32))
     }
 
     /// Rootfs ext4 de l'image, partagé en lecture seule (disque d'outils).

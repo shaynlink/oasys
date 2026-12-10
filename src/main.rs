@@ -19,18 +19,20 @@ mod platform_catalog;
 mod platform_shared;
 mod platform_values;
 mod render;
+mod service;
 mod services;
 mod stack;
 mod state;
 mod telemetry;
+mod upgrade;
 mod vm_images;
 
 use anyhow::{Result, bail};
 use clap::{Parser, ValueEnum};
 use cli::{
     CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand, DnsCommand, EnvCommand,
-    GatewayCommand, GrafanaCommand, NetworkCommand, PlatformCommand, StackCommand, StateCommand,
-    VmCommand, VmImageBuild, VmImageCommand,
+    GatewayCommand, GrafanaCommand, NetworkCommand, PlatformCommand, ServiceCommand, StackCommand,
+    StateCommand, VmCommand, VmImageBuild, VmImageCommand,
 };
 use cluster::ClusterSpec;
 use config::{ConfigError, Manifest, default_manifest_template, normalize_tld};
@@ -81,6 +83,8 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Platform { .. } => "platform",
         Command::Gateway { .. } => "gateway",
         Command::Cri { .. } => "cri",
+        Command::Service { .. } => "service",
+        Command::Upgrade { .. } => "upgrade",
         Command::Vm { .. } => "vm",
     }
 }
@@ -549,6 +553,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             StackCommand::Render {
                 component,
                 tld,
+                registry,
                 image,
                 no_tls,
                 with_postgres,
@@ -560,6 +565,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     &StackDeployOptions {
                         tld,
                         image,
+                        registry,
                         tls: !no_tls,
                         with_postgres,
                     },
@@ -578,12 +584,14 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             StackCommand::RenderAll {
                 tld,
+                registry,
                 no_tls,
                 with_postgres,
             } => {
                 let opts = StackDeployOptions {
                     tld,
                     image: None,
+                    registry,
                     tls: !no_tls,
                     with_postgres,
                 };
@@ -601,6 +609,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             StackCommand::Apply {
                 component,
                 tld,
+                registry,
                 image,
                 no_tls,
                 with_postgres,
@@ -612,6 +621,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     &StackDeployOptions {
                         tld,
                         image,
+                        registry,
                         tls: !no_tls,
                         with_postgres,
                     },
@@ -620,6 +630,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             StackCommand::ApplyAll {
                 tld,
+                registry,
                 no_tls,
                 with_postgres,
                 dry_run,
@@ -627,6 +638,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 let opts = StackDeployOptions {
                     tld,
                     image: None,
+                    registry,
                     tls: !no_tls,
                     with_postgres,
                 };
@@ -634,6 +646,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     apply_component(&paths, component, &opts, dry_run)?;
                 }
             }
+            StackCommand::Push { registry } => stack::push_images(&registry)?,
             StackCommand::Status => {
                 let db = InternalDb::open(&paths)?;
                 println!("Builds enregistrés dans LiliaDB:");
@@ -726,6 +739,28 @@ fn run_cli(cli: Cli) -> Result<()> {
                     dry_run,
                 )?;
             }
+            PlatformCommand::Upgrade {
+                cluster,
+                tld,
+                dry_run,
+            } => {
+                let installed = platform::installed_components(cluster.as_deref())?;
+                if installed.is_empty() {
+                    println!("aucun module plateforme installé");
+                } else {
+                    install_platform(
+                        &paths,
+                        &installed,
+                        &PlatformInstallOptions {
+                            cluster,
+                            tld: normalize_tld(&tld),
+                            ignore_budget: true,
+                            upgrade_requested: true,
+                        },
+                        dry_run,
+                    )?;
+                }
+            }
             PlatformCommand::Status { cluster } => platform::platform_status(cluster.as_deref())?,
             PlatformCommand::Tools => print_platform_tools(),
         },
@@ -762,34 +797,54 @@ fn run_cli(cli: Cli) -> Result<()> {
             GatewayCommand::PfSetup {
                 https_port,
                 http_port,
+                persist,
                 dry_run,
-            } => gateway::setup_pf_redirect(https_port, http_port, dry_run)?,
+            } => gateway::setup_pf_redirect(https_port, http_port, persist, dry_run)?,
         },
         Command::Cri { action } => match action {
-            CriCommand::Up {
-                registry,
-                k8s_version,
-                kine_endpoint,
-                vmd_bin,
-                cri_bin,
-                csi_bin,
-                enable_darwin_runtime,
-                darwin_run_as,
-            } => cri_cluster::up(
-                &paths,
-                &cri_cluster::UpOptions {
-                    registry,
-                    k8s_version,
-                    kine_endpoint,
-                    vmd_bin,
-                    cri_bin,
-                    csi_bin,
-                    darwin_runtime: enable_darwin_runtime.then_some(darwin_run_as),
-                },
-            )?,
+            CriCommand::Up(args) => cri_cluster::up(&paths, &cri_options(args))?,
+            CriCommand::Run(args) => cri_cluster::run(&paths, &cri_options(args))?,
             CriCommand::Down { purge } => cri_cluster::down(&paths, purge)?,
             CriCommand::Status => cri_cluster::status(&paths)?,
         },
+        Command::Service { action } => match action {
+            ServiceCommand::Install {
+                enable_darwin_runtime,
+                darwin_run_as,
+            } => service::install(
+                &paths,
+                &service::ServiceOptions {
+                    darwin_runtime: enable_darwin_runtime.then_some(darwin_run_as),
+                },
+            )?,
+            ServiceCommand::Reload => service::reload(&paths)?,
+            ServiceCommand::Uninstall => service::uninstall()?,
+            ServiceCommand::Status => service::status(&paths)?,
+            ServiceCommand::Restart { agent } => service::restart(agent)?,
+        },
+        Command::Upgrade { rollback: true, .. } => upgrade::rollback(&paths)?,
+        Command::Upgrade {
+            reference,
+            repo,
+            skip_guest,
+            rollback: false,
+        } => upgrade::upgrade(
+            &paths,
+            &upgrade::UpgradeOptions {
+                repository: repo,
+                reference,
+                skip_guest,
+            },
+        )?,
+        Command::Vm {
+            action:
+                VmCommand::Image {
+                    action:
+                        VmImageCommand::Build {
+                            target: VmImageBuild::DarwinRunner { tag },
+                        },
+                },
+        } => vm_images::build_darwin_runner(&tag)?,
         Command::Vm {
             action:
                 VmCommand::Image {
@@ -915,5 +970,17 @@ fn print_platform_tools() {
         if !found {
             println!("        installer: {}", tool.install_hint);
         }
+    }
+}
+
+fn cri_options(args: cli::CriUpArgs) -> cri_cluster::UpOptions {
+    cri_cluster::UpOptions {
+        registry: args.registry,
+        k8s_version: args.k8s_version,
+        kine_endpoint: args.kine_endpoint,
+        vmd_bin: args.vmd_bin,
+        cri_bin: args.cri_bin,
+        csi_bin: args.csi_bin,
+        darwin_runtime: args.enable_darwin_runtime.then_some(args.darwin_run_as),
     }
 }

@@ -109,7 +109,8 @@ pub struct RunnerConfig {
     /// Secret Kubernetes existant du namespace du projet (GitHub App ou PAT), jamais créé par Oasys.
     pub secret: String,
     pub mode: RunnerMode,
-    /// Image du runner : obligatoire hors Linux (image de VM ou image darwin/arm64).
+    /// Image du runner : image de VM obligatoire pour macOS et Windows ; pour Darwin, défaut
+    /// `127.0.0.1:5050/oasys/darwin-runner:<version>` (`oasys vm image build darwin-runner`).
     #[serde(default)]
     pub image: Option<String>,
     #[serde(default)]
@@ -149,14 +150,9 @@ impl RunnerConfig {
         if self.max == 0 || self.min > self.max {
             return Err(invalid("0 <= min <= max et max > 0"));
         }
-        let foreign = !matches!(
-            self.mode,
-            RunnerMode::LinuxDind | RunnerMode::LinuxKubernetes
-        );
-        if foreign && self.image.as_deref().is_none_or(|i| i.trim().is_empty()) {
-            return Err(invalid(
-                "image obligatoire hors Linux (VM macOS/Windows ou image darwin/arm64)",
-            ));
+        let vm = matches!(self.mode, RunnerMode::Macos | RunnerMode::Windows);
+        if vm && self.image.as_deref().is_none_or(|i| i.trim().is_empty()) {
+            return Err(invalid("image de VM obligatoire pour macOS et Windows"));
         }
         if self.mode == RunnerMode::Macos && self.max > 2 {
             return Err(invalid(

@@ -7,7 +7,10 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use oasys_cri_state::CriStore;
 use oasys_image::vm_image::VmConfigJson;
-use oasys_image::{ImageReference, ImageStore, Puller, RegistryAuth, VmImagePush, push_vm_image};
+use oasys_image::{
+    DarwinImagePush, ImageReference, ImageStore, Puller, RegistryAuth, VmImagePush,
+    push_darwin_image, push_vm_image,
+};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -200,5 +203,57 @@ async fn windows_vm_image_round_trips_through_a_registry() {
     assert_eq!(
         std::fs::read(&files.nvram).expect("nvram clonée"),
         vec![0xa5u8; 64 * 1024]
+    );
+}
+
+#[tokio::test]
+async fn darwin_image_round_trips_through_a_registry() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let host = listener.local_addr().expect("addr").to_string();
+    let app = axum::Router::new()
+        .fallback(handle)
+        .with_state(Shared::default());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let mut builder = tar::Builder::new(Vec::new());
+    let script = b"#!/bin/sh\necho runner\n";
+    let mut header = tar::Header::new_gnu();
+    header.set_size(script.len() as u64);
+    header.set_mode(0o755);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "actions-runner/run.sh", &script[..])
+        .expect("entrée");
+    let layer_tar = builder.into_inner().expect("tar");
+    let reference =
+        ImageReference::parse(&format!("{host}/oasys/darwin-runner:test")).expect("ref");
+    push_darwin_image(DarwinImagePush {
+        reference: &reference,
+        auth: &RegistryAuth::Anonymous,
+        insecure: true,
+        layer_tar,
+    })
+    .await
+    .expect("push");
+
+    let dir = tempfile::tempdir().expect("tmp");
+    let state = Arc::new(CriStore::open(&dir.path().join("state.lilia")).expect("state"));
+    let store = ImageStore::new(dir.path().join("images"), state).expect("store");
+    let record = Puller::new(store.clone(), Some(host))
+        .pull(&reference, &RegistryAuth::Anonymous)
+        .await
+        .expect("pull");
+    assert_eq!((record.os.as_str(), record.vm.is_none()), ("darwin", true));
+    let root = store
+        .clone_darwin_root(&record, "sandbox-1", "runner")
+        .expect("racine");
+    let run = root.join("actions-runner/run.sh");
+    assert_eq!(std::fs::read(&run).expect("run.sh"), script);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&run).expect("meta").permissions().mode() & 0o777,
+        0o755
     );
 }

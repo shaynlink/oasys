@@ -84,6 +84,27 @@ pub enum Command {
         #[command(subcommand)]
         action: CriCommand,
     },
+    /// Agents launchd qui gardent registre, cluster et gateway en marche (redémarrage inclus)
+    Service {
+        #[command(subcommand)]
+        action: ServiceCommand,
+    },
+    /// Compile et installe une version d'oasys depuis git (binaires, artefacts invités), recharge
+    /// les agents et réapplique la plateforme
+    Upgrade {
+        /// Tag, branche ou commit à installer
+        #[arg(long = "ref", default_value = "main")]
+        reference: String,
+        /// Dépôt oasys (URL ou chemin local)
+        #[arg(long, default_value = crate::upgrade::DEFAULT_REPOSITORY)]
+        repo: String,
+        /// Ne reconstruit pas noyau, initfs et images invitées
+        #[arg(long)]
+        skip_guest: bool,
+        /// Revient à la version précédente
+        #[arg(long, conflicts_with_all = ["reference", "repo", "skip_guest"])]
+        rollback: bool,
+    },
     /// Images de VM des pods macOS/Windows (RuntimeClass oasys-macos, oasys-windows)
     Vm {
         #[command(subcommand)]
@@ -123,6 +144,12 @@ pub enum VmImageBuild {
         #[arg(long, default_value = "127.0.0.1:5050/oasys/macos-tahoe:oasys")]
         tag: String,
     },
+    /// Runner GitHub Actions pour le runtime Darwin : image darwin/arm64, runner pré-extrait
+    DarwinRunner {
+        /// Référence OCI de l'image publiée
+        #[arg(long, default_value_t = format!("{}:{}", crate::ci_runners::DARWIN_RUNNER_IMAGE, crate::ci_runners::RUNNER_VERSION))]
+        tag: String,
+    },
     /// Windows 11 ARM : installation sans surveillance sous QEMU + Hypervisor.framework
     Windows {
         /// ISO Windows 11 ARM64 fournie par toi (licence Microsoft)
@@ -157,29 +184,10 @@ pub enum VmImageBuild {
 #[derive(Debug, Subcommand)]
 pub enum CriCommand {
     /// Démarre oasys-vmd, le control plane, oasys-cri/oasys-csi et le nœud
-    Up {
-        /// Registre local contenant les images invitées (guest/build-images.sh)
-        #[arg(long, default_value = "127.0.0.1:5050")]
-        registry: String,
-        /// Version Kubernetes des images cp-vm et node-vm
-        #[arg(long, default_value = "v1.36.7")]
-        k8s_version: String,
-        /// Base kine externe (ex. postgres://… du Postgres plateforme) ; SQLite sinon
-        #[arg(long)]
-        kine_endpoint: Option<String>,
-        #[arg(long)]
-        vmd_bin: Option<PathBuf>,
-        #[arg(long)]
-        cri_bin: Option<PathBuf>,
-        #[arg(long)]
-        csi_bin: Option<PathBuf>,
-        /// Active le runtime Darwin sans VM (RuntimeClass oasys-darwin, ADR-012)
-        #[arg(long)]
-        enable_darwin_runtime: bool,
-        /// Utilisateur dédié du runtime Darwin (ex. _oasysdarwin, règle sudoers du RUNBOOK)
-        #[arg(long, requires = "enable_darwin_runtime")]
-        darwin_run_as: Option<String>,
-    },
+    Up(CriUpArgs),
+    /// Mode supervisé (agent launchd `dev.oasys.cluster`) : démarre le cluster, le relance s'il
+    /// tombe, l'arrête sur SIGTERM
+    Run(CriUpArgs),
     /// Supprime toutes les VM et arrête les démons
     Down {
         /// Efface aussi l'état (PKI, base kine, volumes, images) ; conserve noyau et initfs
@@ -188,6 +196,52 @@ pub enum CriCommand {
     },
     /// Démons, VM, nœud et pods
     Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServiceCommand {
+    /// Installe le registre zot natif et les agents registry, cluster et gateway
+    Install {
+        /// Active le runtime Darwin sans VM (RuntimeClass oasys-darwin, ADR-012)
+        #[arg(long)]
+        enable_darwin_runtime: bool,
+        /// Utilisateur dédié du runtime Darwin (ex. _oasysdarwin, règle sudoers du RUNBOOK)
+        #[arg(long, requires = "enable_darwin_runtime")]
+        darwin_run_as: Option<String>,
+    },
+    /// Réécrit et recharge les agents avec les options enregistrées
+    Reload,
+    /// Arrête et retire les agents (le cluster s'arrête, son état est conservé)
+    Uninstall,
+    /// État des agents
+    Status,
+    /// Redémarre un agent
+    Restart { agent: crate::service::Agent },
+}
+
+#[derive(Debug, Args)]
+pub struct CriUpArgs {
+    /// Registre local contenant les images invitées (guest/build-images.sh)
+    #[arg(long, default_value = "127.0.0.1:5050")]
+    pub registry: String,
+    /// Version Kubernetes des images cp-vm et node-vm
+    #[arg(long, default_value = "v1.36.7")]
+    pub k8s_version: String,
+    /// Base kine externe (ex. postgres://… du Postgres plateforme) ; SQLite sinon
+    #[arg(long)]
+    pub kine_endpoint: Option<String>,
+    #[arg(long)]
+    pub vmd_bin: Option<PathBuf>,
+    #[arg(long)]
+    pub cri_bin: Option<PathBuf>,
+    #[arg(long)]
+    pub csi_bin: Option<PathBuf>,
+    /// Active le runtime Darwin sans VM (RuntimeClass oasys-darwin, ADR-012)
+    #[arg(long)]
+    pub enable_darwin_runtime: bool,
+    /// Utilisateur dédié du runtime Darwin (ex. _oasysdarwin, règle sudoers du RUNBOOK)
+    #[arg(long, requires = "enable_darwin_runtime")]
+    pub darwin_run_as: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -567,6 +621,9 @@ pub enum StackCommand {
         component: StackComponent,
         #[arg(long, default_value = "oasys")]
         tld: String,
+        /// Registre d'où le cluster tire les images (`oasys stack push`), requis par `oasys cri`
+        #[arg(long)]
+        registry: Option<String>,
         #[arg(long)]
         image: Option<String>,
         #[arg(long)]
@@ -580,6 +637,9 @@ pub enum StackCommand {
     RenderAll {
         #[arg(long, default_value = "oasys")]
         tld: String,
+        /// Registre d'où le cluster tire les images (`oasys stack push`), requis par `oasys cri`
+        #[arg(long)]
+        registry: Option<String>,
         #[arg(long)]
         no_tls: bool,
         #[arg(long)]
@@ -590,6 +650,9 @@ pub enum StackCommand {
         component: StackComponent,
         #[arg(long, default_value = "oasys")]
         tld: String,
+        /// Registre d'où le cluster tire les images (`oasys stack push`), requis par `oasys cri`
+        #[arg(long)]
+        registry: Option<String>,
         #[arg(long)]
         image: Option<String>,
         #[arg(long)]
@@ -603,12 +666,20 @@ pub enum StackCommand {
     ApplyAll {
         #[arg(long, default_value = "oasys")]
         tld: String,
+        /// Registre d'où le cluster tire les images (`oasys stack push`), requis par `oasys cri`
+        #[arg(long)]
+        registry: Option<String>,
         #[arg(long)]
         no_tls: bool,
         #[arg(long)]
         with_postgres: bool,
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Publie les images construites sur un registre (celui d'`oasys cri` par défaut)
+    Push {
+        #[arg(long, default_value = "127.0.0.1:5050")]
+        registry: String,
     },
     /// Affiche l'état des builds stockés dans LiliaDB et les workloads oasys-observability
     Status,
@@ -666,6 +737,19 @@ pub enum PlatformCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Réapplique les modules déjà installés avec les versions et valeurs de ce binaire
+    /// (lancé par `oasys upgrade`)
+    Upgrade {
+        /// Contexte kubeconfig
+        #[arg(long)]
+        cluster: Option<String>,
+        /// TLD des UI exposées via la gateway hôte (défaut: oasys)
+        #[arg(long, default_value = "oasys")]
+        tld: String,
+        /// Affiche les commandes sans les exécuter
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Affiche les modules installés, leurs pods (kube-rs) et le budget mémoire
     Status {
         /// Contexte kubeconfig (nom du cluster `container k8s`)
@@ -702,6 +786,10 @@ pub enum GatewayCommand {
         https_port: u16,
         #[arg(long, default_value_t = 8080)]
         http_port: u16,
+        /// Recharge la redirection à chaque démarrage (ancre /etc/pf.anchors/dev.oasys et démon
+        /// système dev.oasys.pf)
+        #[arg(long)]
+        persist: bool,
         #[arg(long)]
         dry_run: bool,
     },

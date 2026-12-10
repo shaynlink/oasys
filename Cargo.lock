@@ -3202,7 +3202,6 @@ dependencies = [
  "h3o",
  "hex",
  "jieba-rs",
- "js-sys",
  "lilia-zk",
  "miniz_oxide 0.8.9",
  "num-bigint 0.4.8",
@@ -3220,7 +3219,6 @@ dependencies = [
  "simd-json",
  "thiserror 2.0.21",
  "uuid",
- "web-time",
  "windows-sys 0.61.2",
  "zstd 0.13.6",
 ]
@@ -3278,7 +3276,6 @@ dependencies = [
  "tokio",
  "uuid",
  "wasmtime",
- "web-time",
  "zstd 0.13.6",
 ]
 
@@ -3600,6 +3597,7 @@ dependencies = [
  "base64 0.22.1",
  "bcrypt",
  "clap",
+ "flate2",
  "hex",
  "http",
  "ipnet",
@@ -3622,6 +3620,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "time",

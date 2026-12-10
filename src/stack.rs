@@ -93,8 +93,56 @@ pub struct StackBuildOptions {
 pub struct StackDeployOptions {
     pub tld: String,
     pub image: Option<String>,
+    /// Registre d'où le cluster tire les images construites (`oasys stack push`), requis par
+    /// `oasys cri` ; sans registre, l'image locale chargée dans le cluster kind.
+    pub registry: Option<String>,
     pub tls: bool,
     pub with_postgres: bool,
+}
+
+impl StackDeployOptions {
+    fn image_for(&self, spec: &ComponentSpec) -> String {
+        self.image.clone().unwrap_or_else(|| {
+            let local = format!("{}:{}", spec.default_image_repo, spec.default_version);
+            match &self.registry {
+                Some(registry) => format!("{registry}/{local}"),
+                None => local,
+            }
+        })
+    }
+}
+
+/// Publie les images construites (`oasys stack build`) sur `registry`, d'où `oasys cri` les
+/// tire. Une image absente est signalée et ignorée.
+pub fn push_images(registry: &str) -> Result<()> {
+    let insecure = matches!(
+        registry.rsplit_once(':').map_or(registry, |(host, _)| host),
+        "127.0.0.1" | "localhost"
+    );
+    for &component in ALL_STACK_COMPONENTS {
+        let spec = component_spec(component);
+        let local = format!("{}:{}", spec.default_image_repo, spec.default_version);
+        let remote = format!("{registry}/{local}");
+        let tagged = Command::new("container")
+            .args(["image", "tag", &local, &remote])
+            .output()
+            .context("container image tag")?;
+        if !tagged.status.success() {
+            println!("  - {:<18} non construite ({local}), ignorée", spec.id);
+            continue;
+        }
+        let mut push = Command::new("container");
+        push.args(["image", "push"]);
+        if insecure {
+            push.args(["--scheme", "http"]);
+        }
+        let status = push.arg(&remote).status().context("container image push")?;
+        if !status.success() {
+            bail!("échec de la publication de {remote}");
+        }
+        println!("  ✔ {remote}");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -839,10 +887,7 @@ pub fn render_component(
     if clean_tld == "local" {
         return Err(ConfigError::ForbiddenLocalTld.into());
     }
-    let image = opts
-        .image
-        .clone()
-        .unwrap_or_else(|| format!("{}:{}", spec.default_image_repo, spec.default_version));
+    let image = opts.image_for(&spec);
 
     if component == StackComponent::Grafana {
         let gspec = GrafanaDeploySpec {
@@ -973,10 +1018,7 @@ pub fn apply_component(
 ) -> Result<()> {
     if component == StackComponent::Grafana {
         let spec = component_spec(component);
-        let image = opts
-            .image
-            .clone()
-            .unwrap_or_else(|| format!("{}:{}", spec.default_image_repo, spec.default_version));
+        let image = opts.image_for(&spec);
         return apply_grafana(
             paths,
             &GrafanaDeploySpec {
@@ -1900,6 +1942,7 @@ mod tests {
         let deploy_opts = StackDeployOptions {
             tld: "oasys".into(),
             image: None,
+            registry: None,
             tls: true,
             with_postgres: true,
         };
@@ -1945,6 +1988,7 @@ mod tests {
         let bad_opts = StackDeployOptions {
             tld: "local".into(),
             image: None,
+            registry: None,
             tls: true,
             with_postgres: false,
         };
@@ -1952,5 +1996,28 @@ mod tests {
             assert!(render_component(&paths, component, &bad_opts, None).is_err());
         }
         let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn deploy_image_uses_the_registry_unless_explicit() {
+        let spec = component_spec(StackComponent::Grafana);
+        let mut opts = StackDeployOptions {
+            tld: "oasys".into(),
+            image: None,
+            registry: Some("127.0.0.1:5050".into()),
+            tls: true,
+            with_postgres: false,
+        };
+        assert_eq!(
+            opts.image_for(&spec),
+            format!("127.0.0.1:5050/oasys/grafana:{}", spec.default_version)
+        );
+        opts.registry = None;
+        assert_eq!(
+            opts.image_for(&spec),
+            format!("oasys/grafana:{}", spec.default_version)
+        );
+        opts.image = Some("ghcr.io/acme/grafana:1".into());
+        assert_eq!(opts.image_for(&spec), "ghcr.io/acme/grafana:1");
     }
 }

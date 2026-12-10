@@ -13,7 +13,9 @@
 use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
 use oasys_image::vm_image::VmConfigJson;
-use oasys_image::{ImageReference, RegistryAuth, VmImagePush, push_vm_image};
+use oasys_image::{
+    DarwinImagePush, ImageReference, RegistryAuth, VmImagePush, push_darwin_image, push_vm_image,
+};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -796,6 +798,79 @@ pub fn build_macos(paths: &OasysPaths, options: &MacosBuildOptions) -> Result<()
     Ok(())
 }
 
+/// Archive du runner GitHub Actions osx-arm64 épinglé par `ci_runners`.
+fn runner_archive_url() -> String {
+    format!(
+        "https://github.com/actions/runner/releases/download/v{v}/actions-runner-osx-arm64-{v}.tar.gz",
+        v = crate::ci_runners::RUNNER_VERSION
+    )
+}
+
+/// Couche de l'image : le contenu de l'archive du runner sous `actions-runner/`.
+pub fn runner_layer(archive: &[u8]) -> Result<Vec<u8>> {
+    let mut source = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+    let mut layer = tar::Builder::new(Vec::new());
+    layer.follow_symlinks(false);
+    for entry in source.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        let relative = path.strip_prefix("./").unwrap_or(&path);
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        let target = Path::new("actions-runner").join(relative);
+        let mut header = entry.header().clone();
+        match entry.header().entry_type() {
+            tar::EntryType::Symlink | tar::EntryType::Link => {
+                let link = entry
+                    .link_name()?
+                    .context("lien sans cible dans l'archive du runner")?
+                    .into_owned();
+                layer.append_link(&mut header, &target, link)?;
+            }
+            _ => layer.append_data(&mut header, &target, &mut entry)?,
+        }
+    }
+    Ok(layer.into_inner()?)
+}
+
+/// `oasys vm image build darwin-runner` : image darwin/arm64 du runner (runtime Darwin), le
+/// runner déjà extrait pour qu'un job ne le retélécharge pas.
+pub fn build_darwin_runner(tag: &str) -> Result<()> {
+    let reference = ImageReference::parse(tag)?;
+    let url = runner_archive_url();
+    println!("téléchargement du runner ({url})");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let archive = rt.block_on(async {
+        anyhow::Ok(
+            reqwest::get(&url)
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?,
+        )
+    })?;
+    let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&archive));
+    if digest != crate::ci_runners::RUNNER_OSX_ARM64_SHA256 {
+        bail!(
+            "SHA-256 du runner inattendu : {digest} (attendu {})",
+            crate::ci_runners::RUNNER_OSX_ARM64_SHA256
+        );
+    }
+    let layer_tar = runner_layer(&archive)?;
+    let insecure = is_local_registry(&reference.registry);
+    let manifest = rt.block_on(push_darwin_image(DarwinImagePush {
+        reference: &reference,
+        auth: &RegistryAuth::Anonymous,
+        insecure,
+        layer_tar,
+    }))?;
+    println!("✔ {tag} publié ({manifest})");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,5 +976,54 @@ mod tests {
         assert!(tools.firmware.ends_with("share/qemu/edk2-aarch64-code.fd"));
         assert!(tools.swtpm.is_none());
         assert!(is_local_registry("127.0.0.1:5050") && !is_local_registry("ghcr.io"));
+    }
+
+    #[test]
+    fn runner_archive_is_rerooted_under_actions_runner() {
+        let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(3);
+        header.set_mode(0o755);
+        header.set_cksum();
+        archive
+            .append_data(&mut header, "./run.sh", &b"ok\n"[..])
+            .unwrap();
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        link.set_mode(0o777);
+        link.set_cksum();
+        archive
+            .append_link(&mut link, "./bin/latest", "run.sh")
+            .unwrap();
+        let gz = archive.into_inner().unwrap().finish().unwrap();
+        let layer = runner_layer(&gz).unwrap();
+        let mut entries = tar::Archive::new(&layer[..]);
+        let names = entries
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.path().unwrap().display().to_string(),
+                    e.header().mode().unwrap() & 0o777,
+                    e.link_name().unwrap().map(|l| l.display().to_string()),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                ("actions-runner/run.sh".to_string(), 0o755, None),
+                (
+                    "actions-runner/bin/latest".to_string(),
+                    0o777,
+                    Some("run.sh".to_string())
+                ),
+            ]
+        );
     }
 }

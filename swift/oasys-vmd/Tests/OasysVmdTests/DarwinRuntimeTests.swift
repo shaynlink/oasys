@@ -32,28 +32,34 @@ import Testing
         }
         let machine = try await factory.make(spec: spec)
         try await machine.start()
-        let table = ProcessTable()
-        let log = root.appendingPathComponent("app.log").path
-        _ = try await table.spawn(
-            .with {
-                $0.vmID = spec.id
-                $0.containerID = "app"
-                $0.processID = "app"
-                $0.args = ["/bin/sh", "-c", "pwd; touch inside && echo ok; touch \(NSHomeDirectory())/oasys-ko 2>/dev/null || echo refused >&2; exit 4"]
-                $0.cwd = "/work"
-                $0.logPath = log
-            }, machine: machine)
-        let exit = try await table.wait(ProcessKey(vmID: spec.id, containerID: "app", processID: "app"))
-        let stats = try await VmStatsCollector.collect(id: spec.id, machine: machine, containerIDs: [])
-        try await machine.stop(timeoutSeconds: 5)
-        #expect(exit.exitCode == 4)
-        let content = try String(contentsOfFile: log, encoding: .utf8)
-        // `pwd` donne le chemin réel (/private/var/…) : on vérifie la fin, sous la racine.
-        #expect(content.contains("/\(root.lastPathComponent)/work\n"), "journal : \(content)")
-        #expect(content.contains("stdout F ok"))
-        #expect(content.contains("stderr F refused"))
-        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("work/inside").path))
-        #expect(!FileManager.default.fileExists(atPath: "\(NSHomeDirectory())/oasys-ko"))
-        #expect(stats.memUsedBytes >= 0)
+        // L'agent tourne sur l'hôte : l'arrêter même si le test échoue en route.
+        do {
+            let table = ProcessTable()
+            let log = root.appendingPathComponent("app.log").path
+            _ = try await table.spawn(
+                .with {
+                    $0.vmID = spec.id
+                    $0.containerID = "app"
+                    $0.processID = "app"
+                    $0.args = ["/bin/sh", "-c", "pwd; touch inside && echo ok; touch \(NSHomeDirectory())/oasys-ko 2>/dev/null || echo refused >&2; exit 4"]
+                    $0.cwd = "/work"
+                    $0.logPath = log
+                }, machine: machine)
+            let exit = try await table.wait(ProcessKey(vmID: spec.id, containerID: "app", processID: "app"))
+            let stats = try await VmStatsCollector.collect(id: spec.id, machine: machine, containerIDs: [])
+            try await machine.stop(timeoutSeconds: 5)
+            #expect(exit.exitCode == 4)
+            let content = try String(contentsOfFile: log, encoding: .utf8)
+            // `pwd` donne le chemin réel (/private/var/…) : on vérifie la fin, sous la racine.
+            #expect(content.contains("/\(root.lastPathComponent)/work\n"), "journal : \(content)")
+            #expect(content.contains("stdout F ok"))
+            #expect(content.contains("stderr F refused"))
+            #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("work/inside").path))
+            #expect(!FileManager.default.fileExists(atPath: "\(NSHomeDirectory())/oasys-ko"))
+            #expect(stats.memUsedBytes >= 0)
+        } catch {
+            try? await machine.stop(timeoutSeconds: 5)
+            throw error
+        }
     }
 }

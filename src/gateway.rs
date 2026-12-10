@@ -255,7 +255,79 @@ pub fn parse_ingress_list(
 }
 
 /// Prints or applies the optional macOS `pfctl` port redirection (443 -> 8443, 80 -> 8080) on `lo0`.
-pub fn setup_pf_redirect(https_port: u16, http_port: u16, dry_run: bool) -> Result<()> {
+/// Règles rechargées au démarrage par le démon `dev.oasys.pf` (`pf-setup --persist`).
+const PF_ANCHOR_FILE: &str = "/etc/pf.anchors/dev.oasys";
+const PF_DAEMON_LABEL: &str = "dev.oasys.pf";
+
+/// Démon système lancé une fois au démarrage : charge l'ancre `com.apple/oasys` (déclarée par
+/// `/etc/pf.conf`, chargé par `com.apple.pfctl`) et active pf.
+pub fn pf_daemon_plist() -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{PF_DAEMON_LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>/sbin/pfctl -a com.apple/oasys -f {PF_ANCHOR_FILE} &amp;&amp; /sbin/pfctl -E</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>
+"#
+    )
+}
+
+fn sudo_write(path: &str, contents: &str, mode: &str) -> Result<()> {
+    let mut child = Command::new("sudo")
+        .args(["tee", path])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .with_context(|| format!("écriture de {path}"))?;
+    if let Some(stdin) = child.stdin.as_mut() {
+        use std::io::Write;
+        stdin.write_all(contents.as_bytes())?;
+    }
+    if !child.wait()?.success() {
+        anyhow::bail!("échec de l'écriture de {path}");
+    }
+    let chmod = Command::new("sudo").args(["chmod", mode, path]).status()?;
+    if !chmod.success() {
+        anyhow::bail!("échec de chmod {mode} {path}");
+    }
+    Ok(())
+}
+
+/// Installe l'ancre et le démon `dev.oasys.pf` : la redirection survit au redémarrage.
+fn persist_pf_redirect(rules: &str) -> Result<()> {
+    let plist = format!("/Library/LaunchDaemons/{PF_DAEMON_LABEL}.plist");
+    sudo_write(PF_ANCHOR_FILE, rules, "644")?;
+    sudo_write(&plist, &pf_daemon_plist(), "644")?;
+    let _ = Command::new("sudo")
+        .args(["launchctl", "bootout", &format!("system/{PF_DAEMON_LABEL}")])
+        .status();
+    let loaded = Command::new("sudo")
+        .args(["launchctl", "bootstrap", "system", &plist])
+        .status()?;
+    if !loaded.success() {
+        anyhow::bail!("échec de launchctl bootstrap system {plist}");
+    }
+    println!("Redirection persistante : {PF_ANCHOR_FILE}, démon {PF_DAEMON_LABEL}");
+    Ok(())
+}
+
+pub fn setup_pf_redirect(
+    https_port: u16,
+    http_port: u16,
+    persist: bool,
+    dry_run: bool,
+) -> Result<()> {
     let rules = format!(
         "# Oasys local gateway redirection\nrdr pass on lo0 inet proto tcp from any to 127.0.0.1 port 443 -> 127.0.0.1 port {https_port}\nrdr pass on lo0 inet proto tcp from any to 127.0.0.1 port 80 -> 127.0.0.1 port {http_port}\n"
     );
@@ -264,7 +336,16 @@ pub fn setup_pf_redirect(https_port: u16, http_port: u16, dry_run: bool) -> Resu
         print!("{rules}");
         println!("# Application temporaire (jusqu'au reboot):");
         println!("sudo sh -c 'cat <<\"EOF\" | pfctl -a com.apple/oasys -f -\n{rules}EOF'");
+        if persist {
+            println!(
+                "# --persist : {PF_ANCHOR_FILE} et /Library/LaunchDaemons/{PF_DAEMON_LABEL}.plist :"
+            );
+            print!("{}", pf_daemon_plist());
+        }
         return Ok(());
+    }
+    if persist {
+        persist_pf_redirect(&rules)?;
     }
 
     let mut child = Command::new("sudo")
@@ -594,5 +675,23 @@ mod tests {
         let cert = resolver.load_or_issue("grafana.oasys").unwrap();
         assert!(!cert.cert.is_empty());
         let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn pf_daemon_plist_is_valid_and_runs_once() {
+        let plist = super::pf_daemon_plist();
+        assert!(!plist.contains("KeepAlive"));
+        assert!(plist.contains(
+            "pfctl -a com.apple/oasys -f /etc/pf.anchors/dev.oasys &amp;&amp; /sbin/pfctl -E"
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pf.plist");
+        std::fs::write(&file, plist).unwrap();
+        let lint = std::process::Command::new("/usr/bin/plutil")
+            .arg("-lint")
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(lint.status.success());
     }
 }

@@ -20,7 +20,7 @@ pub mod vm_image;
 pub use error::{ImageError, Result};
 pub use oci_client::secrets::RegistryAuth;
 pub use pull::{Puller, arm64_then_amd64};
-pub use push::{VmImagePush, push_vm_image};
+pub use push::{DarwinImagePush, VmImagePush, push_darwin_image, push_vm_image};
 pub use reference::{DEFAULT_REGISTRY, ImageReference, MIRRORED_REGISTRIES};
 pub use rootfs::{DEFAULT_ROOTFS_CAPACITY, Ext4Builder, clone_file};
 pub use store::{ImageRecord, ImageStore, LayerRecord, RuntimeConfig};

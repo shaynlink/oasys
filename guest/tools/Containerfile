@@ -11,10 +11,12 @@ RUN curl -fsSL https://www.netfilter.org/pub/libmnl/libmnl-${LIBMNL_VERSION}.tar
  && curl -fsSL https://www.netfilter.org/pub/nftables/nftables-${NFTABLES_VERSION}.tar.xz | tar -xJ
 RUN cd libmnl-${LIBMNL_VERSION} && ./configure --prefix=/usr --enable-static --disable-shared && make -j"$(nproc)" install
 RUN cd libnftnl-${LIBNFTNL_VERSION} && ./configure --prefix=/usr --enable-static --disable-shared && make -j"$(nproc)" install
+# libtool lit `-static` comme « bibliothèques libtool statiques » : `-all-static` produit un nft
+# entièrement statique.
 RUN cd nftables-${NFTABLES_VERSION} \
  && ./configure --prefix=/usr --with-mini-gmp --without-cli --without-xtables --without-json --disable-man-doc \
       --enable-static --disable-shared LDFLAGS=-static \
- && make -j"$(nproc)" \
+ && make -j"$(nproc)" LDFLAGS=-all-static \
  && install -D -m 0755 src/nft /out/nft \
  && file_out="$(readelf -d /out/nft 2>&1 || true)" \
  && case "$file_out" in *NEEDED*) echo "nft n'est pas statique" >&2; exit 1 ;; esac

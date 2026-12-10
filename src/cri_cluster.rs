@@ -14,7 +14,10 @@ use kube::Api;
 use kube::api::ListParams;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use tokio::signal::unix::{SignalKind, signal};
 
 pub const POD_SUBNET: &str = "10.244.0.0/16";
 pub const KUBERNETES_SERVICE_IP: Ipv4Addr = Ipv4Addr::new(10, 96, 0, 1);
@@ -400,6 +403,94 @@ pub fn up(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
         layout.kubeconfig().display()
     );
     Ok(())
+}
+
+/// Attend que le nœud soit Ready (après un redémarrage du cluster par `oasys upgrade`).
+pub fn wait_ready(paths: &OasysPaths, timeout: Duration) -> Result<()> {
+    let layout = CriLayout::new(paths);
+    let layout = &layout;
+    runtime()?.block_on(wait_for("nœud oasys-node", timeout, move || async move {
+        match kube(layout).await {
+            Ok(client) => Api::<Node>::all(client)
+                .get_opt(NODE_NAME)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|node| node_ready(&node)),
+            Err(_) => false,
+        }
+    }))
+}
+
+/// Intervalle entre deux vérifications du mode supervisé.
+const SUPERVISE_INTERVAL: Duration = Duration::from_secs(15);
+/// Attente avant un nouvel essai quand le démarrage échoue (registre pas encore prêt…).
+const RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// Démons vivants et VM d'infrastructure en marche.
+async fn healthy(layout: &CriLayout, registry: &str) -> bool {
+    if DAEMONS
+        .iter()
+        .any(|daemon| daemon_pid(layout, daemon).is_none())
+    {
+        return false;
+    }
+    let Ok(infra) = Infra::open(layout, registry).await else {
+        return false;
+    };
+    for vm in [CONTROL_PLANE_VM, NODE_VM] {
+        if !infra.running(vm).await.unwrap_or(false) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `oasys cri run` : mode supervisé, lancé par launchd (`oasys service install`). Démarre le
+/// cluster, le relance quand un démon ou une VM d'infrastructure tombe, et l'arrête proprement
+/// sur SIGTERM (`launchctl kickstart -k` d'`oasys upgrade`, fermeture de session, arrêt du Mac).
+/// Après un arrêt brutal, les démons encore vivants sont repris par leur fichier de PID.
+pub fn run(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
+    let layout = CriLayout::new(paths);
+    let rt = runtime()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    rt.block_on(async {
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        anyhow::Ok(())
+    })?;
+    let mut next_check = Instant::now();
+    while !stop.load(Ordering::SeqCst) {
+        if Instant::now() >= next_check {
+            let delay = if rt.block_on(healthy(&layout, &options.registry)) {
+                SUPERVISE_INTERVAL
+            } else {
+                println!("cluster incomplet : démarrage");
+                match up(paths, options) {
+                    Ok(()) => SUPERVISE_INTERVAL,
+                    Err(error) => {
+                        eprintln!(
+                            "démarrage échoué : {error:#} — nouvel essai dans {} s",
+                            RETRY_DELAY.as_secs()
+                        );
+                        RETRY_DELAY
+                    }
+                }
+            };
+            next_check = Instant::now() + delay;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    println!("arrêt demandé : arrêt du cluster");
+    down(paths, false)
 }
 
 pub fn down(paths: &OasysPaths, purge: bool) -> Result<()> {

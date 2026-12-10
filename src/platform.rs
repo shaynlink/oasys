@@ -973,6 +973,18 @@ fn install_component(
 }
 
 /// Prints the catalogue state, Helm releases, live pods (via kube-rs) and the memory budget.
+/// Modules déjà installés dans le cluster (release Helm déployée et sonde présente).
+pub fn installed_components(cluster: Option<&str>) -> Result<Vec<PlatformComponent>> {
+    let client = OasysKubeClient::connect(cluster)?;
+    let mut installed = Vec::new();
+    for &component in ALL_PLATFORM_COMPONENTS {
+        if is_installed(&client, component)? {
+            installed.push(component);
+        }
+    }
+    Ok(installed)
+}
+
 pub fn platform_status(cluster: Option<&str>) -> Result<()> {
     let client = OasysKubeClient::connect(cluster)?;
     println!("Modules plateforme Oasys:");

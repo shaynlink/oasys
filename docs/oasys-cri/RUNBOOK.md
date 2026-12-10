@@ -58,6 +58,42 @@ Pannes courantes :
 - **Volume vide côté pod** : le lien `…/volumes/kubernetes.io~csi/<pv>/mount` doit pointer vers
   `/var/lib/oasys/volumes/<pv>` (ADR-007).
 
+## Infra permanente (launchd)
+Registre, cluster et gateway tournent en agents launchd de ta session : relancés s'ils tombent,
+redémarrés à l'ouverture de session. Avec FileVault, rien ne tourne avant le déverrouillage.
+
+1. Mac toujours éveillé, relancé après une coupure de courant :
+   ```bash
+   sudo pmset -a sleep 0 autorestart 1 womp 1
+   ```
+2. Première version (compile depuis git, ~15 min ; `--repo` accepte un chemin local) :
+   ```bash
+   cargo run --release -- upgrade --ref main
+   export PATH="$HOME/.oasys/bin:$PATH"            # à mettre dans ~/.zshrc
+   ```
+   Noyau et initfs sont construits ici ; les images invitées attendent le registre.
+3. Agents (télécharge zot v2.1.24, vérifié par SHA-256, puis construit les images invitées) :
+   ```bash
+   oasys service install [--enable-darwin-runtime]
+   oasys service status
+   ```
+   | Agent | Rôle | Journal |
+   |---|---|---|
+   | `dev.oasys.registry` | zot natif `127.0.0.1:5050` (images invitées, cache pull-through) | `~/.oasys/logs/registry.log` |
+   | `dev.oasys.cluster` | `oasys cri run` : démarre le cluster, le relance, l'arrête sur SIGTERM | `~/.oasys/logs/cluster.log` |
+   | `dev.oasys.gateway` | `oasys gateway serve` : HTTPS et DNS des UI | `~/.oasys/logs/gateway.log` |
+4. Plateforme : `oasys platform install --profile core …` (avec `KUBECONFIG=~/.oasys/cri/kubeconfig`).
+
+### Mettre à jour
+```bash
+oasys upgrade                 # dernière version de main ; --ref <tag|branche|commit>
+oasys upgrade --rollback      # version précédente
+```
+`upgrade` compile la version dans `~/.oasys/releases/<commit>`, reconstruit seulement les
+artefacts invités dont les sources ont changé, bascule `~/.oasys/bin`, recharge les agents (le
+cluster redémarre : **tous les pods redémarrent**), puis `oasys platform upgrade` réapplique les
+modules installés. Trois versions anciennes sont gardées.
+
 ## Docker-in-Docker
 Un conteneur privilégié l'est dans sa pod-VM seulement (ADR-008) :
 ```yaml

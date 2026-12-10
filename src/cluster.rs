@@ -182,6 +182,7 @@ pub fn bootstrap_internal_stack(
     let deploy_opts = StackDeployOptions {
         tld: tld.to_string(),
         image: None,
+        registry: None,
         tls: true,
         with_postgres,
     };

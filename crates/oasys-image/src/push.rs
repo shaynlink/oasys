@@ -138,3 +138,72 @@ pub async fn push_vm_image(push: VmImagePush<'_>) -> Result<String> {
         .push_manifest(&reference, &OciManifest::Image(manifest))
         .await?)
 }
+
+/// Couche d'une image de conteneur darwin/arm64 (runtime Darwin, ADR-012) : `tar` non compressé,
+/// compressé en zstd à la publication.
+pub struct DarwinImagePush<'a> {
+    pub reference: &'a ImageReference,
+    pub auth: &'a RegistryAuth,
+    pub insecure: bool,
+    pub layer_tar: Vec<u8>,
+}
+
+const LAYER_ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
+
+/// Pousse une image `darwin/arm64` d'une seule couche et renvoie l'URL du manifest publié.
+pub async fn push_darwin_image(push: DarwinImagePush<'_>) -> Result<String> {
+    let host = push.reference.registry.clone();
+    let client = oci_client::Client::new(ClientConfig {
+        protocol: if push.insecure {
+            ClientProtocol::HttpsExcept(vec![host])
+        } else {
+            ClientProtocol::Https
+        },
+        ..Default::default()
+    });
+    let reference = push.reference.to_oci();
+    client
+        .auth(&reference, push.auth, RegistryOperation::Push)
+        .await?;
+    let diff_id = digest(&push.layer_tar);
+    let compressed = tokio::task::spawn_blocking(move || zstd::encode_all(&push.layer_tar[..], 3))
+        .await
+        .map_err(|e| ImageError::VmImage(format!("compression de la couche : {e}")))?
+        .map_err(|e| ImageError::VmImage(format!("zstd : {e}")))?;
+    let layer = push_layer(
+        &client,
+        &reference,
+        EncodedLayer {
+            media_type: LAYER_ZSTD,
+            data: compressed,
+            annotations: BTreeMap::new(),
+        },
+    )
+    .await?;
+    let oci_config = serde_json::to_vec(&serde_json::json!({
+        "architecture": "arm64",
+        "os": "darwin",
+        "config": {},
+        "rootfs": {"type": "layers", "diff_ids": [diff_id]},
+    }))?;
+    let config_digest = digest(&oci_config);
+    let config_size = oci_config.len() as i64;
+    client
+        .push_blob(&reference, oci_config, &config_digest)
+        .await?;
+    let manifest = OciImageManifest {
+        schema_version: 2,
+        media_type: Some(OCI_IMAGE_MEDIA_TYPE.into()),
+        config: OciDescriptor {
+            media_type: IMAGE_CONFIG_MEDIA_TYPE.into(),
+            digest: config_digest,
+            size: config_size,
+            ..Default::default()
+        },
+        layers: vec![layer],
+        ..Default::default()
+    };
+    Ok(client
+        .push_manifest(&reference, &OciManifest::Image(manifest))
+        .await?)
+}

@@ -1,0 +1,504 @@
+//! `oasys service` : agents launchd qui gardent l'infra locale en marche, relancée si elle tombe
+//! et au retour de session après un redémarrage du Mac. Avec FileVault, rien ne tourne avant le
+//! déverrouillage : un agent de session (`gui/<uid>`) suffit, sans démon système ni root.
+//!
+//! - `dev.oasys.registry` : registre OCI zot natif sur `127.0.0.1:5050` (images invitées,
+//!   images de VM, cache pull-through de docker.io, ghcr.io, quay.io, registry.k8s.io) ;
+//! - `dev.oasys.cluster` : `oasys cri run`, cluster supervisé ;
+//! - `dev.oasys.gateway` : `oasys gateway serve`, HTTPS et DNS des UI de la plateforme.
+//!
+//! Les agents lancent `~/.oasys/bin/oasys`, lien vers la version courante d'`oasys upgrade`.
+
+use crate::platform_shared::{REGISTRY_PORT, render_zot_config};
+use crate::state::{OasysPaths, write_file_ensuring_parent};
+use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// zot natif, même version que l'image du catalogue (`platform_shared::ZOT_IMAGE`).
+pub const ZOT_VERSION: &str = "v2.1.24";
+/// SHA-256 de `zot-darwin-arm64` publié dans `checksums.sha256.txt` de la release.
+const ZOT_SHA256: &str = "4c3f68ed783aee768bca52293db9e6bb8b7813cd7cb161a7977023037b34acef";
+/// Délai laissé à `oasys cri run` pour supprimer les VM et arrêter les démons sur SIGTERM.
+const CLUSTER_EXIT_TIMEOUT_SECS: u32 = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Agent {
+    Registry,
+    Cluster,
+    Gateway,
+}
+
+impl Agent {
+    /// Ordre de démarrage : le cluster tire ses images du registre.
+    pub const ALL: [Agent; 3] = [Agent::Registry, Agent::Cluster, Agent::Gateway];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Agent::Registry => "dev.oasys.registry",
+            Agent::Cluster => "dev.oasys.cluster",
+            Agent::Gateway => "dev.oasys.gateway",
+        }
+    }
+
+    fn log_name(self) -> &'static str {
+        match self {
+            Agent::Registry => "registry",
+            Agent::Cluster => "cluster",
+            Agent::Gateway => "gateway",
+        }
+    }
+}
+
+/// Options du cluster supervisé, reprises d'`oasys cri up` et enregistrées pour `reload`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ServiceOptions {
+    pub darwin_runtime: Option<Option<String>>,
+}
+
+fn options_path(paths: &OasysPaths) -> PathBuf {
+    paths.root.join("service.json")
+}
+
+fn launch_agents_dir() -> Result<PathBuf> {
+    let home = std::env::var("HOME").context("$HOME introuvable")?;
+    Ok(PathBuf::from(home).join("Library/LaunchAgents"))
+}
+
+fn plist_path(agent: Agent) -> Result<PathBuf> {
+    Ok(launch_agents_dir()?.join(format!("{}.plist", agent.label())))
+}
+
+pub fn installed(agent: Agent) -> bool {
+    plist_path(agent).is_ok_and(|path| path.is_file())
+}
+
+fn domain() -> String {
+    // SAFETY: getuid ne peut pas échouer.
+    format!("gui/{}", unsafe { libc::getuid() })
+}
+
+fn launchctl(args: &[&str]) -> Result<std::process::Output> {
+    Command::new("/bin/launchctl")
+        .args(args)
+        .output()
+        .with_context(|| format!("launchctl {}", args.join(" ")))
+}
+
+fn zot_binary(paths: &OasysPaths) -> PathBuf {
+    paths.root.join("tools").join(format!("zot-{ZOT_VERSION}"))
+}
+
+fn registry_dir(paths: &OasysPaths) -> PathBuf {
+    paths.root.join("registry")
+}
+
+/// Configuration du zot hôte : celle du zot du catalogue (miroirs pull-through, métriques, UI),
+/// stockée sous `~/.oasys/registry/data`, en écoute sur la boucle locale seulement.
+pub fn host_zot_config(storage: &Path) -> Result<String> {
+    let mut config: serde_json::Value = serde_json::from_str(&render_zot_config())?;
+    config["storage"]["rootDirectory"] = storage.display().to_string().into();
+    config["http"]["address"] = "127.0.0.1".into();
+    config["http"]["port"] = REGISTRY_PORT.to_string().into();
+    config["log"]["level"] = "warn".into();
+    Ok(serde_json::to_string_pretty(&config)?)
+}
+
+/// Télécharge zot depuis sa release GitHub et vérifie son SHA-256 avant de l'installer.
+fn ensure_zot(paths: &OasysPaths) -> Result<PathBuf> {
+    let target = zot_binary(paths);
+    if target.is_file() {
+        return Ok(target);
+    }
+    let url = format!(
+        "https://github.com/project-zot/zot/releases/download/{ZOT_VERSION}/zot-darwin-arm64"
+    );
+    println!("téléchargement de zot {ZOT_VERSION} ({url})");
+    let partial = target.with_extension("partial");
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let digest = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut response = reqwest::get(&url).await?.error_for_status()?;
+            let mut file = std::fs::File::create(&partial)?;
+            let mut hasher = Sha256::new();
+            while let Some(chunk) = response.chunk().await? {
+                hasher.update(&chunk);
+                file.write_all(&chunk)?;
+            }
+            file.sync_all()?;
+            anyhow::Ok(hex::encode(hasher.finalize()))
+        })?;
+    if digest != ZOT_SHA256 {
+        let _ = std::fs::remove_file(&partial);
+        bail!("SHA-256 de zot inattendu : {digest} (attendu {ZOT_SHA256})");
+    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::rename(&partial, &target)?;
+    Ok(target)
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Agent launchd : relancé s'il s'arrête (10 s minimum entre deux lancements), démarré à
+/// l'ouverture de session.
+pub fn render_plist(
+    label: &str,
+    args: &[String],
+    env: &[(String, String)],
+    log: &Path,
+    exit_timeout_secs: Option<u32>,
+) -> String {
+    let strings = |items: &[String]| {
+        items
+            .iter()
+            .map(|item| format!("\t\t<string>{}</string>\n", xml_escape(item)))
+            .collect::<String>()
+    };
+    let env = env
+        .iter()
+        .map(|(key, value)| {
+            format!(
+                "\t\t<key>{}</key>\n\t\t<string>{}</string>\n",
+                xml_escape(key),
+                xml_escape(value)
+            )
+        })
+        .collect::<String>();
+    let log = xml_escape(&log.display().to_string());
+    let exit_timeout = exit_timeout_secs
+        .map(|secs| format!("\t<key>ExitTimeOut</key>\n\t<integer>{secs}</integer>\n"))
+        .unwrap_or_default();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{label}</string>
+	<key>ProgramArguments</key>
+	<array>
+{args}	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+{env}	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+{exit_timeout}	<key>StandardOutPath</key>
+	<string>{log}</string>
+	<key>StandardErrorPath</key>
+	<string>{log}</string>
+</dict>
+</plist>
+"#,
+        label = xml_escape(label),
+        args = strings(args),
+    )
+}
+
+fn agent_args(paths: &OasysPaths, agent: Agent, options: &ServiceOptions) -> Vec<String> {
+    let oasys = paths.root.join("bin/oasys").display().to_string();
+    match agent {
+        Agent::Registry => vec![
+            zot_binary(paths).display().to_string(),
+            "serve".into(),
+            registry_dir(paths)
+                .join("config.json")
+                .display()
+                .to_string(),
+        ],
+        Agent::Cluster => {
+            let mut args = vec![oasys, "cri".into(), "run".into()];
+            if let Some(run_as) = &options.darwin_runtime {
+                args.push("--enable-darwin-runtime".into());
+                if let Some(user) = run_as {
+                    args.extend(["--darwin-run-as".into(), user.clone()]);
+                }
+            }
+            args
+        }
+        Agent::Gateway => vec![oasys, "gateway".into(), "serve".into()],
+    }
+}
+
+fn agent_env(paths: &OasysPaths) -> Vec<(String, String)> {
+    let bin = paths.root.join("bin").display().to_string();
+    vec![
+        (
+            "PATH".into(),
+            format!("{bin}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
+        ),
+        (
+            "KUBECONFIG".into(),
+            paths.root.join("cri/kubeconfig").display().to_string(),
+        ),
+        ("OASYS_HOME".into(), paths.root.display().to_string()),
+    ]
+}
+
+fn log_path(paths: &OasysPaths, agent: Agent) -> PathBuf {
+    paths
+        .root
+        .join("logs")
+        .join(format!("{}.log", agent.log_name()))
+}
+
+/// Écrit les agents et les (re)charge dans la session courante.
+pub fn install(paths: &OasysPaths, options: &ServiceOptions) -> Result<()> {
+    let oasys = paths.root.join("bin/oasys");
+    if !oasys.is_file() {
+        bail!(
+            "{} absent — installer d'abord une version avec `oasys upgrade`",
+            oasys.display()
+        );
+    }
+    ensure_zot(paths)?;
+    let registry = registry_dir(paths);
+    std::fs::create_dir_all(registry.join("data"))?;
+    write_file_ensuring_parent(
+        &registry.join("config.json"),
+        &host_zot_config(&registry.join("data"))?,
+    )?;
+    std::fs::create_dir_all(paths.root.join("logs"))?;
+    std::fs::create_dir_all(launch_agents_dir()?)?;
+    write_file_ensuring_parent(
+        &options_path(paths),
+        &serde_json::to_string_pretty(options)?,
+    )?;
+    for agent in Agent::ALL {
+        let plist = plist_path(agent)?;
+        let exit_timeout = (agent == Agent::Cluster).then_some(CLUSTER_EXIT_TIMEOUT_SECS);
+        std::fs::write(
+            &plist,
+            render_plist(
+                agent.label(),
+                &agent_args(paths, agent, options),
+                &agent_env(paths),
+                &log_path(paths, agent),
+                exit_timeout,
+            ),
+        )
+        .with_context(|| format!("écriture de {}", plist.display()))?;
+        let target = format!("{}/{}", domain(), agent.label());
+        launchctl(&["bootout", &target])?;
+        let loaded = launchctl(&["bootstrap", &domain(), &plist.display().to_string()])?;
+        if !loaded.status.success() {
+            bail!(
+                "launchctl bootstrap {} : {}",
+                agent.label(),
+                String::from_utf8_lossy(&loaded.stderr).trim()
+            );
+        }
+        println!("✔ {} ({})", agent.label(), log_path(paths, agent).display());
+        if agent == Agent::Registry {
+            wait_for_registry()?;
+            crate::upgrade::build_pending_images(paths)?;
+        }
+    }
+    Ok(())
+}
+
+fn wait_for_registry() -> Result<()> {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], REGISTRY_PORT));
+    for _ in 0..60 {
+        if std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(1)).is_ok()
+        {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    bail!("le registre ne répond pas sur {address} — journal : ~/.oasys/logs/registry.log")
+}
+
+/// Réécrit et recharge les agents avec les options enregistrées (après `oasys upgrade`).
+pub fn reload(paths: &OasysPaths) -> Result<()> {
+    let raw = std::fs::read_to_string(options_path(paths))
+        .context("agents non installés : lancer `oasys service install`")?;
+    install(paths, &serde_json::from_str(&raw)?)
+}
+
+/// Décharge les agents (le cluster s'arrête proprement) et supprime leurs fichiers.
+pub fn uninstall() -> Result<()> {
+    for agent in Agent::ALL.iter().rev() {
+        let plist = plist_path(*agent)?;
+        if !plist.is_file() {
+            continue;
+        }
+        launchctl(&["bootout", &format!("{}/{}", domain(), agent.label())])?;
+        std::fs::remove_file(&plist)?;
+        println!("✔ {} retiré", agent.label());
+    }
+    Ok(())
+}
+
+/// Redémarre un agent installé (SIGTERM puis relance par launchd).
+pub fn restart(agent: Agent) -> Result<()> {
+    let target = format!("{}/{}", domain(), agent.label());
+    let output = launchctl(&["kickstart", "-k", &target])?;
+    if !output.status.success() {
+        bail!(
+            "launchctl kickstart {} : {}",
+            agent.label(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// État d'un agent lu dans `launchctl print`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AgentState {
+    pub state: Option<String>,
+    pub pid: Option<u32>,
+    pub last_exit: Option<String>,
+}
+
+pub fn parse_print(output: &str) -> AgentState {
+    let mut state = AgentState::default();
+    for line in output.lines().map(str::trim) {
+        if let Some(value) = line.strip_prefix("state = ") {
+            state.state.get_or_insert_with(|| value.to_string());
+        } else if let Some(value) = line.strip_prefix("pid = ") {
+            state.pid = state.pid.or(value.parse().ok());
+        } else if let Some(value) = line.strip_prefix("last exit code = ") {
+            state.last_exit.get_or_insert_with(|| value.to_string());
+        }
+    }
+    state
+}
+
+pub fn status(paths: &OasysPaths) -> Result<()> {
+    for agent in Agent::ALL {
+        if !installed(agent) {
+            println!("  {:<20} non installé", agent.label());
+            continue;
+        }
+        let output = launchctl(&["print", &format!("{}/{}", domain(), agent.label())])?;
+        if !output.status.success() {
+            println!("  {:<20} installé, non chargé", agent.label());
+            continue;
+        }
+        let state = parse_print(&String::from_utf8_lossy(&output.stdout));
+        let pid = state
+            .pid
+            .map(|pid| format!(" pid {pid}"))
+            .unwrap_or_default();
+        let exit = state
+            .last_exit
+            .map(|code| format!(", dernière sortie : {code}"))
+            .unwrap_or_default();
+        println!(
+            "  {:<20} {}{pid}{exit} — {}",
+            agent.label(),
+            state.state.as_deref().unwrap_or("inconnu"),
+            log_path(paths, agent).display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths() -> OasysPaths {
+        OasysPaths {
+            root: PathBuf::from("/Users/me/.oasys"),
+        }
+    }
+
+    #[test]
+    fn plist_is_well_formed_and_escaped() {
+        let plist = render_plist(
+            "dev.oasys.cluster",
+            &["/Users/me/.oasys/bin/oasys".into(), "a&b".into()],
+            &[("PATH".into(), "/usr/bin".into())],
+            Path::new("/tmp/cluster.log"),
+            Some(120),
+        );
+        assert!(plist.contains("<string>a&amp;b</string>"));
+        assert!(plist.contains("<key>ExitTimeOut</key>\n\t<integer>120</integer>"));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("agent.plist");
+        std::fs::write(&file, &plist).unwrap();
+        let lint = Command::new("/usr/bin/plutil")
+            .arg("-lint")
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(lint.status.success(), "{plist}");
+    }
+
+    #[test]
+    fn cluster_agent_keeps_darwin_runtime_options() {
+        let options = ServiceOptions {
+            darwin_runtime: Some(Some("_oasysdarwin".into())),
+        };
+        assert_eq!(
+            agent_args(&paths(), Agent::Cluster, &options),
+            [
+                "/Users/me/.oasys/bin/oasys",
+                "cri",
+                "run",
+                "--enable-darwin-runtime",
+                "--darwin-run-as",
+                "_oasysdarwin"
+            ]
+        );
+        assert_eq!(
+            agent_args(&paths(), Agent::Registry, &ServiceOptions::default())[0],
+            format!("/Users/me/.oasys/tools/zot-{ZOT_VERSION}")
+        );
+    }
+
+    #[test]
+    fn host_registry_listens_on_loopback_with_catalog_mirrors() {
+        let config: serde_json::Value = serde_json::from_str(
+            &host_zot_config(Path::new("/Users/me/.oasys/registry/data")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["http"]["address"], "127.0.0.1");
+        assert_eq!(config["http"]["port"], "5050");
+        assert_eq!(
+            config["storage"]["rootDirectory"],
+            "/Users/me/.oasys/registry/data"
+        );
+        assert_eq!(
+            config["extensions"]["sync"]["registries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
+    #[test]
+    fn launchctl_print_is_parsed() {
+        let output = "dev.oasys.cluster = {\n\tactive count = 1\n\tstate = running\n\tpid = 4242\n\tlast exit code = (never exited)\n\tendpoints = {\n\t\tstate = active\n\t}\n}";
+        assert_eq!(
+            parse_print(output),
+            AgentState {
+                state: Some("running".into()),
+                pid: Some(4242),
+                last_exit: Some("(never exited)".into()),
+            }
+        );
+    }
+}
