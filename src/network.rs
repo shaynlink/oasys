@@ -1,7 +1,10 @@
 use crate::config::{EgressPolicy, InterNamespaceRule, Manifest, NetworkMode, TrafficDirection};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
-use std::process::Command;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 /// Renders Kubernetes Namespace + NetworkPolicy + CiliumNetworkPolicy YAML for all 3 isolation modes.
 pub fn render_network_manifests(manifest: &Manifest) -> String {
@@ -373,9 +376,88 @@ pub fn list_vmnet_networks() -> Result<()> {
     Ok(())
 }
 
+/// Le cluster courant sert l'API `cilium.io` (lu une fois par processus).
+fn cilium_installed() -> Result<bool> {
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    if let Some(installed) = INSTALLED.get() {
+        return Ok(*installed);
+    }
+    let output = Command::new("kubectl")
+        .args(["api-resources", "--api-group=cilium.io", "-o", "name"])
+        .output()
+        .context("`kubectl api-resources` impossible")?;
+    if !output.status.success() {
+        bail!(
+            "`kubectl api-resources` a échoué : {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(*INSTALLED.get_or_init(|| !output.stdout.trim_ascii().is_empty()))
+}
+
+/// Documents YAML sans les `CiliumNetworkPolicy` (cluster sans Cilium, comme `oasys cri` dont
+/// oasys-net applique les NetworkPolicy standard).
+fn without_cilium_policies(yaml: &str) -> String {
+    let mut docs = Vec::new();
+    let mut current = Vec::new();
+    for line in yaml.lines().chain(std::iter::once("---")) {
+        if line.trim_end() == "---" {
+            let doc = current.join("\n");
+            let cilium = current
+                .iter()
+                .any(|l: &&str| l.trim_end() == "kind: CiliumNetworkPolicy");
+            if !cilium && !doc.trim().is_empty() {
+                docs.push(doc);
+            }
+            current.clear();
+        } else {
+            current.push(line);
+        }
+    }
+    docs.join("\n---\n") + "\n"
+}
+
+/// `kubectl apply -f <file>` ; les `CiliumNetworkPolicy` sont écartées si Cilium est absent.
+pub fn kubectl_apply_file(file: &Path) -> Result<()> {
+    let status = if cilium_installed()? {
+        Command::new("kubectl")
+            .args(["apply", "-f"])
+            .arg(file)
+            .status()
+            .with_context(|| format!("`kubectl apply -f {}` impossible", file.display()))?
+    } else {
+        let yaml = std::fs::read_to_string(file)
+            .with_context(|| format!("lecture de {}", file.display()))?;
+        let mut child = Command::new("kubectl")
+            .args(["apply", "-f", "-"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .context("`kubectl apply -f -` impossible")?;
+        child
+            .stdin
+            .take()
+            .context("entrée de kubectl indisponible")?
+            .write_all(without_cilium_policies(&yaml).as_bytes())?;
+        child.wait()?
+    };
+    if !status.success() {
+        bail!("Échec de `kubectl apply` sur {}", file.display());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cilium_policies_are_dropped_and_other_documents_kept() {
+        let yaml = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: obs\n---\napiVersion: cilium.io/v2\nkind: CiliumNetworkPolicy\nmetadata:\n  name: c\n---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: n\n";
+        let kept = without_cilium_policies(yaml);
+        assert!(!kept.contains("CiliumNetworkPolicy"));
+        assert!(kept.contains("kind: Namespace") && kept.contains("kind: NetworkPolicy"));
+        assert_eq!(kept.matches("\n---\n").count(), 1);
+    }
 
     #[test]
     fn renders_strict_with_platform_binding_and_local_host_bridge() {

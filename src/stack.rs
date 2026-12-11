@@ -1067,14 +1067,7 @@ pub fn apply_component(
         DnsStore::upsert_to_db(paths, host, "127.0.0.1")?;
     }
     for f in k8s_files {
-        let status = Command::new("kubectl")
-            .args(["apply", "-f"])
-            .arg(f)
-            .status()
-            .with_context(|| format!("`kubectl apply -f {}` impossible", f.display()))?;
-        if !status.success() {
-            bail!("Échec de `kubectl apply` sur {}", f.display());
-        }
+        crate::network::kubectl_apply_file(f)?;
     }
     Ok(())
 }

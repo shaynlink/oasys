@@ -6,12 +6,11 @@ use crate::pki::{init_root_ca, issue_domain_cert};
 use crate::render::{render_ca_configmap, render_tls_secret};
 use crate::services::random_secret;
 use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub const GRAFANA_NAMESPACE: &str = "oasys-observability";
 const GRAFANA_UPSTREAM_REPO: &str = "https://github.com/grafana/grafana.git";
@@ -373,14 +372,7 @@ pub fn apply_grafana(paths: &OasysPaths, spec: &GrafanaDeploySpec, dry_run: bool
 
     DnsStore::upsert_to_db(paths, &fqdn, "127.0.0.1")?;
     for f in k8s_files {
-        let status = Command::new("kubectl")
-            .args(["apply", "-f"])
-            .arg(f)
-            .status()
-            .with_context(|| format!("`kubectl apply -f {}` impossible", f.display()))?;
-        if !status.success() {
-            bail!("Échec de `kubectl apply` sur {}", f.display());
-        }
+        crate::network::kubectl_apply_file(f)?;
     }
     Ok(())
 }
