@@ -1010,12 +1010,40 @@ pub fn render_component(
 }
 
 /// Applies Oasys-authored Kubernetes manifests for a stack component and updates LiliaDB DNS.
+/// Les nœuds du cluster courant tournent sous `oasys cri` : chaque pod est une VM.
+fn cluster_runs_pod_vms() -> Result<bool> {
+    let output = Command::new("kubectl")
+        .args([
+            "get",
+            "nodes",
+            "-o",
+            "jsonpath={.items[*].status.nodeInfo.containerRuntimeVersion}",
+        ])
+        .output()
+        .context("`kubectl get nodes` impossible")?;
+    if !output.status.success() {
+        bail!(
+            "`kubectl get nodes` a échoué : {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .any(|runtime| runtime.starts_with("oasys://")))
+}
+
 pub fn apply_component(
     paths: &OasysPaths,
     component: StackComponent,
     opts: &StackDeployOptions,
     dry_run: bool,
 ) -> Result<()> {
+    // Beyla instrumente en eBPF les processus de l'hôte (hostPID) : sous `oasys cri`, chaque pod
+    // est une VM et l'hôte du pod Beyla ne contient que lui.
+    if component == StackComponent::Beyla && !dry_run && cluster_runs_pod_vms()? {
+        println!("Beyla ignoré : pods en VM (oasys cri), pas de processus hôte à instrumenter");
+        return Ok(());
+    }
     if component == StackComponent::Grafana {
         let spec = component_spec(component);
         let image = opts.image_for(&spec);
