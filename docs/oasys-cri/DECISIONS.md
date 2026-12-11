@@ -243,3 +243,20 @@ jamais enregistré et aucun volume `oasys-apfs` ne pouvait être monté.
 ### Conséquences
 Pas de sidecar node-driver-registrar ni d'image à télécharger. Un autre plugin du kubelet
 (device plugin, DRA) se déclare avec la même commande et un autre `--type`.
+
+## ADR-015 — Cgroups de pod dans la node-vm, redimensionnement refusé
+### Contexte
+Le kubelet 1.36 compare les ressources du Pod à celles qu'il a « actionnées » ; au premier
+démarrage d'un conteneur après un init container, il n'en a pas encore et lance un
+redimensionnement en place (`InPlacePodVerticalScaling`, verrouillé à true). Avec
+`cgroupsPerQOS: false`, son gestionnaire de cgroup de pod est vide et il panique
+(`doPodResizeAction`) : le nœud tombait à chaque pod avec init container (CNPG…).
+### Décision
+- `cgroupsPerQOS: true` : le kubelet crée `/kubepods` dans la node-vm. Ces cgroups ne limitent
+  rien (chaque pod est une VM) ; `start-kubelet.sh` délègue les contrôleurs cgroup v2.
+- Les parts CPU sont rapportées par `ContainerStatus` (le kubelet en déduit la requête CPU).
+- `pods/resize` est refusé à l'admission (`oasys-no-pod-resize`) : la mémoire d'une pod-vm est
+  fixée à son démarrage et `UpdateContainerResources` n'est pas servi.
+### Conséquences
+Changer les ressources d'un pod revient à le recréer, comme avant l'arrivée du redimensionnement
+en place.

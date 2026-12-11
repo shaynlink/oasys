@@ -12,9 +12,12 @@ authorization:
   mode: Webhook
 containerRuntimeEndpoint: unix:///run/oasys/cri.sock
 imageServiceEndpoint: unix:///run/oasys/cri.sock
-# Chaque pod est une VM : pas de hiérarchie cgroup côté nœud.
+# Chaque pod est une VM : les cgroups de pod créés dans la node-vm ne limitent rien. Ils
+# restent nécessaires : sans eux (cgroupsPerQOS: false), le kubelet 1.36 panique dans
+# doPodResizeAction au premier démarrage d'un conteneur après un init container
+# (InPlacePodVerticalScaling, verrouillé à true).
 cgroupDriver: cgroupfs
-cgroupsPerQOS: false
+cgroupsPerQOS: true
 enforceNodeAllocatable: []
 failSwapOn: false
 # Active aussi les mesures disque de cAdvisor : sans elles, pas de rootFs, et `stats/summary`
