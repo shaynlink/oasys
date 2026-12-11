@@ -148,6 +148,11 @@ pub struct PlatformComponentSpec {
     pub probe: Option<InstallProbe>,
 }
 
+/// StorageClass installée par le module `storage` (local-path-provisioner).
+pub const LOCAL_PATH_STORAGE_CLASS: &str = "oasys-local-path";
+/// Provisioner CSI du cluster oasys cri (`oasys-apfs`) : avec lui, `storage` est superflu.
+pub const OASYS_CSI_PROVISIONER: &str = "oasys.dev";
+
 /// Installation options shared by render, install and bootstrap flows.
 #[derive(Debug, Clone)]
 pub struct PlatformInstallOptions {
@@ -159,6 +164,9 @@ pub struct PlatformInstallOptions {
     pub ignore_budget: bool,
     /// Re-run Helm/SSA for explicitly requested modules even when already installed.
     pub upgrade_requested: bool,
+    /// StorageClass des volumes des modules : `oasys-local-path`, ou celle que fournit le
+    /// cluster (`oasys-apfs` sur oasys cri), détectée par `install_platform`.
+    pub storage_class: String,
 }
 
 impl Default for PlatformInstallOptions {
@@ -168,6 +176,7 @@ impl Default for PlatformInstallOptions {
             tld: "oasys".to_string(),
             ignore_budget: false,
             upgrade_requested: true,
+            storage_class: LOCAL_PATH_STORAGE_CLASS.to_string(),
         }
     }
 }
@@ -177,6 +186,7 @@ pub struct PlatformContext<'a> {
     pub paths: &'a OasysPaths,
     pub tld: &'a str,
     pub secrets: &'a PlatformSecrets,
+    pub storage_class: &'a str,
 }
 
 #[derive(Debug, Clone)]
@@ -526,6 +536,7 @@ pub fn render_platform_component(
         paths,
         tld: &options.tld,
         secrets: &secrets,
+        storage_class: &options.storage_class,
     };
     let out_dir = out_override
         .map(|p| p.to_path_buf())
@@ -841,15 +852,33 @@ pub fn install_platform(
     options: &PlatformInstallOptions,
     dry_run: bool,
 ) -> Result<()> {
-    let plan = resolve_install_plan(requested)?;
+    let mut plan = resolve_install_plan(requested)?;
+    // Le cluster est lu même à blanc : la classe de stockage change le plan et les manifestes.
+    let client = match OasysKubeClient::connect(options.cluster.as_deref()) {
+        Ok(client) => Some(client),
+        Err(error) if dry_run => {
+            println!("cluster injoignable ({error:#}) : plan pour local-path");
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    let provided = match &client {
+        Some(client) => client.storage_class_for(OASYS_CSI_PROVISIONER)?,
+        None => None,
+    };
+    let options = &PlatformInstallOptions {
+        storage_class: provided
+            .clone()
+            .unwrap_or_else(|| options.storage_class.clone()),
+        ..options.clone()
+    };
+    if let Some(class) = &provided {
+        plan.retain(|component| *component != PlatformComponent::Storage);
+        println!("Stockage fourni par le cluster (StorageClass {class}) : module storage inutile");
+    }
     println!("Plan plateforme Oasys (* demandé, + dépendance):");
     print_plan(&plan, requested);
-
-    let client = if dry_run {
-        None
-    } else {
-        Some(OasysKubeClient::connect(options.cluster.as_deref())?)
-    };
+    let client = if dry_run { None } else { client };
 
     let mut to_install = Vec::new();
     match &client {

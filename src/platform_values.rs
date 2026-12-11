@@ -87,7 +87,7 @@ pub fn helm_values(
                 "scheduler": {"placement": {"enabled": true}}
             },
             "dapr_scheduler": {
-                "cluster": {"storageClassName": "oasys-local-path", "storageSize": "1Gi"}
+                "cluster": {"storageClassName": ctx.storage_class, "storageSize": "1Gi"}
             }
         }),
         PlatformComponent::OpenFeature => json!({}),
@@ -385,25 +385,25 @@ pub fn component_manifests(
         }),
         PlatformComponent::Postgres => docs.push(ManifestDoc {
             file: "10-postgres-cluster.yaml",
-            yaml: render_postgres_manifests(ctx.secrets)?,
+            yaml: render_postgres_manifests(ctx.secrets, ctx.storage_class)?,
             sensitive: true,
             phase: ApplyPhase::AfterChart,
         }),
         PlatformComponent::Valkey => docs.push(ManifestDoc {
             file: "10-valkey.yaml",
-            yaml: render_valkey_manifests(ctx.secrets)?,
+            yaml: render_valkey_manifests(ctx.secrets, ctx.storage_class)?,
             sensitive: true,
             phase: ApplyPhase::BeforeChart,
         }),
         PlatformComponent::Nats => docs.push(ManifestDoc {
             file: "10-nats-jetstream.yaml",
-            yaml: render_nats_manifests(),
+            yaml: render_nats_manifests(ctx.storage_class),
             sensitive: false,
             phase: ApplyPhase::BeforeChart,
         }),
         PlatformComponent::Strimzi => docs.push(ManifestDoc {
             file: "10-strimzi-kafka.yaml",
-            yaml: render_strimzi_manifests(),
+            yaml: render_strimzi_manifests(ctx.storage_class),
             sensitive: false,
             phase: ApplyPhase::AfterChart,
         }),
@@ -421,7 +421,7 @@ pub fn component_manifests(
         }),
         PlatformComponent::Zot => docs.push(ManifestDoc {
             file: "10-zot-registry.yaml",
-            yaml: render_zot_manifests(),
+            yaml: render_zot_manifests(ctx.storage_class),
             sensitive: false,
             phase: ApplyPhase::BeforeChart,
         }),
@@ -485,7 +485,7 @@ pub fn component_manifests(
     Ok(docs)
 }
 
-fn render_nats_manifests() -> String {
+fn render_nats_manifests(storage_class: &str) -> String {
     format!(
         r#"apiVersion: v1
 kind: ConfigMap
@@ -575,7 +575,7 @@ spec:
         name: data
       spec:
         accessModes: ["ReadWriteOnce"]
-        storageClassName: oasys-local-path
+        storageClassName: {storage_class}
         resources:
           requests:
             storage: 2Gi
@@ -605,7 +605,7 @@ spec:
     )
 }
 
-fn render_strimzi_manifests() -> String {
+fn render_strimzi_manifests(storage_class: &str) -> String {
     format!(
         r#"apiVersion: kafka.strimzi.io/v1
 kind: KafkaNodePool
@@ -625,7 +625,7 @@ spec:
     volumes:
       - id: 0
         type: persistent-claim
-        class: oasys-local-path
+        class: {storage_class}
         size: 2Gi
         deleteClaim: false
   jvmOptions:
@@ -1096,6 +1096,7 @@ mod tests {
             paths: &paths,
             tld: "oasys",
             secrets: &secrets,
+            storage_class: crate::platform::LOCAL_PATH_STORAGE_CLASS,
         };
         let out = test(&ctx);
         let _ = std::fs::remove_dir_all(&paths.root);

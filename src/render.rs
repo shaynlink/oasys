@@ -203,6 +203,7 @@ pub fn apply_environment(paths: &OasysPaths, manifest: &Manifest, dry_run: bool)
                 tld: manifest.domain.tld.trim_start_matches('.').to_string(),
                 ignore_budget: false,
                 upgrade_requested: false,
+                storage_class: crate::platform::LOCAL_PATH_STORAGE_CLASS.to_string(),
             },
             dry_run,
         )?;

@@ -148,6 +148,7 @@ pub fn bootstrap_internal_stack(
         tld: tld.to_string(),
         ignore_budget: false,
         upgrade_requested: false,
+        storage_class: crate::platform::LOCAL_PATH_STORAGE_CLASS.to_string(),
     };
 
     println!("Backends partagés Oasys (Postgres CNPG, Valkey, registre zot):");

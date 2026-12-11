@@ -754,6 +754,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                         tld: normalize_tld(&tld),
                         ignore_budget,
                         upgrade_requested: true,
+                        storage_class: crate::platform::LOCAL_PATH_STORAGE_CLASS.to_string(),
                     },
                     dry_run,
                 )?;
@@ -775,6 +776,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                             tld: normalize_tld(&tld),
                             ignore_budget: true,
                             upgrade_requested: true,
+                            storage_class: crate::platform::LOCAL_PATH_STORAGE_CLASS.to_string(),
                         },
                         dry_run,
                     )?;

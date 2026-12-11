@@ -1145,7 +1145,10 @@ spec:
     write_file_ensuring_parent(&target_dir.join("zot-config.json"), &render_zot_config())?;
     write_file_ensuring_parent(
         &target_dir.join("oasys-cache.yaml"),
-        &format!("{}{package_caches}", render_zot_manifests()),
+        &format!(
+            "{}{package_caches}",
+            render_zot_manifests(crate::platform::LOCAL_PATH_STORAGE_CLASS)
+        ),
     )?;
     Ok(target_dir)
 }

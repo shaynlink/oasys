@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Node, Pod, Secret, Service};
 use k8s_openapi::api::networking::v1::{Ingress, IngressBackend};
+use k8s_openapi::api::storage::v1::StorageClass;
 use kube::api::{Api, DynamicObject, GroupVersionKind, ListParams, Patch, PatchParams};
 use kube::config::{Config, KubeConfigOptions};
 use kube::discovery::{ApiCapabilities, ApiResource, Discovery, Scope};
@@ -241,6 +242,28 @@ impl OasysKubeClient {
     pub fn namespace_exists(&self, name: &str) -> Result<bool> {
         let api: Api<Namespace> = Api::all(self.client.clone());
         Ok(self.rt.block_on(api.get_opt(name))?.is_some())
+    }
+
+    /// Nom d'une StorageClass servie par `provisioner`, la classe par défaut en priorité.
+    pub fn storage_class_for(&self, provisioner: &str) -> Result<Option<String>> {
+        let api: Api<StorageClass> = Api::all(self.client.clone());
+        let classes = self
+            .rt
+            .block_on(api.list(&ListParams::default()))
+            .context("Listage des StorageClass impossible")?;
+        let is_default = |class: &StorageClass| {
+            class
+                .annotations()
+                .get("storageclass.kubernetes.io/is-default-class")
+                .is_some_and(|value| value == "true")
+        };
+        let mut served = classes
+            .items
+            .iter()
+            .filter(|class| class.provisioner == provisioner)
+            .collect::<Vec<_>>();
+        served.sort_by_key(|class| !is_default(class));
+        Ok(served.first().map(|class| class.name_any()))
     }
 
     /// Lists pods in a namespace with container readiness and restart counts.

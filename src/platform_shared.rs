@@ -357,7 +357,7 @@ fn postgres_role_secret_name(name: &str) -> String {
 
 /// Renders the single shared PostgreSQL: a CloudNativePG cluster with one managed role per
 /// consuming module, plus the stable `oasys-postgres` Service used by modules and projects.
-pub fn render_postgres_manifests(secrets: &PlatformSecrets) -> Result<String> {
+pub fn render_postgres_manifests(secrets: &PlatformSecrets, storage_class: &str) -> Result<String> {
     let mut docs = vec![
         basic_auth_secret(
             PLATFORM_NAMESPACE,
@@ -404,7 +404,7 @@ spec:
     name: oasys-postgres-superuser
   storage:
     size: 4Gi
-    storageClass: oasys-local-path
+    storageClass: {storage_class}
   postgresql:
     parameters:
       shared_buffers: 64MB
@@ -513,7 +513,7 @@ pub fn render_valkey_platform_acl(secrets: &PlatformSecrets) -> Result<String> {
 
 /// Renders the single shared Valkey (ACL file on the PVC so project `ACL SAVE` persists, while
 /// platform users are re-seeded on every start).
-pub fn render_valkey_manifests(secrets: &PlatformSecrets) -> Result<String> {
+pub fn render_valkey_manifests(secrets: &PlatformSecrets, storage_class: &str) -> Result<String> {
     let acl = render_valkey_platform_acl(secrets)?;
     Ok(format!(
         r#"apiVersion: v1
@@ -638,7 +638,7 @@ spec:
         name: data
       spec:
         accessModes: ["ReadWriteOnce"]
-        storageClassName: oasys-local-path
+        storageClassName: {storage_class}
         resources:
           requests:
             storage: 1Gi
@@ -698,7 +698,7 @@ pub fn render_zot_config() -> String {
 }
 
 /// Renders the single zot registry (shared by `oasys cache`, Shipwright builds and GitOps OCI sources).
-pub fn render_zot_manifests() -> String {
+pub fn render_zot_manifests(storage_class: &str) -> String {
     let config = render_zot_config();
     format!(
         r#"apiVersion: v1
@@ -729,7 +729,7 @@ metadata:
     oasys.dev/managed: "true"
 spec:
   accessModes: ["ReadWriteOnce"]
-  storageClassName: oasys-local-path
+  storageClassName: {storage_class}
   resources:
     requests:
       storage: 20Gi
@@ -977,8 +977,21 @@ mod tests {
     }
 
     #[test]
+    fn stateful_modules_use_the_cluster_storage_class() {
+        let postgres = render_postgres_manifests(&sample_secrets(), "oasys-apfs").unwrap();
+        let valkey = render_valkey_manifests(&sample_secrets(), "oasys-apfs").unwrap();
+        let zot = render_zot_manifests("oasys-apfs");
+        for yaml in [&postgres, &valkey, &zot] {
+            assert!(yaml.contains("oasys-apfs"));
+            assert!(!yaml.contains(crate::platform::LOCAL_PATH_STORAGE_CLASS));
+        }
+    }
+
+    #[test]
     fn single_postgres_cluster_declares_one_role_per_consumer() {
-        let yaml = render_postgres_manifests(&sample_secrets()).unwrap();
+        let yaml =
+            render_postgres_manifests(&sample_secrets(), crate::platform::LOCAL_PATH_STORAGE_CLASS)
+                .unwrap();
         let kinds = kinds(&yaml);
         assert_eq!(kinds.iter().filter(|k| *k == "Cluster").count(), 1);
         assert_eq!(kinds.iter().filter(|k| *k == "Service").count(), 1);
@@ -1010,7 +1023,9 @@ mod tests {
         assert!(acl.starts_with("user default off\n"));
         assert!(acl.contains("user argocd on >argocd-pw ~* +@all -@admin"));
         assert!(acl.contains("user oauth2_proxy on >oauth2_proxy-pw ~_oasys_auth*"));
-        let yaml = render_valkey_manifests(&sample_secrets()).unwrap();
+        let yaml =
+            render_valkey_manifests(&sample_secrets(), crate::platform::LOCAL_PATH_STORAGE_CLASS)
+                .unwrap();
         assert_eq!(
             kinds(&yaml),
             vec!["Secret", "ConfigMap", "StatefulSet", "Service"]
@@ -1021,7 +1036,7 @@ mod tests {
 
     #[test]
     fn zot_is_pinned_and_serves_cache_and_push() {
-        let yaml = render_zot_manifests();
+        let yaml = render_zot_manifests(crate::platform::LOCAL_PATH_STORAGE_CLASS);
         assert!(yaml.contains(ZOT_IMAGE));
         assert!(!yaml.contains(":latest"));
         let config: serde_json::Value = serde_json::from_str(&render_zot_config()).unwrap();
