@@ -234,6 +234,8 @@ public final class QemuMachine: Machine {
     public var guestOS: Oasys_Vmd_V1_GuestOs { .windows }
     public var hostPid: Int32? { running.withLock { $0.qemu?.processIdentifier } }
 
+    public func isAlive() async -> Bool { running.withLock { $0.qemu?.isRunning ?? false } }
+
     public func start() async throws {
         let interface = try await network.startInterface()
         let relay = try VmnetFrameRelay(socketPath: layout.networkSocket, interface: interface)

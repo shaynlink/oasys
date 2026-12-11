@@ -18,6 +18,7 @@ final class GuestFakeMachine: Machine {
     var hostPid: Int32? { nil }
     func start() async throws {}
     func stop(timeoutSeconds: UInt32) async throws {}
+    func isAlive() async -> Bool { true }
     func dialAgent() async throws -> any VirtualMachineAgent { throw VmdError.unsupported("factice") }
     func listen(_ port: UInt32) throws -> VsockListener { throw VmdError.unsupported("factice") }
     func attachedDisk(_ id: String) -> AttachedFilesystem? { nil }

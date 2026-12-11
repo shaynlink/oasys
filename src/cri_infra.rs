@@ -338,13 +338,15 @@ impl Infra {
     }
 
     /// Vrai si la VM d'infrastructure `id` tourne.
-    pub async fn running(&self, id: &str) -> Result<bool> {
-        Ok(self
+    /// `None` si la VM est inconnue d'oasys-vmd, sinon vrai si elle s'est arrêtée.
+    pub async fn stopped(&self, id: &str) -> Result<Option<bool>> {
+        let vms = self
             .vmd
             .list_vms(HashMap::from([(INFRA_LABEL.to_string(), id.to_string())]))
-            .await?
-            .iter()
-            .any(|info| info.state == proto::VmState::Running as i32))
+            .await?;
+        Ok(vms
+            .first()
+            .map(|info| info.state != proto::VmState::Running as i32))
     }
 
     /// Rootfs ext4 de l'image, partagé en lecture seule (disque d'outils).

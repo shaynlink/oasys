@@ -174,6 +174,14 @@ public final class MacOSMachine: Machine {
     public var guestOS: Oasys_Vmd_V1_GuestOs { .macos }
     public var hostPid: Int32? { pid.value }
 
+    public func isAlive() async -> Bool {
+        switch await box.state() {
+        case .starting, .running, .stopping, .pausing, .paused, .resuming, .saving, .restoring: true
+        case .stopped, .error: false
+        @unknown default: false
+        }
+    }
+
     public func start() async throws {
         let before = VirtualizationProcesses.list()
         try await VirtualizationProcesses.startLock.withLock { [box = self.box] in

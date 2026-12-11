@@ -83,6 +83,7 @@ public actor VmRegistry {
     }
 
     public func stop(_ id: String, timeoutSeconds: UInt32) async throws -> Oasys_Vmd_V1_VmInfo {
+        await refresh(id)
         var vm = try lookup(id)
         if vm.state == .running {
             try await vm.machine.stop(timeoutSeconds: timeoutSeconds)
@@ -109,20 +110,35 @@ public actor VmRegistry {
         return info
     }
 
-    public func list(selector: [String: String]) -> [Oasys_Vmd_V1_VmInfo] {
-        vms.values
+    public func list(selector: [String: String]) async -> [Oasys_Vmd_V1_VmInfo] {
+        for (id, vm) in vms where labelsMatch(vm.spec.labels, selector: selector) {
+            await refresh(id)
+        }
+        return vms.values
             .filter { labelsMatch($0.spec.labels, selector: selector) }
             .sorted { $0.spec.id < $1.spec.id }
             .map(\.info)
     }
 
     /// VM démarrée, requise par toutes les opérations sur les processus.
-    public func runningMachine(_ id: String) throws -> (machine: any Machine, spec: Oasys_Vmd_V1_VmSpec) {
+    public func runningMachine(_ id: String) async throws -> (machine: any Machine, spec: Oasys_Vmd_V1_VmSpec) {
+        await refresh(id)
         let vm = try lookup(id)
         guard vm.state == .running else {
             throw VmdError.failedPrecondition("vm \(id) n'est pas démarrée")
         }
         return (vm.machine, vm.spec)
+    }
+
+    /// Une VM « running » que l'hyperviseur a arrêtée passe à `stopped` : elle n'est plus
+    /// utilisable et doit être supprimée puis recréée.
+    private func refresh(_ id: String) async {
+        guard let vm = vms[id], vm.state == .running, !(await vm.machine.isAlive()) else { return }
+        // L'acteur est réentrant : l'état a pu changer pendant l'attente.
+        guard var current = vms[id], current.state == .running else { return }
+        current.state = .stopped
+        current.stoppedAt = Date()
+        vms[id] = current
     }
 
     /// Contraintes par OS invité (ADR-010 à 012) et affichage réservé (ADR-011).

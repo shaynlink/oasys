@@ -140,6 +140,13 @@ public final class ContainerizationMachine: Machine {
         }
     }
 
+    public func isAlive() async -> Bool {
+        switch instance.state {
+        case .starting, .running, .stopping: true
+        case .stopped, .unknown: false
+        }
+    }
+
     /// `VZVirtualMachine.stop` coupe l'alimentation : le noyau invité vide d'abord ses caches vers
     /// les disques (`sync`), sinon les écritures récentes sont perdues et l'ext4 s'abîme.
     public func stop(timeoutSeconds: UInt32) async throws {

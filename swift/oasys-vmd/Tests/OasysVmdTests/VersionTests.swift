@@ -11,10 +11,12 @@ import Testing
 final class FakeMachine: Machine {
     let started = Mutex(0)
     let stopped = Mutex(0)
+    let alive = Mutex(true)
     let hostStateDirectory = FileManager.default.temporaryDirectory
 
     func start() async throws { started.withLock { $0 += 1 } }
     func stop(timeoutSeconds: UInt32) async throws { stopped.withLock { $0 += 1 } }
+    func isAlive() async -> Bool { alive.withLock { $0 } }
     func dialAgent() async throws -> any VirtualMachineAgent {
         throw VmdError.failedPrecondition("pas d'agent dans les tests")
     }
@@ -90,6 +92,27 @@ func vmSpec(_ id: String, labels: [String: String] = [:]) -> Oasys_Vmd_V1_VmSpec
         _ = try await registry.create(vmSpec("idle"))
         await #expect(throws: VmdError.self) { try await registry.runningMachine("idle") }
         await #expect(throws: VmdError.notFound(kind: "vm", id: "ghost")) { try await registry.runningMachine("ghost") }
+    }
+}
+
+extension VmRegistryTests {
+    /// Une VM arrêtée par l'hyperviseur (hibernation de l'hôte…) n'est plus annoncée « running ».
+    @Test func vmStoppedByTheHypervisorIsReportedStopped() async throws {
+        let machine = FakeMachine()
+        struct Single: MachineFactory {
+            let machine: FakeMachine
+            func make(spec: Oasys_Vmd_V1_VmSpec) async throws -> any Machine { machine }
+        }
+        let registry = VmRegistry(factory: Single(machine: machine))
+        _ = try await registry.create(vmSpec("cp"))
+        _ = try await registry.start("cp")
+        machine.alive.withLock { $0 = false }
+
+        #expect(await registry.list(selector: [:]).map(\.state) == [.stopped])
+        await #expect(throws: VmdError.self) { try await registry.runningMachine("cp") }
+        _ = try await registry.delete("cp")
+        #expect(machine.stopped.withLock { $0 } == 0)
+        #expect(await registry.list(selector: [:]).isEmpty)
     }
 }
 

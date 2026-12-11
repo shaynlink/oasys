@@ -7,6 +7,9 @@ public protocol Machine: Sendable {
     /// Démarre la VM puis applique la configuration post-boot (réseau, disques outils, DNS).
     func start() async throws
     func stop(timeoutSeconds: UInt32) async throws
+    /// La VM tourne encore côté hyperviseur. Elle peut s'arrêter sans `stop` (arrêt de l'invité,
+    /// erreur VZ, hibernation de l'hôte) : le registre s'y fie plutôt qu'à son dernier état connu.
+    func isAlive() async -> Bool
     /// Client de l'agent `vminitd` de la VM (une connexion par appel, à fermer).
     func dialAgent() async throws -> any VirtualMachineAgent
     /// Écoute un port vsock côté hôte (la VM s'y connecte).

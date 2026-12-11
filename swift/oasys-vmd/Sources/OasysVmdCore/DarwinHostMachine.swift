@@ -104,6 +104,8 @@ public final class DarwinHostMachine: Machine {
     public var guestOS: Oasys_Vmd_V1_GuestOs { .darwin }
     public var hostPid: Int32? { agent.withLock { $0?.processIdentifier } }
 
+    public func isAlive() async -> Bool { agent.withLock { $0?.isRunning ?? false } }
+
     public func start() async throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: agentBinary)

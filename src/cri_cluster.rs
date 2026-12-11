@@ -499,23 +499,35 @@ const SUPERVISE_INTERVAL: Duration = Duration::from_secs(15);
 /// Attente avant un nouvel essai quand le démarrage échoue (registre pas encore prêt…).
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 
-/// Démons vivants et VM d'infrastructure en marche.
-async fn healthy(layout: &CriLayout, registry: &str) -> bool {
+/// État du cluster vu par la supervision.
+enum Health {
+    Healthy,
+    /// Démon ou VM absent : `up` complète ce qui manque.
+    Incomplete,
+    /// Une VM d'infrastructure s'est arrêtée sous des démons vivants (hibernation du Mac, arrêt
+    /// de l'invité) : les pod-vms sont tombées avec elle, tout le cluster redémarre.
+    VmLost,
+}
+
+async fn health(layout: &CriLayout, registry: &str) -> Health {
     if DAEMONS
         .iter()
         .any(|daemon| daemon_pid(layout, daemon).is_none())
     {
-        return false;
+        return Health::Incomplete;
     }
     let Ok(infra) = Infra::open(layout, registry).await else {
-        return false;
+        return Health::Incomplete;
     };
     for vm in [CONTROL_PLANE_VM, NODE_VM] {
-        if !infra.running(vm).await.unwrap_or(false) {
-            return false;
+        match infra.stopped(vm).await {
+            Ok(None) => return Health::Incomplete,
+            Ok(Some(true)) => return Health::VmLost,
+            Ok(Some(false)) => {}
+            Err(_) => return Health::Incomplete,
         }
     }
-    true
+    Health::Healthy
 }
 
 /// `oasys cri run` : mode supervisé, lancé par launchd (`oasys service install`). Démarre le
@@ -542,10 +554,18 @@ pub fn run(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
     let mut next_check = Instant::now();
     while !stop.load(Ordering::SeqCst) {
         if Instant::now() >= next_check {
-            let delay = if rt.block_on(healthy(&layout, &options.registry)) {
+            let health = rt.block_on(health(&layout, &options.registry));
+            let delay = if let Health::Healthy = health {
                 SUPERVISE_INTERVAL
             } else {
-                println!("cluster incomplet : démarrage");
+                if let Health::VmLost = health {
+                    println!("VM d'infrastructure arrêtée : redémarrage complet du cluster");
+                    if let Err(error) = down(paths, false) {
+                        eprintln!("arrêt incomplet : {error:#}");
+                    }
+                } else {
+                    println!("cluster incomplet : démarrage");
+                }
                 match up(paths, options) {
                     Ok(()) => SUPERVISE_INTERVAL,
                     Err(error) => {

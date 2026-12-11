@@ -69,6 +69,10 @@ Pannes courantes :
 ## Infra permanente (launchd)
 Registre, cluster et gateway tournent en agents launchd de ta session : relancés s'ils tombent,
 redémarrés à l'ouverture de session. Avec FileVault, rien ne tourne avant le déverrouillage.
+Une hibernation du Mac (batterie vide) arrête les VM : oasys-vmd les voit arrêtées et
+`oasys cri run` redémarre tout le cluster (journal : « VM d'infrastructure arrêtée »). Les pods
+de Job (`restartPolicy: Never`) dont la VM a disparu restent bloqués : les supprimer, le Job les
+recrée.
 
 1. Mac toujours éveillé, relancé après une coupure de courant :
    ```bash
