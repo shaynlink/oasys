@@ -28,6 +28,12 @@ public enum RootfsBuilder {
         guard request.outputPath.hasPrefix("/") else {
             throw VmdError.invalidArgument("BuildRootfs : output_path doit être absolu")
         }
+        for directory in request.directories {
+            let components = directory.split(separator: "/")
+            guard directory.hasPrefix("/"), !components.isEmpty, !components.contains(".."), !components.contains(".") else {
+                throw VmdError.invalidArgument("BuildRootfs : dossier invalide \(directory)")
+            }
+        }
         let output = URL(fileURLWithPath: request.outputPath)
         if let size = try? FileManager.default.attributesOfItem(atPath: output.path)[.size] as? UInt64 {
             return .with {
@@ -50,6 +56,10 @@ public enum RootfsBuilder {
             let formatter = try EXT4.Formatter(FilePath(temporary.path), minDiskSize: capacity)
             for (url, filter) in layers {
                 try await formatter.unpack(source: url, format: .paxRestricted, compression: filter)
+            }
+            for directory in request.directories {
+                // 0777 comme un emptyDir Kubernetes : tout utilisateur du pod peut y écrire.
+                try formatter.create(path: FilePath(directory), mode: EXT4.Inode.Mode(.S_IFDIR, 0o777))
             }
             try formatter.close()
             _ = try FileManager.default.replaceItemAt(output, withItemAt: temporary)

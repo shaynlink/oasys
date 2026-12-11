@@ -1,5 +1,5 @@
 use crate::error::Result;
-use crate::plan::{PlannedContainer, plan_from_pod};
+use crate::plan::{PlannedContainer, empty_dirs_from_pod, plan_from_pod};
 use base64::Engine;
 use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::{Api, Client};
@@ -9,6 +9,8 @@ use oasys_image::RegistryAuth;
 pub struct PodInfo {
     pub planned: Vec<PlannedContainer>,
     pub auths: Vec<(String, RegistryAuth)>,
+    /// Dossiers des emptyDir dans le disque scratch.
+    pub empty_dirs: Vec<String>,
 }
 
 /// Normalise une clé de `.dockerconfigjson` (`https://index.docker.io/v1/` → `docker.io`).
@@ -98,6 +100,7 @@ pub async fn fetch_pod(
     Ok(Some(PodInfo {
         planned: plan_from_pod(&pod),
         auths,
+        empty_dirs: empty_dirs_from_pod(&pod),
     }))
 }
 

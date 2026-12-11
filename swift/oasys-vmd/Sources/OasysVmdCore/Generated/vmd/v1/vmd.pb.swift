@@ -653,6 +653,10 @@ public nonisolated struct Oasys_Vmd_V1_BuildRootfsRequest: Sendable {
 
   public var capacityBytes: UInt64 = 0
 
+  /// Dossiers vides créés en mode 0777, chemins absolus dans le disque (emptyDir du disque
+  /// scratch : vminitd crée ses dossiers en 0755, sans chmod possible).
+  public var directories: [String] = []
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -2170,7 +2174,7 @@ nonisolated extension Oasys_Vmd_V1_Layer: SwiftProtobuf.Message, SwiftProtobuf._
 
 nonisolated extension Oasys_Vmd_V1_BuildRootfsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".BuildRootfsRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}layers\0\u{3}output_path\0\u{3}capacity_bytes\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}layers\0\u{3}output_path\0\u{3}capacity_bytes\0\u{1}directories\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2181,6 +2185,7 @@ nonisolated extension Oasys_Vmd_V1_BuildRootfsRequest: SwiftProtobuf.Message, Sw
       case 1: try { try decoder.decodeRepeatedMessageField(value: &self.layers) }()
       case 2: try { try decoder.decodeSingularStringField(value: &self.outputPath) }()
       case 3: try { try decoder.decodeSingularUInt64Field(value: &self.capacityBytes) }()
+      case 4: try { try decoder.decodeRepeatedStringField(value: &self.directories) }()
       default: break
       }
     }
@@ -2196,6 +2201,9 @@ nonisolated extension Oasys_Vmd_V1_BuildRootfsRequest: SwiftProtobuf.Message, Sw
     if self.capacityBytes != 0 {
       try visitor.visitSingularUInt64Field(value: self.capacityBytes, fieldNumber: 3)
     }
+    if !self.directories.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.directories, fieldNumber: 4)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -2203,6 +2211,7 @@ nonisolated extension Oasys_Vmd_V1_BuildRootfsRequest: SwiftProtobuf.Message, Sw
     if lhs.layers != rhs.layers {return false}
     if lhs.outputPath != rhs.outputPath {return false}
     if lhs.capacityBytes != rhs.capacityBytes {return false}
+    if lhs.directories != rhs.directories {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

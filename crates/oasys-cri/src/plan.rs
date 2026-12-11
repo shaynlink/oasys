@@ -196,6 +196,22 @@ pub struct PodVm<'a> {
     pub rosetta: bool,
 }
 
+/// Chemin d'un emptyDir dans le disque scratch, `None` si le nom n'est pas un simple segment.
+pub fn scratch_dir(name: &str) -> Option<String> {
+    let valid = !name.is_empty() && !name.contains('/') && name != "." && name != "..";
+    valid.then(|| format!("/empty-dir/{name}"))
+}
+
+/// Dossiers des emptyDir du Pod, créés en 0777 au formatage du disque scratch (ADR-009).
+pub fn empty_dirs_from_pod(pod: &Pod) -> Vec<String> {
+    pod.spec
+        .iter()
+        .flat_map(|spec| spec.volumes.iter().flatten())
+        .filter(|volume| volume.empty_dir.is_some())
+        .filter_map(|volume| scratch_dir(&volume.name))
+        .collect()
+}
+
 /// Capacité du disque scratch : annotation `oasys.dev/scratch-size` (quantité), sinon 20 GiB.
 pub fn scratch_capacity(config: &cri::PodSandboxConfig) -> u64 {
     config
@@ -368,6 +384,28 @@ mod tests {
             }
         }))
         .expect("pod")
+    }
+
+    #[test]
+    fn empty_dirs_of_the_pod_are_prepared_on_the_scratch_disk() {
+        let db: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "db", "namespace": "default", "uid": "u2"},
+            "spec": {
+                "containers": [{"name": "pg", "image": "postgres"}],
+                "volumes": [
+                    {"name": "scratch-data", "emptyDir": {}},
+                    {"name": "shm", "emptyDir": {"medium": "Memory"}},
+                    {"name": "cfg", "configMap": {"name": "c"}}
+                ]
+            }
+        }))
+        .expect("pod");
+        assert_eq!(
+            empty_dirs_from_pod(&db),
+            ["/empty-dir/scratch-data", "/empty-dir/shm"]
+        );
+        assert!(empty_dirs_from_pod(&pod()).is_empty());
+        assert_eq!(scratch_dir(".."), None);
     }
 
     #[test]

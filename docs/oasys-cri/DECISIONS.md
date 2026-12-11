@@ -139,7 +139,10 @@ Unix et les verrous `flock` y sont refusés ou lents.
 - Chaque pod-VM Linux reçoit un disque ext4 creux `oasys-scratch`, créé par `BuildRootfs` sans
   couche et monté sur `/run/oasys/scratch` avant le premier conteneur.
 - `container_mounts` réécrit `…/volumes/kubernetes.io~empty-dir/<nom>` en
-  `/run/oasys/scratch/empty-dir/<nom>` ; vmd crée la source à la demande (`ensure_source`).
+  `/run/oasys/scratch/empty-dir/<nom>`. Les emptyDir du Pod (lu dans l'API) sont créés en 0777,
+  comme dans Kubernetes, au formatage du disque (`BuildRootfs.directories`) : le `mkdir` de
+  vminitd ignore le mode demandé (0755) et un conteneur non root n'y écrirait pas. Sans le Pod,
+  vmd crée la source à la demande (`ensure_source`, 0755).
 - Taille : annotation de pod `oasys.dev/scratch-size` (quantité Kubernetes), 20 Gio par défaut.
   Écart au plan initial (somme des `ephemeral-storage`) : le kubelet ne transmet pas ces
   limites au CRI, et le fichier étant creux, seule l'écriture réelle consomme le disque hôte.

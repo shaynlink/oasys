@@ -235,6 +235,7 @@ impl Ext4Builder for VmdBuilder {
                 .collect(),
             output_path: output.display().to_string(),
             capacity_bytes,
+            directories: vec![],
         };
         self.0
             .build_rootfs(request)
@@ -506,6 +507,7 @@ impl Infra {
                     layers: vec![],
                     output_path: path.display().to_string(),
                     capacity_bytes: data.capacity_bytes,
+                    directories: vec![],
                 })
                 .await?;
         }

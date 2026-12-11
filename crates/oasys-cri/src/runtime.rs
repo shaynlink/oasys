@@ -57,6 +57,7 @@ impl Ext4Builder for VmdExt4Builder {
                 .collect(),
             output_path: output.display().to_string(),
             capacity_bytes,
+            directories: vec![],
         };
         self.vmd
             .build_rootfs(request)
@@ -176,6 +177,7 @@ impl Runtime {
         &self,
         sandbox_id: &str,
         config: &cri::PodSandboxConfig,
+        directories: &[String],
     ) -> Result<String> {
         let path = self.images.sandbox_dir(sandbox_id).join("scratch.ext4");
         let response = self
@@ -184,20 +186,23 @@ impl Runtime {
                 layers: vec![],
                 output_path: path.display().to_string(),
                 capacity_bytes: scratch_capacity(config),
+                directories: directories.to_vec(),
             })
             .await?;
         Ok(response.output_path)
     }
 
     /// Crée et démarre la pod-vm avec tous les disques déjà préparés (puis l'agent eBPF demandé).
+    /// `empty_dirs` : dossiers des emptyDir à créer sur le disque scratch.
     pub(crate) async fn boot_vm(
         &self,
         record: &mut SandboxRecord,
         config: &cri::PodSandboxConfig,
         planned: &[PlannedContainer],
+        empty_dirs: &[String],
     ) -> Result<()> {
         let (cpus, memory_mib) = vm_size(config, planned);
-        let scratch = self.prepare_scratch(&record.id, config).await?;
+        let scratch = self.prepare_scratch(&record.id, config, empty_dirs).await?;
         let ip = record.ip.parse().map_err(|_| {
             CriError::FailedPrecondition(format!("IP de sandbox invalide: {}", record.ip))
         })?;
@@ -385,9 +390,9 @@ impl Runtime {
             }
             None => None,
         };
-        let (planned, auths) = match info {
-            Some(info) => (info.planned, info.auths),
-            None => (plan_from_annotation(&config.annotations), vec![]),
+        let (planned, auths, empty_dirs) = match info {
+            Some(info) => (info.planned, info.auths, info.empty_dirs),
+            None => (plan_from_annotation(&config.annotations), vec![], vec![]),
         };
         validate_plan(guest, &planned)?;
         let mut record = SandboxRecord {
@@ -436,7 +441,8 @@ impl Runtime {
             record.rosetta |= image.needs_rosetta();
         }
         if !planned.is_empty() {
-            self.boot_vm(&mut record, config, &planned).await?;
+            self.boot_vm(&mut record, config, &planned, &empty_dirs)
+                .await?;
         }
         self.state.put_sandbox(&record)?;
         tracing::info!(sandbox = %id, pod = %format!("{}/{}", record.namespace, record.name), booted = record.booted, "sandbox prêt");

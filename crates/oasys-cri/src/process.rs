@@ -104,8 +104,17 @@ fn scratch_source(host_path: &str) -> Option<String> {
         .strip_prefix(GUEST_KUBELET_ROOT)?
         .strip_prefix("/pods/")?;
     let (_, name) = rest.split_once(EMPTY_DIR_SEGMENT)?;
-    let valid = !name.is_empty() && !name.contains('/') && name != "." && name != "..";
-    valid.then(|| format!("{GUEST_SCRATCH}/empty-dir/{name}"))
+    crate::plan::scratch_dir(name).map(|dir| format!("{GUEST_SCRATCH}{dir}"))
+}
+
+/// Dossiers du disque scratch que ces montages utilisent (repli sans le Pod de l'API).
+pub fn scratch_directories(mounts: &[proto::ProcessMount]) -> Vec<String> {
+    mounts
+        .iter()
+        .filter(|mount| mount.ensure_source)
+        .filter_map(|mount| mount.source.strip_prefix(GUEST_SCRATCH))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Valide et traduit les montages kubelet (I3) : seuls les chemins partagés sont acceptés,
@@ -393,6 +402,29 @@ mod tests {
             None
         );
         assert_eq!(scratch_source("/etc/kubernetes.io~empty-dir/x"), None);
+    }
+
+    #[test]
+    fn scratch_directories_come_from_empty_dir_mounts() {
+        let config = crate::config::tests::config();
+        let mounts = container_mounts(
+            &config,
+            &[
+                cri::Mount {
+                    host_path: "/var/lib/kubelet/pods/uid/volumes/kubernetes.io~empty-dir/run"
+                        .into(),
+                    container_path: "/run".into(),
+                    ..Default::default()
+                },
+                cri::Mount {
+                    host_path: "/var/lib/kubelet/pods/uid/etc-hosts".into(),
+                    container_path: "/etc/hosts".into(),
+                    ..Default::default()
+                },
+            ],
+        )
+        .expect("mounts");
+        assert_eq!(scratch_directories(&mounts), ["/empty-dir/run"]);
     }
 
     #[test]

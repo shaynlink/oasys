@@ -224,6 +224,9 @@ message BuildRootfsRequest {
   repeated Layer layers = 1;
   string output_path = 2;
   uint64 capacity_bytes = 3;
+  // Dossiers vides créés en mode 0777, chemins absolus dans le disque (emptyDir du disque
+  // scratch : vminitd crée ses dossiers en 0755, sans chmod possible).
+  repeated string directories = 4;
 }
 
 message BuildRootfsResponse {

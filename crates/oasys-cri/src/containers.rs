@@ -224,7 +224,8 @@ impl Runtime {
                     .planned_images
                     .insert(name.clone(), image.id.clone());
                 sandbox.rosetta = image.needs_rosetta();
-                self.boot_vm(&mut sandbox, &sandbox_config, &[planned])
+                let empty_dirs = crate::process::scratch_directories(&mounts);
+                self.boot_vm(&mut sandbox, &sandbox_config, &[planned], &empty_dirs)
                     .await
             } else {
                 self.boot_foreign(&mut sandbox, &sandbox_config, &planned, &image)

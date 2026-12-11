@@ -49,6 +49,7 @@ let package = Package(
             name: "OasysVmdTests",
             dependencies: [
                 "OasysVmdCore",
+                .product(name: "ContainerizationEXT4", package: "containerization"),
                 .product(name: "X509", package: "swift-certificates"),
                 .product(name: "SwiftASN1", package: "swift-asn1"),
             ]
