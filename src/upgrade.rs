@@ -384,8 +384,12 @@ fn apply(paths: &OasysPaths, layout: &Layout) -> Result<()> {
     run(Command::new(&oasys).args(["service", "reload"]))?;
     println!("modules plateforme : réapplication (attend le cluster)");
     let ready = crate::cri_cluster::wait_ready(paths, std::time::Duration::from_secs(600));
+    // Les modules sont ceux du cluster oasys cri, pas ceux du contexte kubectl courant.
+    let kubeconfig = crate::cri_infra::CriLayout::new(paths).kubeconfig();
     match ready {
-        Ok(()) => run(Command::new(&oasys).args(["platform", "upgrade"])),
+        Ok(()) => run(Command::new(&oasys)
+            .args(["platform", "upgrade"])
+            .env("KUBECONFIG", kubeconfig)),
         Err(error) => {
             eprintln!("cluster pas prêt ({error:#}) : relancer `oasys platform upgrade` plus tard");
             Ok(())
