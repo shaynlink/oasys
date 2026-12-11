@@ -70,6 +70,10 @@ async fn kube_client(path: &Path, context: &str) -> Result<kube::Client> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // oci-client (oasys-image) active rustls avec aws-lc-rs et kube avec ring : face à deux
+    // fournisseurs, rustls n'en choisit aucun et panique. ring, celui du reste d'Oasys, est
+    // installé explicitement ; l'erreur signale seulement un fournisseur déjà installé.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),

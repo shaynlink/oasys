@@ -9,6 +9,8 @@ public enum VmdError: Error, Equatable, CustomStringConvertible {
     case backend(String)
     /// Combinaison OS invité / fonction non prise en charge, ou fonction réservée (affichage).
     case unsupported(String)
+    /// Opération invitée bornée dans le temps et non terminée (ex. `sync` avant arrêt).
+    case deadlineExceeded(String)
 
     public var description: String {
         switch self {
@@ -18,6 +20,7 @@ public enum VmdError: Error, Equatable, CustomStringConvertible {
         case .failedPrecondition(let message): message
         case .backend(let message): "erreur Containerization: \(message)"
         case .unsupported(let message): "non pris en charge : \(message)"
+        case .deadlineExceeded(let message): "délai dépassé : \(message)"
         }
     }
 
@@ -29,6 +32,7 @@ public enum VmdError: Error, Equatable, CustomStringConvertible {
         case .failedPrecondition: RPCError(code: .failedPrecondition, message: description)
         case .backend: RPCError(code: .internalError, message: description)
         case .unsupported: RPCError(code: .unimplemented, message: description)
+        case .deadlineExceeded: RPCError(code: .deadlineExceeded, message: description)
         }
     }
 

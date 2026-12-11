@@ -2,8 +2,8 @@
 //! Ordre de démarrage : oasys-vmd → VM control plane → manifestes → oasys-cri + oasys-csi → VM nœud.
 
 use crate::cri_infra::{
-    CriLayout, DAEMONS, Infra, InfraProcess, InfraVm, daemon_pid, find_binary, host_resources,
-    start_daemon, stop_daemon,
+    CriLayout, DAEMONS, DataDisk, Infra, InfraProcess, InfraVm, daemon_pid, find_binary,
+    host_resources, start_daemon, stop_daemon,
 };
 use crate::cri_pki::{ClusterIdentity, copy_pki_files, ensure_pki, kubeconfig};
 use crate::kube_client::OasysKubeClient;
@@ -69,6 +69,9 @@ fn network() -> Result<Network> {
         node: infra.node,
     })
 }
+
+/// Taille (creuse) du disque de la base kine du control plane.
+const KINE_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
@@ -154,11 +157,19 @@ fn control_plane_vm(layout: &CriLayout, net: &Network, options: &UpOptions) -> I
         gateway: net.gateway,
         shares: vec![(layout.dir("cp"), "/var/lib/oasys/cp".into(), true)],
         relays: vec![],
+        // Base kine (SQLite) hors du clone de l'image : l'état du cluster survit aux mises à jour.
+        data_disks: vec![DataDisk {
+            id: "kine".into(),
+            capacity_bytes: KINE_DISK_BYTES,
+        }],
         process: InfraProcess {
             args: vec!["/usr/local/bin/cp-start.sh".into()],
             env,
-            mounts: vec![("/var/lib/oasys/cp".into(), "/var/lib/oasys/cp".into(), true)],
-            capabilities: vec![],
+            mounts: vec![
+                ("/var/lib/oasys/cp".into(), "/var/lib/oasys/cp".into(), true),
+                (DataDisk::guest_path("kine"), "/var/lib/kine".into(), false),
+            ],
+            privileged: false,
         },
     }
 }
@@ -203,6 +214,7 @@ fn node_vm(layout: &CriLayout, net: &Network, options: &UpOptions) -> Result<Inf
                 "/run/oasys/plugins_registry/oasys.dev-reg.sock".into(),
             ),
         ],
+        data_disks: vec![],
         process: InfraProcess {
             args: vec!["/usr/local/bin/start-kubelet.sh".into()],
             env: vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()],
@@ -227,17 +239,21 @@ fn node_vm(layout: &CriLayout, net: &Network, options: &UpOptions) -> Result<Inf
                     "/var/lib/kubelet/plugins/oasys.dev",
                     false,
                 ),
+                // Sockets du kubelet : virtiofs ne porte pas de socket Unix.
+                bind(
+                    "/run/oasys/pod-resources",
+                    "/var/lib/kubelet/pod-resources",
+                    false,
+                ),
+                bind(
+                    "/run/oasys/device-plugins",
+                    "/var/lib/kubelet/device-plugins",
+                    false,
+                ),
             ],
-            capabilities: [
-                "SYS_ADMIN",
-                "NET_ADMIN",
-                "SYS_RESOURCE",
-                "DAC_READ_SEARCH",
-                "SYS_PTRACE",
-            ]
-            .iter()
-            .map(|c| c.to_string())
-            .collect(),
+            // Le kubelet gère le nœud : sysctl (/proc/sys), cgroups, montages de volumes. La VM
+            // du nœud est sa frontière d'isolation (ADR-008).
+            privileged: true,
         },
     })
 }

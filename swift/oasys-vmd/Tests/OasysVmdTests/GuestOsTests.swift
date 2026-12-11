@@ -207,4 +207,19 @@ struct GuestFakeFactory: MachineFactory {
         #expect(FileManager.default.fileExists(atPath: output.appendingPathComponent("ca.crt").path))
         #expect(throws: VmdError.self) { try pki.issueAgent(address: "runner.local", into: root) }
     }
+
+    @Test func dataDisksSkipResolvConf() {
+        #expect(GuestPaths.isDataDisk(containerID: GuestPaths.scratchID))
+        #expect(GuestPaths.isDataDisk(containerID: "oasys-data-kine"))
+        #expect(!GuestPaths.isDataDisk(containerID: "main"))
+    }
+
+    @Test func boundedOperationsTimeOut() async throws {
+        try await ContainerizationMachine.bounded(seconds: 1) {}
+        await #expect(throws: VmdError.deadlineExceeded("1 s")) {
+            try await ContainerizationMachine.bounded(seconds: 1) {
+                try await Task.sleep(for: .seconds(30))
+            }
+        }
+    }
 }

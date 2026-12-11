@@ -62,6 +62,7 @@ thiserror.workspace = true
 time = "0.3"
 tokio.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 x509-parser = "0.16"
 
 [dev-dependencies]

@@ -154,7 +154,9 @@ async fn exec_handler(
     Path(token): Path<String>,
     request: Request,
 ) -> Response {
+    tracing::debug!(method = %request.method(), upgrade = ?upgrade_kind(&request), "requête exec");
     let Some(StreamRequest::Exec(exec)) = runtime.sessions.take(&token) else {
+        tracing::warn!(method = %request.method(), upgrade = ?upgrade_kind(&request), "exec : jeton inconnu ou expiré");
         return (StatusCode::NOT_FOUND, "jeton inconnu ou expiré").into_response();
     };
     let spec = match runtime.exec_spec(&exec.container_id, exec.cmd.clone(), exec.tty) {

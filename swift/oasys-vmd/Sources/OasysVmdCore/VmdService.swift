@@ -98,7 +98,7 @@ public struct VmdService: Oasys_Vmd_V1_Vmd.SimpleServiceProtocol {
                     ContainerizationOCI.Mount(
                         type: disk.type, source: disk.source, destination: request.target,
                         options: readOnly ? ["ro"] : []))
-                if !spec.dnsServers.isEmpty, request.containerID != GuestPaths.scratchID {
+                if !spec.dnsServers.isEmpty, !GuestPaths.isDataDisk(containerID: request.containerID) {
                     try await agent.configureDNS(
                         config: DNS(nameservers: spec.dnsServers, searchDomains: spec.dnsSearch),
                         location: request.target)

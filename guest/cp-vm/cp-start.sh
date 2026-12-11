@@ -10,8 +10,10 @@ pki="$cp/pki"
 ip="$(cat "$cp/advertise-address")"
 endpoint="${KINE_ENDPOINT:-sqlite:///var/lib/kine/state.db?_journal=WAL&cache=shared}"
 
+# PID des processus du control plane : paramètres positionnels, sans découpage de mots.
+set --
 kine --endpoint "$endpoint" --listen-address 127.0.0.1:2379 &
-pids="$!"
+set -- "$@" "$!"
 
 kube-apiserver \
   --advertise-address="$ip" \
@@ -25,6 +27,7 @@ kube-apiserver \
   --kubelet-client-certificate="$pki/apiserver-kubelet-client.crt" \
   --kubelet-client-key="$pki/apiserver-kubelet-client.key" \
   --kubelet-certificate-authority="$pki/ca.crt" \
+  --kubelet-preferred-address-types=InternalIP \
   --service-account-issuer=https://kubernetes.default.svc.cluster.local \
   --service-account-key-file="$pki/sa.pub" \
   --service-account-signing-key-file="$pki/sa.key" \
@@ -33,7 +36,21 @@ kube-apiserver \
   --allow-privileged=false \
   --enable-aggregator-routing=true \
   --profiling=false &
-pids="$pids $!"
+set -- "$@" "$!"
+
+# Arrête tout le control plane dès qu'un de ses processus s'est terminé.
+check_alive() {
+  for pid in "$@"; do
+    kill -0 "$pid" 2>/dev/null || { echo "processus $pid du control plane arrêté" >&2; kill "$@" 2>/dev/null; exit 1; }
+  done
+}
+
+# Le controller-manager et le scheduler quittent si leurs rôles RBAC n'existent pas encore :
+# ils attendent que l'apiserver soit prêt (rôles d'amorçage compris).
+until curl -fsS --cacert "$pki/ca.crt" "https://$ip:6443/readyz" >/dev/null 2>&1; do
+  check_alive "$@"
+  sleep 1
+done
 
 kube-controller-manager \
   --kubeconfig="$cp/controller-manager.kubeconfig" \
@@ -46,7 +63,7 @@ kube-controller-manager \
   --use-service-account-credentials=true \
   --bind-address=127.0.0.1 \
   --leader-elect=false &
-pids="$pids $!"
+set -- "$@" "$!"
 
 kube-scheduler \
   --kubeconfig="$cp/scheduler.kubeconfig" \
@@ -54,12 +71,10 @@ kube-scheduler \
   --authorization-kubeconfig="$cp/scheduler.kubeconfig" \
   --bind-address=127.0.0.1 \
   --leader-elect=false &
-pids="$pids $!"
+set -- "$@" "$!"
 
-trap 'kill $pids 2>/dev/null; exit 0' TERM INT
+trap 'kill "$@" 2>/dev/null; exit 0' TERM INT
 while :; do
-  for pid in $pids; do
-    kill -0 "$pid" 2>/dev/null || { echo "processus $pid du control plane arrêté" >&2; kill $pids 2>/dev/null; exit 1; }
-  done
+  check_alive "$@"
   sleep 5
 done

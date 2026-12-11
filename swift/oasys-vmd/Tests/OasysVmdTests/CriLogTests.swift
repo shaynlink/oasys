@@ -58,4 +58,16 @@ import Testing
         #expect(try String(contentsOfFile: path, encoding: .utf8).hasSuffix(" stderr F two\n"))
         try FileManager.default.removeItem(at: dir)
     }
+
+    @Test func nftFailureMessagesAreExtractedFromCriLog() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nftlog-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let log = dir.appendingPathComponent("nft.log")
+        #expect(NetworkConfigurator.criLogMessages(at: log) == "sortie indisponible")
+        var formatter = CriLogFormatter()
+        let lines = formatter.append(Data("Error: Operation not permitted\nrule 3 refused\n".utf8), stream: .stderr, at: date)
+        try lines.write(to: log)
+        #expect(NetworkConfigurator.criLogMessages(at: log) == "Error: Operation not permitted | rule 3 refused")
+        try FileManager.default.removeItem(at: dir)
+    }
 }

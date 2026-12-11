@@ -124,8 +124,10 @@ impl Runtime {
         let (bytes, inodes) = self.images.usage()?;
         let usage = cri::FilesystemUsage {
             timestamp: now_ns(),
+            // Le kubelet interroge ce point de montage dans la node-vm : le store d'images est
+            // sur le même volume APFS que le partage /var/lib/kubelet (image fs non dédié).
             fs_id: Some(cri::FilesystemIdentifier {
-                mountpoint: self.images.root().display().to_string(),
+                mountpoint: crate::config::GUEST_KUBELET_ROOT.into(),
             }),
             used_bytes: Some(cri::UInt64Value { value: bytes }),
             inodes_used: Some(cri::UInt64Value { value: inodes }),

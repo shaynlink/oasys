@@ -9,5 +9,6 @@
 | `/run/oasys/plugins_registry/oasys.dev-reg.sock` | vsock port `0x4f43` | `~/.oasys/cri/run/csi-registration.sock` |
 
 Le conteneur kubelet monte `/run/oasys` tel quel, puis `/run/oasys/plugins_registry` sur
-`/var/lib/kubelet/plugins_registry` et `/run/oasys/csi` sur `/var/lib/kubelet/plugins/oasys.dev`
-(sockets locaux à la VM, au-dessus du partage virtiofs).
+`/var/lib/kubelet/plugins_registry`, `/run/oasys/csi` sur `/var/lib/kubelet/plugins/oasys.dev`,
+`/run/oasys/pod-resources` et `/run/oasys/device-plugins` sur leurs dossiers du kubelet
+(sockets locaux à la VM, au-dessus du partage virtiofs qui ne porte pas de socket Unix).

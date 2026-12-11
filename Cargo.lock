@@ -3626,6 +3626,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "tracing-subscriber",
  "x509-parser",
 ]
 
@@ -3651,6 +3652,7 @@ dependencies = [
  "oasys-vmd-client",
  "prost",
  "rand 0.9.5",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
@@ -3699,6 +3701,7 @@ dependencies = [
  "libc",
  "oasys-cri-proto",
  "prost-types",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",

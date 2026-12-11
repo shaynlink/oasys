@@ -58,6 +58,18 @@ use stack::{
 use state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
 
 fn main() -> Result<()> {
+    // oci-client (oasys-image) active rustls avec aws-lc-rs et kube avec ring : face à deux
+    // fournisseurs, rustls n'en choisit aucun et panique. ring, celui du reste d'Oasys, est
+    // installé explicitement ; l'erreur signale seulement un fournisseur déjà installé.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Traces des bibliothèques (hyper, h2, tonic, kube) sur stderr, filtrées par RUST_LOG : la
+    // sortie normale de la CLI reste inchangée tant que RUST_LOG n'est pas positionné.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
     let start = std::time::Instant::now();
     let cli = Cli::parse();
     let cmd_tag = command_name(&cli.command);

@@ -12,6 +12,9 @@ use prost::Message;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Délai entre deux tentatives d'attente de sortie quand le transport vers oasys-vmd est coupé.
+const WAIT_RETRY_DELAY: Duration = Duration::from_secs(1);
+
 fn encode_process(spec: &proto::ProcessSpec) -> String {
     base64::engine::general_purpose::STANDARD.encode(spec.encode_to_vec())
 }
@@ -345,7 +348,21 @@ impl Runtime {
     pub(crate) fn watch_exit(self: &Arc<Self>, record: ContainerRecord) {
         let runtime = self.clone();
         tokio::spawn(async move {
-            let outcome = runtime.vmd.wait(process_ref(&record)).await;
+            // Une coupure du transport (redémarrage d'oasys-vmd ou d'oasys-cri) n'est pas une
+            // sortie : le processus tourne toujours dans la VM, l'attente reprend.
+            let outcome = loop {
+                match runtime.vmd.wait(process_ref(&record)).await {
+                    Err(error) if error.is_transport() => {
+                        match runtime.state.container(&record.id) {
+                            Ok(Some(c)) if c.state == ContainerState::Running => {}
+                            _ => return,
+                        }
+                        tracing::debug!(container = %record.id, %error, "attente de sortie interrompue, reprise");
+                        tokio::time::sleep(WAIT_RETRY_DELAY).await;
+                    }
+                    outcome => break outcome,
+                }
+            };
             let update = runtime.state.update_container(&record.id, |c| {
                 if c.state != ContainerState::Running {
                     return;

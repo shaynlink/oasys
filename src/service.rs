@@ -296,8 +296,7 @@ pub fn install(paths: &OasysPaths, options: &ServiceOptions) -> Result<()> {
             ),
         )
         .with_context(|| format!("écriture de {}", plist.display()))?;
-        let target = format!("{}/{}", domain(), agent.label());
-        launchctl(&["bootout", &target])?;
+        unload(agent)?;
         let loaded = launchctl(&["bootstrap", &domain(), &plist.display().to_string()])?;
         if !loaded.status.success() {
             bail!(
@@ -334,6 +333,22 @@ pub fn reload(paths: &OasysPaths) -> Result<()> {
     install(paths, &serde_json::from_str(&raw)?)
 }
 
+/// Décharge l'agent et attend la fin de son arrêt : `bootout` rend la main avant, et un
+/// `bootstrap` immédiat échoue alors (erreur 5).
+fn unload(agent: Agent) -> Result<()> {
+    let target = format!("{}/{}", domain(), agent.label());
+    launchctl(&["bootout", &target])?;
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs(u64::from(CLUSTER_EXIT_TIMEOUT_SECS) + 10);
+    while launchctl(&["print", &target])?.status.success() {
+        if std::time::Instant::now() > deadline {
+            bail!("{} ne s'est pas arrêté", agent.label());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Ok(())
+}
+
 /// Décharge les agents (le cluster s'arrête proprement) et supprime leurs fichiers.
 pub fn uninstall() -> Result<()> {
     for agent in Agent::ALL.iter().rev() {
@@ -341,7 +356,7 @@ pub fn uninstall() -> Result<()> {
         if !plist.is_file() {
             continue;
         }
-        launchctl(&["bootout", &format!("{}/{}", domain(), agent.label())])?;
+        unload(*agent)?;
         std::fs::remove_file(&plist)?;
         println!("✔ {} retiré", agent.label());
     }

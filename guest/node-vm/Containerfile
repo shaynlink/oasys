@@ -1,9 +1,12 @@
 # Nœud oasys-cri : kubelet seul. Le runtime (oasys-cri) tourne sur l'hôte, joint par
-# /run/oasys/cri.sock (relais vsock d'oasys-vmd).
-FROM docker.io/library/alpine:3.22
+# /run/oasys/cri.sock (relais vsock d'oasys-vmd). Base glibc : le kubelet officiel est lié
+# dynamiquement à la glibc (libresolv, libpthread), il ne démarre pas sur musl.
+FROM docker.io/library/debian:trixie-slim
 ARG K8S_VERSION=v1.36.7
 ARG CRICTL_VERSION=v1.36.0
-RUN apk add --no-cache ca-certificates curl util-linux iproute2 \
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl mount util-linux iproute2 \
+ && rm -rf /var/lib/apt/lists/* \
  && curl -fsSL -o /usr/local/bin/kubelet "https://dl.k8s.io/${K8S_VERSION}/bin/linux/arm64/kubelet" \
  && chmod 0755 /usr/local/bin/kubelet \
  && curl -fsSL "https://github.com/kubernetes-sigs/cri-tools/releases/download/${CRICTL_VERSION}/crictl-${CRICTL_VERSION}-linux-arm64.tar.gz" \

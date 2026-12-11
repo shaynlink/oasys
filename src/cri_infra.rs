@@ -244,7 +244,8 @@ pub struct InfraProcess {
     pub args: Vec<String>,
     pub env: Vec<String>,
     pub mounts: Vec<(String, String, bool)>,
-    pub capabilities: Vec<String>,
+    /// Profil privilégié dans la VM (toutes capabilities, /proc/sys et /sys en écriture).
+    pub privileged: bool,
 }
 
 /// VM d'infrastructure : une image, un disque persistant, un processus, des relais vsock.
@@ -260,7 +261,27 @@ pub struct InfraVm {
     pub shares: Vec<(PathBuf, String, bool)>,
     /// Relais (port vsock, socket hôte, socket invité).
     pub relays: Vec<(u32, PathBuf, String)>,
+    /// Disques de données persistants, indépendants de l'image (survivent aux mises à jour).
+    pub data_disks: Vec<DataDisk>,
     pub process: InfraProcess,
+}
+
+/// Disque ext4 de données d'une VM d'infrastructure, créé vide une seule fois.
+pub struct DataDisk {
+    /// Identifiant court : fichier `infra/data/<vm>-<id>.ext4`, monté sur `/run/oasys/data/<id>`.
+    pub id: String,
+    pub capacity_bytes: u64,
+}
+
+impl DataDisk {
+    /// Point de montage du disque dans la VM (source des montages du processus).
+    pub fn guest_path(id: &str) -> String {
+        format!("/run/oasys/data/{id}")
+    }
+
+    fn disk_id(&self) -> String {
+        format!("d-{}", self.id)
+    }
 }
 
 /// Accès à oasys-vmd et au store d'images des VM d'infrastructure (`~/.oasys/cri/infra`).
@@ -352,8 +373,28 @@ impl Infra {
         self.images
             .ensure_rootfs(&image, &VmdBuilder(self.vmd.clone()))
             .await?;
+        // Racine jetable, reclonée à chaque démarrage (comme celle d'un conteneur) : les données
+        // durables sont sur les disques de données, et une racine abîmée par un arrêt brutal
+        // ne survit pas au redémarrage.
+        let sandbox = self.images.sandbox_dir(&vm.id);
+        if sandbox.exists() {
+            remove_main_disks(&sandbox)?;
+        }
         let disk_name = format!("main-{}", &image.id["sha256:".len()..][..12]);
         let disk = self.images.clone_rootfs(&image, &vm.id, &disk_name)?;
+        let mut disks = vec![proto::Disk {
+            id: "c-main".into(),
+            host_path: disk.display().to_string(),
+            read_only: false,
+        }];
+        for data in &vm.data_disks {
+            let path = self.data_disk(&vm.id, data).await?;
+            disks.push(proto::Disk {
+                id: data.disk_id(),
+                host_path: path.display().to_string(),
+                read_only: false,
+            });
+        }
         let spec = proto::VmSpec {
             id: vm.id.clone(),
             cpus: vm.cpus,
@@ -379,11 +420,7 @@ impl Infra {
             vsock_ports: vm.relays.iter().map(|(port, _, _)| *port).collect(),
             labels: HashMap::from([(INFRA_LABEL.to_string(), vm.id.clone())]),
             rosetta: false,
-            disks: vec![proto::Disk {
-                id: "c-main".into(),
-                host_path: disk.display().to_string(),
-                read_only: false,
-            }],
+            disks,
             dns_servers: vec![vm.gateway.to_string()],
             dns_search: vec![],
             hostname: vm.id.clone(),
@@ -400,6 +437,16 @@ impl Infra {
                     port: *port,
                     host_unix_path: host.display().to_string(),
                     guest_unix_path: guest.clone(),
+                })
+                .await?;
+        }
+        for data in &vm.data_disks {
+            self.vmd
+                .mount_rootfs(proto::MountRootfsRequest {
+                    vm_id: vm.id.clone(),
+                    container_id: format!("oasys-data-{}", data.id),
+                    disk_id: data.disk_id(),
+                    target: DataDisk::guest_path(&data.id),
                 })
                 .await?;
         }
@@ -430,16 +477,34 @@ impl Infra {
                         source: source.clone(),
                         destination: destination.clone(),
                         read_only: *read_only,
-                        ensure_source: false,
+                        // Les sources locales à la VM (/run/oasys/…) n'existent pas au boot.
+                        ensure_source: true,
                     })
                     .collect(),
                 log_path: self.layout.log_file(&vm.id).display().to_string(),
                 hostname: vm.id.clone(),
-                add_capabilities: vm.process.capabilities.clone(),
+                privileged: vm.process.privileged,
                 ..Default::default()
             })
             .await?;
         Ok(true)
+    }
+
+    /// Disque de données `infra/data/<vm>-<id>.ext4`, créé vide (ext4 creux) au premier usage.
+    async fn data_disk(&self, vm_id: &str, data: &DataDisk) -> Result<PathBuf> {
+        let dir = self.layout.dir("infra").join("data");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{vm_id}-{}.ext4", data.id));
+        if !path.exists() {
+            self.vmd
+                .build_rootfs(proto::BuildRootfsRequest {
+                    layers: vec![],
+                    output_path: path.display().to_string(),
+                    capacity_bytes: data.capacity_bytes,
+                })
+                .await?;
+        }
+        Ok(path)
     }
 
     /// Arrête et supprime toutes les VM (pods et infrastructure).
@@ -456,9 +521,39 @@ impl Infra {
     }
 }
 
+/// Supprime les clones racine `main-*.ext4` (image courante comme images précédentes).
+fn remove_main_disks(dir: &std::path::Path) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if name.starts_with("main-") && name.ends_with(".ext4") {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_clones_are_removed_and_other_disks_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["main-aaa.ext4", "main-bbb.ext4", "scratch.ext4"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        remove_main_disks(dir.path()).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["scratch.ext4"]);
+    }
 
     #[test]
     fn layout_paths() {

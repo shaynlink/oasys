@@ -20,6 +20,13 @@ public enum GuestPaths {
     public static let sharesID = "oasys-shares"
 
     public static func disk(_ id: String) -> String { "\(disks)/\(id)" }
+    /// Préfixe des disques de données d'infrastructure montés par `MountRootfs` (base kine…).
+    public static let dataPrefix = "oasys-data-"
+
+    /// Disque sans système d'exploitation (scratch, données) : pas de resolv.conf à y écrire.
+    public static func isDataDisk(containerID: String) -> Bool {
+        containerID == scratchID || containerID.hasPrefix(dataPrefix)
+    }
 }
 
 /// Fabrique des VM réelles (Containerization + Virtualization.framework).
@@ -114,6 +121,10 @@ public final class ContainerizationMachine: Machine {
         pid.value = VirtualizationProcesses.list().subtracting(before).min()
         try await withAgent { agent in
             try await agent.standardSetup()
+            // La racine de la VM est l'initfs, en lecture seule ; les partages gardent pourtant
+            // les chemins du nœud (/var/lib/kubelet, /var/log/pods… : I3), d'où un /var en tmpfs.
+            try await agent.mount(
+                ContainerizationOCI.Mount(type: "tmpfs", source: "tmpfs", destination: "/var", options: ["mode=755"]))
             try await mountShares(agent)
             if let tools = instance.mounts[GuestPaths.toolsDiskID]?.first {
                 try await agent.mkdir(path: GuestPaths.tools, all: true, perms: 0o755)
@@ -129,8 +140,35 @@ public final class ContainerizationMachine: Machine {
         }
     }
 
+    /// `VZVirtualMachine.stop` coupe l'alimentation : le noyau invité vide d'abord ses caches vers
+    /// les disques (`sync`), sinon les écritures récentes sont perdues et l'ext4 s'abîme.
     public func stop(timeoutSeconds: UInt32) async throws {
+        do {
+            try await Self.bounded(seconds: max(timeoutSeconds, 1)) { [self] in
+                try await withAgent { try await $0.sync() }
+            }
+        } catch {
+            logger.warning("sync de \(spec.id) avant arrêt impossible : \(error)")
+        }
         try await instance.stop()
+    }
+
+    /// Exécute `body` en au plus `seconds` secondes (`VmdError.deadlineExceeded` au-delà).
+    static func bounded(seconds: UInt32, _ body: @escaping @Sendable () async throws -> Void) async throws {
+        try await withThrowingTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                try await body()
+                return true
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(Int(seconds)))
+                return false
+            }
+            defer { group.cancelAll() }
+            guard try await group.next() == true else {
+                throw VmdError.deadlineExceeded("\(seconds) s")
+            }
+        }
     }
 
     public func dialAgent() async throws -> any VirtualMachineAgent {
