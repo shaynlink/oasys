@@ -36,6 +36,7 @@ const KUBELET_CONFIG: &str = include_str!("../guest/node-vm/kubelet-config.yaml"
 const RUNTIME_CLASS: &str = include_str!("../guest/cp-vm/manifests/runtimeclass.yaml");
 const COREDNS: &str = include_str!("../guest/cp-vm/manifests/coredns.yaml");
 const STORAGE: &str = include_str!("../guest/cp-vm/manifests/storage.yaml");
+const NO_POD_RESIZE: &str = include_str!("../guest/cp-vm/manifests/no-pod-resize.yaml");
 /// Ports vsock des relais de la node-vm (CRI, CSI, enregistrement du plugin CSI).
 const RELAY_PORTS: [u32; 3] = [0x4f41, 0x4f42, 0x4f43];
 
@@ -404,7 +405,10 @@ pub fn up(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
             .with_context(|| format!("CRD de snapshots {url}"))?;
     }
     kube_admin.apply_yaml_str(STORAGE)?;
-    println!("✔ RuntimeClass oasys(-macos/-windows/-darwin), CoreDNS, StorageClass oasys-apfs");
+    kube_admin.apply_yaml_str(NO_POD_RESIZE)?;
+    println!(
+        "✔ RuntimeClass oasys(-macos/-windows/-darwin), CoreDNS, StorageClass oasys-apfs, refus de pods/resize"
+    );
 
     let cri_bin = find_binary(paths, "oasys-cri", options.cri_bin.as_deref())?;
     start_daemon(

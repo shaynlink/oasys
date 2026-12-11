@@ -1,0 +1,27 @@
+# Redimensionnement en place refusé : la mémoire d'une pod-vm est fixée à son démarrage
+# (ADR-003), oasys-cri ne sert donc pas UpdateContainerResources ; et le kubelet, avec
+# cgroupsPerQOS: false, panique dans doPodResizeAction. Recréer le pod à la place.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: oasys-no-pod-resize
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["pods/resize"]
+  validations:
+    - expression: "false"
+      reason: Forbidden
+      message: "redimensionnement en place non pris en charge par oasys cri (mémoire de la pod-vm fixée au démarrage) : recréer le pod avec ses nouvelles ressources"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: oasys-no-pod-resize
+spec:
+  policyName: oasys-no-pod-resize
+  validationActions: [Deny]
