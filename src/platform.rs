@@ -326,7 +326,8 @@ metadata:
     )
 }
 
-/// Namespaces referenced by manifests that Helm does not create itself.
+/// Namespaces referenced by manifests that Helm does not create itself. Helm creates its own
+/// namespace only when the chart installs: manifests applied before the chart need it earlier.
 fn manifest_namespaces(docs: &[ManifestDoc], helm_namespace: Option<&str>) -> BTreeSet<String> {
     let mut namespaces = BTreeSet::new();
     let mut declared = BTreeSet::new();
@@ -350,7 +351,7 @@ fn manifest_namespaces(docs: &[ManifestDoc], helm_namespace: Option<&str>) -> BT
                 .and_then(|m| m.get("namespace"))
                 .and_then(|n| n.as_str())
                 && ns != "kube-system"
-                && Some(ns) != helm_namespace
+                && (Some(ns) != helm_namespace || doc.phase == ApplyPhase::BeforeChart)
             {
                 namespaces.insert(ns.to_string());
             }
@@ -1090,6 +1091,22 @@ pub fn platform_status(cluster: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chart_namespace_is_created_for_manifests_applied_before_the_chart() {
+        let doc = |phase| ManifestDoc {
+            file: "05-provisioning.yaml",
+            yaml: "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  namespace: obs\n"
+                .into(),
+            sensitive: false,
+            phase,
+        };
+        assert_eq!(
+            manifest_namespaces(&[doc(ApplyPhase::BeforeChart)], Some("obs")),
+            BTreeSet::from(["obs".to_string()])
+        );
+        assert!(manifest_namespaces(&[doc(ApplyPhase::AfterChart)], Some("obs")).is_empty());
+    }
     use crate::platform_shared::{POSTGRES_CONSUMERS, VALKEY_CONSUMERS};
     use std::time::{SystemTime, UNIX_EPOCH};
 
