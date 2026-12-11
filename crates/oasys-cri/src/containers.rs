@@ -102,6 +102,7 @@ pub(crate) fn to_cri_status(record: &ContainerRecord) -> cri::ContainerStatus {
                 memory_limit_in_bytes: record.memory_limit_bytes,
                 cpu_quota: record.cpu_quota,
                 cpu_period: record.cpu_period,
+                cpu_shares: record.cpu_shares,
                 ..Default::default()
             }),
             ..Default::default()
@@ -305,6 +306,7 @@ impl Runtime {
             memory_limit_bytes: resources.memory_limit_in_bytes,
             cpu_quota: resources.cpu_quota,
             cpu_period: resources.cpu_period,
+            cpu_shares: resources.cpu_shares,
             process: encode_process(&process),
         };
         self.state.put_container(&record)?;

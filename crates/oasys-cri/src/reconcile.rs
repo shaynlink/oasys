@@ -120,6 +120,7 @@ mod tests {
             memory_limit_bytes: 0,
             cpu_quota: 0,
             cpu_period: 0,
+            cpu_shares: 0,
             process: String::new(),
         }
     }

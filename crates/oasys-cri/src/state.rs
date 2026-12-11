@@ -92,6 +92,11 @@ pub struct ContainerRecord {
     pub memory_limit_bytes: i64,
     pub cpu_quota: i64,
     pub cpu_period: i64,
+    /// Parts CPU demandées par le kubelet : il en déduit la requête CPU du conteneur. Sans elles,
+    /// il croit la requête changée et lance un redimensionnement, qui le fait paniquer avec
+    /// `cgroupsPerQOS: false`.
+    #[serde(default)]
+    pub cpu_shares: i64,
     /// Spécification de processus prête pour `Spawn` (encodée en protobuf, base64).
     pub process: String,
 }

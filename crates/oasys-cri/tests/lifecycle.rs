@@ -547,16 +547,30 @@ async fn kubelet_lifecycle_end_to_end() {
         host_path: "/var/lib/kubelet/pods/uid-web/etc-hosts".into(),
         ..Default::default()
     };
+    // Ressources telles que le kubelet les calcule (requête 250m → 256 parts, limite 500m).
+    let app_resources = cri::LinuxContainerResources {
+        memory_limit_in_bytes: 128 << 20,
+        cpu_quota: 50_000,
+        cpu_period: 100_000,
+        cpu_shares: 256,
+        ..Default::default()
+    };
     let container_id = h
         .client
         .create_container(cri::CreateContainerRequest {
             pod_sandbox_id: sandbox_id.clone(),
-            config: Some(container_config(
-                "app",
-                "busybox:1.37",
-                &["sleep", "3600"],
-                vec![kubelet_volume],
-            )),
+            config: Some(cri::ContainerConfig {
+                linux: Some(cri::LinuxContainerConfig {
+                    resources: Some(app_resources.clone()),
+                    ..Default::default()
+                }),
+                ..container_config(
+                    "app",
+                    "busybox:1.37",
+                    &["sleep", "3600"],
+                    vec![kubelet_volume],
+                )
+            }),
             sandbox_config: Some(config.clone()),
         })
         .await
@@ -581,6 +595,8 @@ async fn kubelet_lifecycle_end_to_end() {
         .status
         .expect("container");
     assert_eq!(running.state, cri::ContainerState::ContainerRunning as i32);
+    // Le kubelet compare ces valeurs au Pod : un écart déclenche un redimensionnement.
+    assert_eq!(running.resources.and_then(|r| r.linux), Some(app_resources));
     assert_eq!(
         running.log_path,
         "/var/log/pods/default_web_uid-web/app/0.log"
