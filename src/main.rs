@@ -848,6 +848,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             reference,
             repo,
             skip_guest,
+            codesign_identity,
             rollback: false,
         } => upgrade::upgrade(
             &paths,
@@ -855,6 +856,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 repository: repo,
                 reference,
                 skip_guest,
+                codesign_identity,
             },
         )?,
         Command::Vm {

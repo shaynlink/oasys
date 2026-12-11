@@ -6,6 +6,10 @@
 //!   remplacé atomiquement. `~/.oasys/releases/previous` désigne celle de `--rollback`.
 //! - Artefacts invités (noyau, initfs, images tools/cp-vm/node-vm) reconstruits seulement si
 //!   leurs sources ont changé (`~/.oasys/cri/guest/versions.json`).
+//! - Signature : ad hoc par défaut. Avec `--codesign-identity` (mémorisée dans
+//!   `~/.oasys/codesign-identity`), tous les binaires sont signés par cette identité : macOS
+//!   garde alors l'autorisation « Réseau local » d'une version à l'autre (une signature ad hoc
+//!   change à chaque compilation, et chaque version la redemande).
 //! - Ensuite : agents launchd rechargés (le cluster redémarre sur les nouveaux binaires, ce qui
 //!   relance tous les pods) puis modules plateforme réappliqués (`oasys platform upgrade`).
 
@@ -13,6 +17,7 @@ use crate::service::{self, Agent};
 use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -31,6 +36,8 @@ pub struct UpgradeOptions {
     pub reference: String,
     /// Ne reconstruit pas les artefacts invités.
     pub skip_guest: bool,
+    /// Identité de signature du trousseau, mémorisée pour les mises à jour suivantes.
+    pub codesign_identity: Option<String>,
 }
 
 struct Layout {
@@ -39,6 +46,7 @@ struct Layout {
     releases: PathBuf,
     bin: PathBuf,
     guest_versions: PathBuf,
+    codesign_identity: PathBuf,
 }
 
 impl Layout {
@@ -49,6 +57,7 @@ impl Layout {
             releases: paths.root.join("releases"),
             bin: paths.root.join("bin"),
             guest_versions: paths.root.join("cri/guest/versions.json"),
+            codesign_identity: paths.root.join("codesign-identity"),
         }
     }
 
@@ -151,8 +160,34 @@ fn checkout_source(layout: &Layout, options: &UpgradeOptions) -> Result<String> 
     Ok(commit)
 }
 
-fn release_id(commit: &str) -> &str {
-    &commit[..commit.len().min(12)]
+/// Version : commit abrégé, suivi de l'empreinte de l'identité de signature s'il y en a une
+/// (changer d'identité produit une nouvelle version, rechargée comme une mise à jour).
+fn release_id(commit: &str, identity: Option<&str>) -> String {
+    let short = &commit[..commit.len().min(12)];
+    match identity {
+        Some(identity) => {
+            let digest = hex::encode(sha2::Sha256::digest(identity.as_bytes()));
+            format!("{short}-{}", &digest[..8])
+        }
+        None => short.to_string(),
+    }
+}
+
+/// Identité donnée (alors mémorisée), sinon celle mémorisée par une mise à jour précédente.
+fn codesign_identity(layout: &Layout, requested: Option<&str>) -> Result<Option<String>> {
+    if let Some(identity) = requested {
+        let identity = identity.trim();
+        if identity.is_empty() {
+            bail!("--codesign-identity vide");
+        }
+        std::fs::write(&layout.codesign_identity, identity)?;
+        return Ok(Some(identity.to_string()));
+    }
+    match std::fs::read_to_string(&layout.codesign_identity) {
+        Ok(stored) => Ok(Some(stored.trim().to_string()).filter(|s| !s.is_empty())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn release_complete(bin: &Path) -> bool {
@@ -162,7 +197,7 @@ fn release_complete(bin: &Path) -> bool {
         .all(|name| bin.join(name).is_file())
 }
 
-fn build_release(layout: &Layout, id: &str) -> Result<PathBuf> {
+fn build_release(layout: &Layout, id: &str, identity: Option<&str>) -> Result<PathBuf> {
     let release = layout.release(id);
     if release_complete(&release.join("bin")) {
         println!("✔ version {id} déjà compilée");
@@ -192,8 +227,19 @@ fn build_release(layout: &Layout, id: &str) -> Result<PathBuf> {
             bin.join(name),
         )
         .with_context(|| format!("copie de {name}"))?;
+        if let Some(identity) = identity {
+            run(Command::new("codesign")
+                .args(["--force", "--sign", identity, "--identifier"])
+                .arg(format!("dev.oasys.{name}"))
+                .arg(bin.join(name)))?;
+        }
     }
-    run(Command::new(layout.source.join("swift/oasys-vmd/build.sh")).env("OASYS_BIN_DIR", &bin))?;
+    let mut vmd = Command::new(layout.source.join("swift/oasys-vmd/build.sh"));
+    vmd.env("OASYS_BIN_DIR", &bin);
+    if let Some(identity) = identity {
+        vmd.env("CODESIGN_IDENTITY", identity);
+    }
+    run(&mut vmd)?;
     if release.exists() {
         std::fs::remove_dir_all(&release)?;
     }
@@ -424,9 +470,10 @@ pub fn upgrade(paths: &OasysPaths, options: &UpgradeOptions) -> Result<()> {
     let layout = Layout::new(paths);
     std::fs::create_dir_all(&layout.releases)?;
     let commit = checkout_source(&layout, options)?;
-    let id = release_id(&commit).to_string();
+    let identity = codesign_identity(&layout, options.codesign_identity.as_deref())?;
+    let id = release_id(&commit, identity.as_deref());
     println!("version cible : {id} ({})", options.reference);
-    build_release(&layout, &id)?;
+    build_release(&layout, &id, identity.as_deref())?;
     if !options.skip_guest {
         build_guest(paths, &layout, &commit)?;
     }
@@ -474,6 +521,27 @@ mod tests {
             initfs: Some(initfs.into()),
             images: Some(images.into()),
         }
+    }
+
+    #[test]
+    fn signing_identity_is_remembered_and_part_of_the_release_id() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = OasysPaths {
+            root: root.path().to_path_buf(),
+        };
+        let layout = Layout::new(&paths);
+        assert_eq!(codesign_identity(&layout, None).unwrap(), None);
+        assert_eq!(release_id("0123456789abcdef", None), "0123456789ab");
+        let identity = codesign_identity(&layout, Some(" oasys local ")).unwrap();
+        assert_eq!(identity.as_deref(), Some("oasys local"));
+        assert_eq!(
+            codesign_identity(&layout, None).unwrap().as_deref(),
+            Some("oasys local")
+        );
+        let signed = release_id("0123456789abcdef", identity.as_deref());
+        assert!(signed.starts_with("0123456789ab-") && signed.len() == 21);
+        assert_ne!(signed, release_id("0123456789abcdef", Some("autre")));
+        assert!(codesign_identity(&layout, Some("  ")).is_err());
     }
 
     #[test]

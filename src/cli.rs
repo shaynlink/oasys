@@ -101,8 +101,12 @@ pub enum Command {
         /// Ne reconstruit pas noyau, initfs et images invitées
         #[arg(long)]
         skip_guest: bool,
+        /// Identité de signature du trousseau pour tous les binaires (mémorisée) : l'autorisation
+        /// « Réseau local » de macOS survit alors aux mises à jour
+        #[arg(long)]
+        codesign_identity: Option<String>,
         /// Revient à la version précédente
-        #[arg(long, conflicts_with_all = ["reference", "repo", "skip_guest"])]
+        #[arg(long, conflicts_with_all = ["reference", "repo", "skip_guest", "codesign_identity"])]
         rollback: bool,
     },
     /// Images de VM des pods macOS/Windows (RuntimeClass oasys-macos, oasys-windows)

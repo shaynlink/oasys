@@ -106,6 +106,19 @@ artefacts invités dont les sources ont changé, bascule `~/.oasys/bin`, recharg
 cluster redémarre : **tous les pods redémarrent**), puis `oasys platform upgrade` réapplique les
 modules installés. Trois versions anciennes sont gardées.
 
+### Autorisation « Réseau local » (signature stable)
+oasys-cri, oasys-csi et la gateway joignent l'API et les pods sur 10.244.0.0/16 : macOS demande
+l'autorisation « Réseau local » (fenêtre système). Signés ad hoc, les binaires changent
+d'identité à chaque compilation, et chaque `oasys upgrade` la redemande. Tant qu'elle n'est pas
+accordée, oasys-cri ne lit plus l'API (`client error (Connect)` dans `oasys-cri.log`) et les
+nouveaux pods restent en `ContainerCreating` (le kubelet réessaie).
+Une fois pour toutes :
+1. Trousseau d'accès → Assistant de certification → Créer un certificat… : nom `oasys local`,
+   type d'identité « Racine auto-signée », type de certificat « Signature de code ».
+2. `oasys upgrade --codesign-identity "oasys local" …` (identité mémorisée pour les suivantes ;
+   au premier `codesign`, répondre « Toujours autoriser » à l'accès à la clé).
+3. Accepter une dernière fois « Réseau local » : l'identité ne change plus ensuite.
+
 ## Docker-in-Docker
 Un conteneur privilégié l'est dans sa pod-VM seulement (ADR-008) :
 ```yaml
