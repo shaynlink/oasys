@@ -1,12 +1,11 @@
-//! Démon oasys-csi : services CSI et enregistrement kubelet sur sockets Unix (relayés en vsock
-//! vers la node-vm), provisioner intégré connecté à l'API du cluster `oasys cri`.
+//! Démon oasys-csi : services CSI sur un socket Unix (relayé en vsock vers la node-vm),
+//! provisioner intégré connecté à l'API du cluster `oasys cri`. L'enregistrement auprès du
+//! kubelet est servi par `oasys-vmd plugin-registration` (h2 refuse l'autorité du kubelet).
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use oasys_cri_proto::csi::v1 as csi;
-use oasys_cri_proto::pluginregistration::registration_server::RegistrationServer;
 use oasys_csi::provisioner::Provisioner;
-use oasys_csi::registration::Registration;
 use oasys_csi::service::CsiService;
 use oasys_csi::volumes::VolumeStore;
 use std::path::{Path, PathBuf};
@@ -25,9 +24,6 @@ struct Args {
     /// Socket CSI (Identity, Controller, Node).
     #[arg(long)]
     socket: PathBuf,
-    /// Socket du service d'enregistrement kubelet.
-    #[arg(long)]
-    registration_socket: PathBuf,
     /// Racine d'état d'`oasys cri` (volumes/, snapshots/, kubelet/).
     #[arg(long)]
     root: PathBuf,
@@ -88,9 +84,6 @@ async fn main() -> Result<()> {
         tokio::spawn(Provisioner::new(client, store).run(Duration::from_secs(args.interval_secs)));
     }
 
-    let registration = Server::builder()
-        .add_service(RegistrationServer::new(Registration))
-        .serve_with_incoming(bind(&args.registration_socket)?);
     let csi = Server::builder()
         .add_service(csi::identity_server::IdentityServer::new(service.clone()))
         .add_service(csi::controller_server::ControllerServer::new(
@@ -101,9 +94,5 @@ async fn main() -> Result<()> {
             let _ = tokio::signal::ctrl_c().await;
         });
     tracing::info!(socket = %args.socket.display(), "oasys-csi prêt");
-    tokio::select! {
-        result = csi => result.context("serveur CSI")?,
-        result = registration => result.context("serveur d'enregistrement")?,
-    }
-    Ok(())
+    csi.await.context("serveur CSI")
 }

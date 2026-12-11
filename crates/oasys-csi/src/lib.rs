@@ -9,7 +9,6 @@
 pub mod error;
 pub mod provisioner;
 pub mod quantity;
-pub mod registration;
 pub mod service;
 pub mod volumes;
 
@@ -25,5 +24,3 @@ pub const NODE_ID: &str = "oasys-node";
 pub const GUEST_VOLUMES: &str = "/var/lib/oasys/volumes";
 /// Racine du kubelet vue depuis la node-vm.
 pub const GUEST_KUBELET_ROOT: &str = "/var/lib/kubelet";
-/// Socket CSI vu par le kubelet (relais vsock vers le socket hôte).
-pub const GUEST_CSI_ENDPOINT: &str = "/var/lib/kubelet/plugins/oasys.dev/csi.sock";

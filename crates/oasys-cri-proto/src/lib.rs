@@ -2,7 +2,6 @@
 //! - `runtime::v1` : CRI v1 parlé par le kubelet (cri-api v0.36.7) ;
 //! - `vmd::v1` : API du démon de VM `oasys-vmd` ;
 //! - `csi::v1` : Container Storage Interface v1.12 (oasys-csi) ;
-//! - `pluginregistration` : enregistrement des plugins auprès du kubelet ;
 //! - `guest::v1` : agent des invités macOS et Windows (`oasys-guest-agent`).
 
 pub mod runtime {
@@ -29,10 +28,6 @@ pub mod csi {
     pub mod v1 {
         tonic::include_proto!("csi.v1");
     }
-}
-
-pub mod pluginregistration {
-    tonic::include_proto!("pluginregistration");
 }
 
 pub mod guest {

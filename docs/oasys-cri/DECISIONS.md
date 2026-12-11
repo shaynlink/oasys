@@ -225,3 +225,18 @@ Demande d'étendre les « conteneurs » à tout OS, sans affichage pour l'instan
 ### Conséquences
 Rien d'exécutable pour ces OS ; l'API (`GuestOs`, `oneof boot`, agent invité) accueille un
 nouvel invité sans changer le CRI.
+
+## ADR-014 — Enregistrement du pilote CSI servi par swift-nio
+### Contexte
+Le kubelet joint les sockets de `plugins_registry` avec grpc-go, qui envoie le chemin du socket
+encodé (`%2Fvar%2Flib%2Fkubelet%2F…`) comme `:authority`. h2, sous tonic, n'accepte qu'une
+autorité d'URI valide et répond `RST_STREAM PROTOCOL_ERROR` : le pilote `oasys.dev` n'était
+jamais enregistré et aucun volume `oasys-apfs` ne pouvait être monté.
+### Décision
+- `oasys-vmd plugin-registration` sert `pluginregistration.Registration` (annonce statique :
+  type, nom, socket du pilote, versions) ; swift-nio-http2 ne valide que la présence de
+  `:authority`. `oasys cri up` le lance comme démon `oasys-csi-registration`.
+- oasys-csi ne sert plus que CSI : le kubelet joint son socket avec `WithAuthority("localhost")`.
+### Conséquences
+Pas de sidecar node-driver-registrar ni d'image à télécharger. Un autre plugin du kubelet
+(device plugin, DRA) se déclare avec la même commande et un autre `--type`.

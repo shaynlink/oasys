@@ -6,7 +6,7 @@
 |---|---|---|
 | `/run/oasys/cri.sock` (créé par vminitd) | vsock port `0x4f41` | `~/.oasys/cri/run/cri.sock` (oasys-cri) |
 | `/run/oasys/csi/csi.sock` | vsock port `0x4f42` | `~/.oasys/cri/run/csi.sock` (oasys-csi) |
-| `/run/oasys/plugins_registry/oasys.dev-reg.sock` | vsock port `0x4f43` | `~/.oasys/cri/run/csi-registration.sock` |
+| `/run/oasys/plugins_registry/oasys.dev-reg.sock` | vsock port `0x4f43` | `~/.oasys/cri/run/csi-registration.sock` (`oasys-vmd plugin-registration`, ADR-014) |
 
 Le conteneur kubelet a pour racine `/var/lib/kubelet` un disque ext4 local (`oasys-node-kubelet`,
 mesurable par cAdvisor, sockets Unix possibles), où seul `pods/` vient du partage virtiofs lu par

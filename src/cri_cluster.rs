@@ -72,6 +72,10 @@ fn network() -> Result<Network> {
     })
 }
 
+/// Pilote CSI d'oasys-csi (CSIDriver, StorageClass `oasys-apfs`).
+const CSI_DRIVER: &str = "oasys.dev";
+/// Socket CSI vu par le kubelet : relais vsock vers le socket hôte d'oasys-csi.
+const GUEST_CSI_ENDPOINT: &str = "/var/lib/kubelet/plugins/oasys.dev/csi.sock";
 /// Taille (creuse) du disque de la base kine du control plane.
 const KINE_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Racine du kubelet (état, plugins, sockets) : fichier creux, quelques Mo réellement écrits.
@@ -418,14 +422,31 @@ pub fn up(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
         &[
             "--socket".into(),
             layout.socket("csi").display().to_string(),
-            "--registration-socket".into(),
-            layout.socket("csi-registration").display().to_string(),
             "--root".into(),
             layout.root.display().to_string(),
             "--kubeconfig".into(),
             layout.kubeconfig().display().to_string(),
         ],
         &layout.socket("csi"),
+    )?;
+    // Le kubelet (grpc-go) envoie le chemin du socket comme `:authority`, que h2 (tonic) refuse :
+    // l'enregistrement du pilote passe par le serveur HTTP/2 de swift-nio.
+    start_daemon(
+        &layout,
+        "oasys-csi-registration",
+        &vmd_bin,
+        &[
+            "plugin-registration".into(),
+            "--socket".into(),
+            layout.socket("csi-registration").display().to_string(),
+            "--type".into(),
+            "CSIPlugin".into(),
+            "--name".into(),
+            CSI_DRIVER.into(),
+            "--endpoint".into(),
+            GUEST_CSI_ENDPOINT.into(),
+        ],
+        &layout.socket("csi-registration"),
     )?;
     println!("✔ oasys-cri, oasys-csi");
 

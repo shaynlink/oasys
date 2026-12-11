@@ -6,12 +6,20 @@ import GRPCNIOTransportHTTP2
 import Logging
 import OasysVmdCore
 
-/// Démon de VM d'oasys-cri : seul propriétaire des micro-VM Apple de l'hôte.
 @main
 struct OasysVmdCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "oasys-vmd",
-        abstract: "Démon de micro-VM (Containerization) piloté par oasys-cri via gRPC."
+        abstract: "Démon de micro-VM (Containerization) piloté par oasys-cri via gRPC.",
+        subcommands: [Serve.self, PluginRegistration.self],
+        defaultSubcommand: Serve.self
+    )
+}
+
+/// Démon de VM d'oasys-cri : seul propriétaire des micro-VM Apple de l'hôte.
+struct Serve: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "Sert l'API gRPC des VM (commande par défaut)."
     )
 
     @Option(help: "Socket Unix d'écoute gRPC.")
@@ -70,6 +78,55 @@ struct OasysVmdCommand: AsyncParsableCommand {
         )
         logger.info("oasys-vmd \(VmdVersion.daemon) écoute sur \(socket), réseau \(networkName) \(podSubnet)")
         logger.info("invités : linux, macos, windows (qemu \(qemu?.binary ?? "absent")), darwin")
+        try await server.serve()
+    }
+}
+
+/// Annonce un plugin au kubelet sur le socket que la node-vm relaie dans `plugins_registry`.
+struct PluginRegistration: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "plugin-registration",
+        abstract: "Sert pluginregistration.Registration pour un plugin du kubelet (CSI, device plugin)."
+    )
+
+    @Option(help: "Socket Unix d'écoute.")
+    var socket: String
+
+    @Option(help: "Type de plugin annoncé (CSIPlugin, DevicePlugin, DRAPlugin).")
+    var type = "CSIPlugin"
+
+    @Option(help: "Nom du plugin (nom du pilote CSI).")
+    var name: String
+
+    @Option(help: "Socket du plugin, chemin vu par le kubelet.")
+    var endpoint: String
+
+    @Option(name: .customLong("supported-version"), help: "Version d'API prise en charge (répétable).")
+    var supportedVersions: [String] = ["1.0.0"]
+
+    @Option(help: "Niveau de journalisation (trace, debug, info, notice, warning, error).")
+    var logLevel = "info"
+
+    func run() async throws {
+        var logger = Logger(label: "oasys-vmd.plugin-registration")
+        logger.logLevel = Logger.Level(rawValue: logLevel) ?? .info
+
+        let socketURL = URL(fileURLWithPath: socket)
+        try FileManager.default.createDirectory(
+            at: socketURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if FileManager.default.fileExists(atPath: socket) {
+            try FileManager.default.removeItem(at: socketURL)
+        }
+        let service = PluginRegistrationService(
+            type: type, name: name, endpoint: endpoint, supportedVersions: supportedVersions, logger: logger)
+        let server = GRPCServer(
+            transport: .http2NIOPosix(
+                address: .unixDomainSocket(path: socket),
+                transportSecurity: .plaintext
+            ),
+            services: [service]
+        )
+        logger.info("enregistrement de \(type) \(name) (\(endpoint)) servi sur \(socket)")
         try await server.serve()
     }
 }

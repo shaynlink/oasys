@@ -15,7 +15,12 @@ use std::time::{Duration, Instant};
 
 /// Label des VM d'infrastructure (jamais réconciliées par oasys-cri, qui ne gère que `oasys.dev/cri`).
 pub const INFRA_LABEL: &str = "oasys.dev/infra";
-pub const DAEMONS: [&str; 3] = ["oasys-csi", "oasys-cri", "oasys-vmd"];
+pub const DAEMONS: [&str; 4] = [
+    "oasys-csi-registration",
+    "oasys-csi",
+    "oasys-cri",
+    "oasys-vmd",
+];
 
 /// Arborescence `~/.oasys/cri`.
 #[derive(Debug, Clone)]
