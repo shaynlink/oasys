@@ -9,7 +9,9 @@ use crate::cri_pki::{ClusterIdentity, copy_pki_files, ensure_pki, kubeconfig};
 use crate::kube_client::OasysKubeClient;
 use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
 use anyhow::{Context, Result, bail};
+use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{Node, Pod};
+use k8s_openapi::jiff::Timestamp;
 use kube::Api;
 use kube::api::ListParams;
 use std::net::Ipv4Addr;
@@ -294,6 +296,35 @@ fn node_ready(node: &Node) -> bool {
         })
 }
 
+/// Le bail du kubelet a été renouvelé depuis `since`.
+fn lease_renewed_since(lease: &Lease, since: Timestamp) -> bool {
+    lease
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.renew_time.as_ref())
+        .is_some_and(|renewed| renewed.0 >= since)
+}
+
+/// Nœud `Ready` et kubelet vivant depuis `since`. L'état du cluster survit aux redémarrages (kine
+/// sur disque) : un `Ready` stocké peut dater du cluster précédent, et sa date de dernier signal
+/// ne bouge que toutes les 5 min ; le bail, lui, est renouvelé toutes les 10 s par un kubelet en
+/// marche.
+async fn node_alive(client: &kube::Client, since: Timestamp) -> bool {
+    let ready = Api::<Node>::all(client.clone())
+        .get_opt(NODE_NAME)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|node| node_ready(&node));
+    ready
+        && Api::<Lease>::namespaced(client.clone(), "kube-node-lease")
+            .get_opt(NODE_NAME)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|lease| lease_renewed_since(&lease, since))
+}
+
 pub fn up(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
     if !(cfg!(target_os = "macos") && cfg!(target_arch = "aarch64")) {
         bail!("oasys cri requiert macOS 26+ sur Apple Silicon");
@@ -403,17 +434,11 @@ pub fn up(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
         {
             println!("✔ VM {NODE_VM} démarrée ({})", net.node);
         }
-        let nodes: Api<Node> = Api::all(kube(&layout).await?);
+        let client = kube(&layout).await?;
+        let since = Timestamp::now();
         wait_for("nœud oasys-node", Duration::from_secs(180), || {
-            let nodes = nodes.clone();
-            async move {
-                nodes
-                    .get_opt(NODE_NAME)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|n| node_ready(&n))
-            }
+            let client = client.clone();
+            async move { node_alive(&client, since).await }
         })
         .await
     })?;
@@ -432,14 +457,10 @@ pub fn up(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
 pub fn wait_ready(paths: &OasysPaths, timeout: Duration) -> Result<()> {
     let layout = CriLayout::new(paths);
     let layout = &layout;
+    let since = Timestamp::now();
     runtime()?.block_on(wait_for("nœud oasys-node", timeout, move || async move {
         match kube(layout).await {
-            Ok(client) => Api::<Node>::all(client)
-                .get_opt(NODE_NAME)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|node| node_ready(&node)),
+            Ok(client) => node_alive(&client, since).await,
             Err(_) => false,
         }
     }))
@@ -677,6 +698,30 @@ fn cri_args(layout: &CriLayout, tools: &std::path::Path, options: &UpOptions) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lease_renewed_after_the_wait_started_counts() {
+        use k8s_openapi::api::coordination::v1::LeaseSpec;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime;
+        let since: Timestamp = "2026-12-11T01:00:00Z".parse().unwrap();
+        let lease = |renewed: Option<&str>| Lease {
+            spec: Some(LeaseSpec {
+                renew_time: renewed.map(|t| MicroTime(t.parse().unwrap())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(lease_renewed_since(
+            &lease(Some("2026-12-11T01:00:05Z")),
+            since
+        ));
+        assert!(!lease_renewed_since(
+            &lease(Some("2026-12-11T00:59:50Z")),
+            since
+        ));
+        assert!(!lease_renewed_since(&lease(None), since));
+        assert!(!lease_renewed_since(&Lease::default(), since));
+    }
 
     #[test]
     fn network_plan_reserves_infra_addresses() {
