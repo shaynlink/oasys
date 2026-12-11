@@ -17,7 +17,10 @@ cgroupDriver: cgroupfs
 cgroupsPerQOS: false
 enforceNodeAllocatable: []
 failSwapOn: false
-localStorageCapacityIsolation: false
+# Active aussi les mesures disque de cAdvisor : sans elles, pas de rootFs, et `stats/summary`
+# (kubectl top, metrics-server, évictions) échoue. Les couches inscriptibles sont comptées par
+# oasys-cri au-delà des blocs de l'image ; les emptyDir vivent dans la pod-VM (ADR-009).
+localStorageCapacityIsolation: true
 maxPods: 110
 podPidsLimit: 4096
 # RunPodSandbox télécharge les images et prépare les disques (ADR-003).

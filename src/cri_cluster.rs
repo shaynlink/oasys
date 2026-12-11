@@ -74,6 +74,9 @@ fn network() -> Result<Network> {
 
 /// Taille (creuse) du disque de la base kine du control plane.
 const KINE_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Racine du kubelet (état, plugins, sockets) : fichier creux, quelques Mo réellement écrits.
+/// Sa taille est la capacité `ephemeral-storage` annoncée par le nœud.
+const KUBELET_DISK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
@@ -216,12 +219,23 @@ fn node_vm(layout: &CriLayout, net: &Network, options: &UpOptions) -> Result<Inf
                 "/run/oasys/plugins_registry/oasys.dev-reg.sock".into(),
             ),
         ],
-        data_disks: vec![],
+        // Racine du kubelet sur un ext4 local : cAdvisor ne sait pas mesurer un partage virtiofs,
+        // et sans `rootFs` le kubelet ne sert plus `stats/summary` (kubectl top, metrics-server,
+        // évictions). Seul `pods/`, que l'hôte lit (volumes, CSI, etc-hosts), reste partagé.
+        data_disks: vec![DataDisk {
+            id: "kubelet".into(),
+            capacity_bytes: KUBELET_DISK_BYTES,
+        }],
         process: InfraProcess {
             args: vec!["/usr/local/bin/start-kubelet.sh".into()],
             env: vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()],
             mounts: vec![
-                bind("/var/lib/kubelet", "/var/lib/kubelet", false),
+                (
+                    DataDisk::guest_path("kubelet"),
+                    "/var/lib/kubelet".into(),
+                    false,
+                ),
+                bind("/var/lib/kubelet/pods", "/var/lib/kubelet/pods", false),
                 bind("/var/log/pods", "/var/log/pods", false),
                 bind("/var/lib/oasys/volumes", "/var/lib/oasys/volumes", false),
                 bind(
@@ -239,17 +253,6 @@ fn node_vm(layout: &CriLayout, net: &Network, options: &UpOptions) -> Result<Inf
                 bind(
                     "/run/oasys/csi",
                     "/var/lib/kubelet/plugins/oasys.dev",
-                    false,
-                ),
-                // Sockets du kubelet : virtiofs ne porte pas de socket Unix.
-                bind(
-                    "/run/oasys/pod-resources",
-                    "/var/lib/kubelet/pod-resources",
-                    false,
-                ),
-                bind(
-                    "/run/oasys/device-plugins",
-                    "/var/lib/kubelet/device-plugins",
                     false,
                 ),
             ],

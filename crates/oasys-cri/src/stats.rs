@@ -4,14 +4,24 @@ use crate::state::{ContainerRecord, ContainerState, SandboxRecord, SandboxState}
 use oasys_cri_proto::runtime::v1 as cri;
 use oasys_vmd_client::proto;
 use std::collections::HashMap;
+use std::path::Path;
 
 fn value(v: u64) -> Option<cri::UInt64Value> {
     Some(cri::UInt64Value { value: v })
 }
 
-/// Octets alloués au disque du conteneur (blocs du clone APFS, partagés ou non avec le rootfs).
-fn allocated_bytes(path: &str) -> u64 {
+/// Octets alloués à un fichier (blocs APFS, partagés ou non avec un clone).
+fn allocated_bytes(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |m| std::os::unix::fs::MetadataExt::blocks(&m) * 512)
+}
+
+/// Octets écrits par le conteneur : blocs du clone au-delà de ceux du rootfs de l'image.
+///
+/// Le clone APFS déclare tous les blocs qu'il partage avec l'image : les compter ferait évincer
+/// par le kubelet tout pod dont la limite `ephemeral-storage` est plus petite que son image.
+/// Une réécriture en place d'un bloc partagé (copie sur écriture) n'augmente pas ce compte.
+fn written_bytes(clone: &Path, base: Option<&Path>) -> u64 {
+    allocated_bytes(clone).saturating_sub(base.map_or(0, allocated_bytes))
 }
 
 impl Runtime {
@@ -70,12 +80,20 @@ impl Runtime {
             writable_layer: sandbox
                 .disks
                 .get(&record.name)
-                .map(|disk| cri::FilesystemUsage {
+                .map(|disk| {
+                    let base = sandbox
+                        .planned_images
+                        .get(&record.name)
+                        .and_then(|image| self.images.rootfs_path(image).ok());
+                    (disk, base)
+                })
+                .map(|(disk, base)| cri::FilesystemUsage {
                     timestamp,
+                    // Le kubelet résout ce point de montage dans la node-vm : celui d'ImageFsInfo.
                     fs_id: Some(cri::FilesystemIdentifier {
-                        mountpoint: self.images.root().display().to_string(),
+                        mountpoint: crate::config::GUEST_KUBELET_ROOT.into(),
                     }),
-                    used_bytes: value(allocated_bytes(disk)),
+                    used_bytes: value(written_bytes(Path::new(disk), base.as_deref())),
                     inodes_used: None,
                 }),
             ..Default::default()
@@ -219,5 +237,31 @@ impl Runtime {
             out.push(self.sandbox_stats_of(&sandbox).await?);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::written_bytes;
+    use std::io::Write;
+
+    #[test]
+    fn writable_layer_counts_only_blocks_beyond_the_image() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("base.ext4");
+        let clone = dir.path().join("clone.ext4");
+        std::fs::write(&base, vec![1u8; 1 << 20]).expect("base");
+        std::fs::copy(&base, &clone).expect("clone");
+        assert_eq!(written_bytes(&clone, Some(&base)), 0);
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&clone)
+            .expect("clone");
+        file.write_all(&vec![2u8; 1 << 20]).expect("write");
+        file.sync_all().expect("sync");
+        let written = written_bytes(&clone, Some(&base));
+        assert!((1 << 20..2 << 20).contains(&written), "{written}");
+        assert!(written_bytes(&clone, None) >= 2 << 20);
     }
 }
