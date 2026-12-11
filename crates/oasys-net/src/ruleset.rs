@@ -10,10 +10,11 @@ pub const NO_ENDPOINT_MARK: &str = "0x4f41";
 /// Ruleset nftables complet d'une pod-vm, appliqué atomiquement par `nft -f` :
 /// - `ip oasys-nat` : DNAT des ClusterIP (équivalent kube-proxy) ;
 /// - `inet oasys-filter` : rejet des Services vides et NetworkPolicy en entrée.
-///   Le trafic venant de la passerelle (hôte : kubelet, probes, port-forward) reste autorisé.
+///   Le trafic des hôtes du nœud reste autorisé, comme dans Kubernetes : passerelle (Mac :
+///   port-forward, streaming) et node-vm (kubelet : probes).
 pub fn render_pod_ruleset(
     pod: &PodView,
-    gateway: Ipv4Addr,
+    node_hosts: &[Ipv4Addr],
     services: &[ServiceView],
     policies: &[NetworkPolicy],
     pods: &[PodView],
@@ -28,7 +29,9 @@ pub fn render_pod_ruleset(
     out.push_str("  }\n  chain input {\n    type filter hook input priority 0; policy accept;\n");
     if let Some(rules) = render_policy_rules(pod, policies, pods, namespaces) {
         out.push_str("    ct state established,related accept\n    iifname \"lo\" accept\n");
-        let _ = writeln!(out, "    ip saddr {gateway} accept");
+        for host in node_hosts {
+            let _ = writeln!(out, "    ip saddr {host} accept");
+        }
         out.push_str(&rules);
         out.push_str("    drop\n");
     }
@@ -50,7 +53,7 @@ mod tests {
             labels: BTreeMap::new(),
             named_ports: BTreeMap::new(),
         };
-        let ruleset = render_pod_ruleset(&pod, Ipv4Addr::new(10, 244, 0, 1), &[], &[], &[], &[]);
+        let ruleset = render_pod_ruleset(&pod, &[Ipv4Addr::new(10, 244, 0, 1)], &[], &[], &[], &[]);
         assert!(ruleset.starts_with("flush ruleset\n"));
         assert!(ruleset.contains("type nat hook output priority -100;"));
         assert!(ruleset.contains("meta mark 0x4f41 reject"));
@@ -71,9 +74,13 @@ mod tests {
             "spec": {"podSelector": {}}
         }))
         .expect("policy");
-        let ruleset =
-            render_pod_ruleset(&pod, Ipv4Addr::new(10, 244, 0, 1), &[], &[deny], &[], &[]);
+        let hosts = [
+            Ipv4Addr::new(10, 244, 0, 1),
+            Ipv4Addr::new(10, 244, 255, 253),
+        ];
+        let ruleset = render_pod_ruleset(&pod, &hosts, &[], &[deny], &[], &[]);
         assert!(ruleset.contains("    ip saddr 10.244.0.1 accept\n"));
+        assert!(ruleset.contains("    ip saddr 10.244.255.253 accept\n"));
         assert!(ruleset.ends_with("    drop\n  }\n}\n"));
     }
 }

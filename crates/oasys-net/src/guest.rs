@@ -111,7 +111,7 @@ fn pf_rule(index: usize, rule: &IngressRule, tables: &mut String) -> String {
 /// routées vers `lo0` (`route-to`) où `rdr` les redirige vers les endpoints (round-robin).
 pub fn render_pf_ruleset(
     pod: &PodView,
-    gateway: Ipv4Addr,
+    node_hosts: &[Ipv4Addr],
     services: &[ServiceView],
     policies: &[NetworkPolicy],
     pods: &[PodView],
@@ -157,10 +157,9 @@ pub fn render_pf_ruleset(
             );
         }
     }
-    let _ = writeln!(
-        filter,
-        "pass in quick inet from {gateway} to any keep state"
-    );
+    for host in node_hosts {
+        let _ = writeln!(filter, "pass in quick inet from {host} to any keep state");
+    }
     match ingress_rules(pod, policies, pods, namespaces) {
         None => filter.push_str("pass in all keep state\n"),
         Some(rules) => {
@@ -267,7 +266,7 @@ mod tests {
 
     #[test]
     fn pf_redirects_services_through_loopback() {
-        let ruleset = render_pf_ruleset(&pod(), ip("10.244.0.1"), &services(), &[], &[], &[]);
+        let ruleset = render_pf_ruleset(&pod(), &[ip("10.244.0.1")], &services(), &[], &[], &[]);
         assert!(ruleset.contains(
             "rdr pass on lo0 inet proto udp from any to 10.96.0.10 port 53 -> 10.244.0.2 port 53 # kube-system/kube-dns:dns\n"
         ));
@@ -291,7 +290,7 @@ mod tests {
                                   "ports": [{"protocol": "TCP", "port": 22}]}]}
         }))
         .expect("policy");
-        let ruleset = render_pf_ruleset(&pod(), ip("10.244.0.1"), &[], &[policy], &[], &[]);
+        let ruleset = render_pf_ruleset(&pod(), &[ip("10.244.0.1")], &[], &[policy], &[], &[]);
         assert!(ruleset.starts_with("table <oasys_src_0> const { 10.0.0.0/8 !10.1.0.0/16 }\n"));
         assert!(ruleset.contains("pass in quick inet proto tcp from <oasys_src_0> to any port 22 keep state # ci/allow-web\n"));
         assert!(ruleset.contains("pass in quick inet from 10.244.0.1 to any keep state\n"));

@@ -84,10 +84,11 @@ where
 
 /// Boucle de programmation réseau : observe Services, EndpointSlices, NetworkPolicies, Pods et
 /// Namespaces, puis pousse dans chaque pod-vm le ruleset recalculé quand il a changé.
+/// `node_hosts` : adresses du nœud toujours autorisées en entrée (passerelle, node-vm).
 /// `cluster_dns` : ClusterIP du DNS du cluster (DNS des VM Windows, voir `windows_rules`).
 pub async fn run(
     client: Client,
-    gateway: Ipv4Addr,
+    node_hosts: Vec<Ipv4Addr>,
     cluster_dns: Vec<Ipv4Addr>,
     target: Arc<impl PodVmTarget>,
 ) {
@@ -146,7 +147,7 @@ pub async fn run(
                 GuestNetwork::Host => continue,
                 GuestNetwork::Linux => PodRules::Nftables(render_pod_ruleset(
                     &view,
-                    gateway,
+                    &node_hosts,
                     &views,
                     &policy_list,
                     &pod_views,
@@ -154,7 +155,7 @@ pub async fn run(
                 )),
                 GuestNetwork::MacOs => PodRules::Pf(render_pf_ruleset(
                     &view,
-                    gateway,
+                    &node_hosts,
                     &views,
                     &policy_list,
                     &pod_views,
