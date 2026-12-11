@@ -1244,16 +1244,33 @@ fn component_config_entries(component: StackComponent, tld: &str) -> Vec<ConfigE
 server:
   http_listen_port: 8080
   grpc_listen_port: 9095
-common:
-  storage:
-    backend: filesystem
-    filesystem:
-      dir: /data
+# Monolithique sur un seul volume : chaque stockage a son dossier, sans chevauchement (Mimir
+# refuse un stockage de blocs qui contient la TSDB), et aucun chemin relatif au répertoire
+# courant (racine en lecture seule).
 blocks_storage:
+  backend: filesystem
+  filesystem:
+    dir: /data/blocks
   tsdb:
     dir: /data/tsdb
   bucket_store:
     sync_dir: /data/tsdb-sync
+ruler_storage:
+  backend: filesystem
+  filesystem:
+    dir: /data/rules
+alertmanager_storage:
+  backend: filesystem
+  filesystem:
+    dir: /data/alertmanager-state
+compactor:
+  data_dir: /data/compactor
+ruler:
+  rule_path: /data/ruler
+alertmanager:
+  data_dir: /data/alertmanager
+activity_tracker:
+  filepath: /data/metrics-activity.log
 ingester:
   ring:
     replication_factor: 1
