@@ -379,15 +379,12 @@ impl Runtime {
         guest: GuestKind,
     ) -> Result<()> {
         let metadata = config.metadata.clone().unwrap_or_default();
+        // API configurée mais injoignable : échec (Unavailable), le kubelet réessaie. Le repli
+        // sur l'annotation démarrerait la pod-vm sans les conteneurs qu'elle ne nomme pas, et
+        // une pod-vm ne reçoit pas de conteneur à chaud (ADR-003).
         let info = match &self.kube {
             Some(client) => {
-                match fetch_pod(client, &metadata.namespace, &metadata.name, &metadata.uid).await {
-                    Ok(info) => info,
-                    Err(error) => {
-                        tracing::warn!(%error, pod = %metadata.name, "Pod illisible dans l'API, repli sur l'annotation");
-                        None
-                    }
-                }
+                fetch_pod(client, &metadata.namespace, &metadata.name, &metadata.uid).await?
             }
             None => None,
         };

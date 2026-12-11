@@ -41,8 +41,10 @@ après `RunPodSandbox`. Containerization n'expose pas d'overlay multi-couches c�
 ### Décision
 - Chaque image est convertie une fois en ext4 (`BuildRootfs` d'oasys-vmd), puis clonée par
   conteneur avec `clonefile` APFS (copie sur écriture, coût quasi nul).
-- `RunPodSandbox` lit le Pod via l'API (ou l'annotation `oasys.dev/images` à défaut), télécharge
-  toutes les images, prépare tous les disques et démarre la VM avec eux.
+- `RunPodSandbox` lit le Pod via l'API (l'annotation `oasys.dev/images` sans API configurée),
+  télécharge toutes les images, prépare tous les disques et démarre la VM avec eux. API
+  configurée mais injoignable : `Unavailable`, le kubelet réessaie (un plan partiel figerait la
+  VM sans ses conteneurs principaux).
 - Sans plan connu, le boot est différé au premier `CreateContainer` (pod mono-conteneur).
 - Un redémarrage de conteneur réutilise son disque (`/` persiste entre redémarrages, comme sous
   containerd tant que le conteneur n'est pas supprimé).
