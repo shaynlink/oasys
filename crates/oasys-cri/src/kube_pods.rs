@@ -1,5 +1,5 @@
 use crate::error::Result;
-use crate::plan::{PlannedContainer, empty_dirs_from_pod, plan_from_pod};
+use crate::plan::{EmptyDir, PlannedContainer, empty_dirs_from_pod, plan_from_pod};
 use base64::Engine;
 use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::{Api, Client};
@@ -10,7 +10,7 @@ pub struct PodInfo {
     pub planned: Vec<PlannedContainer>,
     pub auths: Vec<(String, RegistryAuth)>,
     /// Dossiers des emptyDir dans le disque scratch.
-    pub empty_dirs: Vec<String>,
+    pub empty_dirs: Vec<EmptyDir>,
 }
 
 /// Normalise une clé de `.dockerconfigjson` (`https://index.docker.io/v1/` → `docker.io`).

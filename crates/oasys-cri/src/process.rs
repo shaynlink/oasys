@@ -1,5 +1,6 @@
 use crate::config::{CriConfig, GUEST_KUBELET_ROOT, GUEST_SCRATCH};
 use crate::error::{CriError, Result};
+use crate::plan::EmptyDir;
 use oasys_cri_proto::runtime::v1 as cri;
 use oasys_image::RuntimeConfig;
 use oasys_vmd_client::proto;
@@ -107,13 +108,14 @@ fn scratch_source(host_path: &str) -> Option<String> {
     crate::plan::scratch_dir(name).map(|dir| format!("{GUEST_SCRATCH}{dir}"))
 }
 
-/// Dossiers du disque scratch que ces montages utilisent (repli sans le Pod de l'API).
-pub fn scratch_directories(mounts: &[proto::ProcessMount]) -> Vec<String> {
+/// emptyDir du disque scratch que ces montages utilisent (repli sans le Pod de l'API : le
+/// montage CRI ne dit pas le `medium`, tous sont donc sur disque).
+pub fn scratch_directories(mounts: &[proto::ProcessMount]) -> Vec<EmptyDir> {
     mounts
         .iter()
         .filter(|mount| mount.ensure_source)
         .filter_map(|mount| mount.source.strip_prefix(GUEST_SCRATCH))
-        .map(str::to_string)
+        .map(|dir| EmptyDir::on_disk(dir.to_string()))
         .collect()
 }
 
@@ -424,7 +426,10 @@ mod tests {
             ],
         )
         .expect("mounts");
-        assert_eq!(scratch_directories(&mounts), ["/empty-dir/run"]);
+        assert_eq!(
+            scratch_directories(&mounts),
+            [EmptyDir::on_disk("/empty-dir/run".into())]
+        );
     }
 
     #[test]

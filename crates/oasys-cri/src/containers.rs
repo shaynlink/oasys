@@ -256,6 +256,7 @@ impl Runtime {
                     container_id: id.clone(),
                     disk_id: disk_id(&name),
                     target: rootfs_target(&id),
+                    tmpfs: vec![],
                 })
                 .await?;
         } else {

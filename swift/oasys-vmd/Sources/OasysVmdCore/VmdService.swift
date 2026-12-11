@@ -92,12 +92,17 @@ public struct VmdService: Oasys_Vmd_V1_Vmd.SimpleServiceProtocol {
                 throw VmdError.notFound(kind: "disque", id: request.diskID)
             }
             let readOnly = spec.disks.first { $0.id == request.diskID }?.readOnly ?? false
+            let tmpfs = try request.tmpfs.map { try TmpfsPlan.mount($0, under: request.target) }
             try await machine.withAgent { agent in
                 try await agent.mkdir(path: request.target, all: true, perms: 0o755)
                 try await agent.mount(
                     ContainerizationOCI.Mount(
                         type: disk.type, source: disk.source, destination: request.target,
                         options: readOnly ? ["ro"] : []))
+                for mount in tmpfs {
+                    try await agent.mkdir(path: mount.destination, all: true, perms: 0o777)
+                    try await agent.mount(mount)
+                }
                 if !spec.dnsServers.isEmpty, !GuestPaths.isDataDisk(containerID: request.containerID) {
                     try await agent.configureDNS(
                         config: DNS(nameservers: spec.dnsServers, searchDomains: spec.dnsSearch),

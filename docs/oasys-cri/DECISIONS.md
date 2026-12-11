@@ -143,11 +143,17 @@ Unix et les verrous `flock` y sont refusés ou lents.
   comme dans Kubernetes, au formatage du disque (`BuildRootfs.directories`) : le `mkdir` de
   vminitd ignore le mode demandé (0755) et un conteneur non root n'y écrirait pas. Sans le Pod,
   vmd crée la source à la demande (`ensure_source`, 0755).
+- `medium: Memory` : vmd monte un tmpfs (0777, `sizeLimit` du volume) sur le dossier, juste
+  après le disque scratch (`MountRootfs.tmpfs`) ; tous les conteneurs du pod le partagent. Un
+  dossier ext4 ne suffit pas : glibc ≤ 2.33 ne sert `shm_open` depuis `/dev/shm` que si c'est un
+  tmpfs, sinon il prend le premier tmpfs de `/proc/mounts` (un chemin masqué, en lecture seule) :
+  PostgreSQL (CNPG) échouait en `EROFS`. Sans le Pod, le `medium` est inconnu : disque.
 - Taille : annotation de pod `oasys.dev/scratch-size` (quantité Kubernetes), 20 Gio par défaut.
   Écart au plan initial (somme des `ephemeral-storage`) : le kubelet ne transmet pas ces
   limites au CRI, et le fichier étant creux, seule l'écriture réelle consomme le disque hôte.
 ### Conséquences
-emptyDir rapides et compatibles overlayfs ; `medium: Memory` reste un tmpfs. Le contenu d'un
+emptyDir rapides et compatibles overlayfs ; `medium: Memory` reste un tmpfs, compté dans la
+mémoire de la pod-VM. Le contenu d'un
 emptyDir n'est plus visible depuis la node-vm (le kubelet ne le lit pas).
 
 ## ADR-010 — Pods macOS : VM Virtualization.framework, images Tart

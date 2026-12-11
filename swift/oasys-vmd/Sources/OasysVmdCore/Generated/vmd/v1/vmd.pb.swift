@@ -690,6 +690,25 @@ public nonisolated struct Oasys_Vmd_V1_MountRootfsRequest: Sendable {
 
   public var target: String = String()
 
+  /// tmpfs montés ensuite par-dessus des dossiers du disque (emptyDir `medium: Memory`, ADR-009).
+  public var tmpfs: [Oasys_Vmd_V1_TmpfsMount] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Oasys_Vmd_V1_TmpfsMount: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Dossier relatif à `target` (chemin absolu dans le disque, sans `.` ni `..`).
+  public var path: String = String()
+
+  /// Taille maximale ; 0 = défaut du noyau (moitié de la mémoire de la VM).
+  public var sizeBytes: UInt64 = 0
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -2254,7 +2273,7 @@ nonisolated extension Oasys_Vmd_V1_BuildRootfsResponse: SwiftProtobuf.Message, S
 
 nonisolated extension Oasys_Vmd_V1_MountRootfsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".MountRootfsRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}vm_id\0\u{3}container_id\0\u{3}disk_id\0\u{1}target\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}vm_id\0\u{3}container_id\0\u{3}disk_id\0\u{1}target\0\u{1}tmpfs\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2266,6 +2285,7 @@ nonisolated extension Oasys_Vmd_V1_MountRootfsRequest: SwiftProtobuf.Message, Sw
       case 2: try { try decoder.decodeSingularStringField(value: &self.containerID) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.diskID) }()
       case 4: try { try decoder.decodeSingularStringField(value: &self.target) }()
+      case 5: try { try decoder.decodeRepeatedMessageField(value: &self.tmpfs) }()
       default: break
       }
     }
@@ -2284,6 +2304,9 @@ nonisolated extension Oasys_Vmd_V1_MountRootfsRequest: SwiftProtobuf.Message, Sw
     if !self.target.isEmpty {
       try visitor.visitSingularStringField(value: self.target, fieldNumber: 4)
     }
+    if !self.tmpfs.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.tmpfs, fieldNumber: 5)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -2292,6 +2315,42 @@ nonisolated extension Oasys_Vmd_V1_MountRootfsRequest: SwiftProtobuf.Message, Sw
     if lhs.containerID != rhs.containerID {return false}
     if lhs.diskID != rhs.diskID {return false}
     if lhs.target != rhs.target {return false}
+    if lhs.tmpfs != rhs.tmpfs {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Oasys_Vmd_V1_TmpfsMount: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".TmpfsMount"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}path\0\u{3}size_bytes\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.path) }()
+      case 2: try { try decoder.decodeSingularUInt64Field(value: &self.sizeBytes) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.path.isEmpty {
+      try visitor.visitSingularStringField(value: self.path, fieldNumber: 1)
+    }
+    if self.sizeBytes != 0 {
+      try visitor.visitSingularUInt64Field(value: self.sizeBytes, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Oasys_Vmd_V1_TmpfsMount, rhs: Oasys_Vmd_V1_TmpfsMount) -> Bool {
+    if lhs.path != rhs.path {return false}
+    if lhs.sizeBytes != rhs.sizeBytes {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

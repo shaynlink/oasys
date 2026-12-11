@@ -240,6 +240,15 @@ message MountRootfsRequest {
   string container_id = 2;
   string disk_id = 3;
   string target = 4;
+  // tmpfs montés ensuite par-dessus des dossiers du disque (emptyDir `medium: Memory`, ADR-009).
+  repeated TmpfsMount tmpfs = 5;
+}
+
+message TmpfsMount {
+  // Dossier relatif à `target` (chemin absolu dans le disque, sans `.` ni `..`).
+  string path = 1;
+  // Taille maximale ; 0 = défaut du noyau (moitié de la mémoire de la VM).
+  uint64 size_bytes = 2;
 }
 
 message ProcessMount {

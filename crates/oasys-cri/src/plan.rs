@@ -202,13 +202,49 @@ pub fn scratch_dir(name: &str) -> Option<String> {
     valid.then(|| format!("/empty-dir/{name}"))
 }
 
-/// Dossiers des emptyDir du Pod, créés en 0777 au formatage du disque scratch (ADR-009).
-pub fn empty_dirs_from_pod(pod: &Pod) -> Vec<String> {
+/// emptyDir d'un pod (ADR-009) : dossier créé en 0777 au formatage du disque scratch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmptyDir {
+    /// Chemin dans le disque scratch (`scratch_dir`).
+    pub dir: String,
+    /// `medium: Memory` : un tmpfs recouvre le dossier au démarrage de la pod-vm.
+    pub memory: bool,
+    /// `sizeLimit` en octets, appliqué au tmpfs.
+    pub size_limit: Option<u64>,
+}
+
+impl EmptyDir {
+    /// emptyDir sur disque, seul cas connu sans le Pod de l'API (repli sur les montages CRI).
+    pub fn on_disk(dir: String) -> Self {
+        Self {
+            dir,
+            memory: false,
+            size_limit: None,
+        }
+    }
+
+    /// tmpfs à monter par-dessus le dossier, pour un emptyDir `medium: Memory`.
+    pub fn tmpfs(&self) -> Option<proto::TmpfsMount> {
+        self.memory.then(|| proto::TmpfsMount {
+            path: self.dir.clone(),
+            size_bytes: self.size_limit.unwrap_or(0),
+        })
+    }
+}
+
+/// emptyDir du Pod.
+pub fn empty_dirs_from_pod(pod: &Pod) -> Vec<EmptyDir> {
     pod.spec
         .iter()
         .flat_map(|spec| spec.volumes.iter().flatten())
-        .filter(|volume| volume.empty_dir.is_some())
-        .filter_map(|volume| scratch_dir(&volume.name))
+        .filter_map(|volume| {
+            let source = volume.empty_dir.as_ref()?;
+            Some(EmptyDir {
+                dir: scratch_dir(&volume.name)?,
+                memory: source.medium.as_deref() == Some("Memory"),
+                size_limit: source.size_limit.as_ref().and_then(quantity_bytes),
+            })
+        })
         .collect()
 }
 
@@ -394,15 +430,31 @@ mod tests {
                 "containers": [{"name": "pg", "image": "postgres"}],
                 "volumes": [
                     {"name": "scratch-data", "emptyDir": {}},
-                    {"name": "shm", "emptyDir": {"medium": "Memory"}},
+                    {"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "64Mi"}},
                     {"name": "cfg", "configMap": {"name": "c"}}
                 ]
             }
         }))
         .expect("pod");
+        let dirs = empty_dirs_from_pod(&db);
         assert_eq!(
-            empty_dirs_from_pod(&db),
-            ["/empty-dir/scratch-data", "/empty-dir/shm"]
+            dirs,
+            [
+                EmptyDir::on_disk("/empty-dir/scratch-data".into()),
+                EmptyDir {
+                    dir: "/empty-dir/shm".into(),
+                    memory: true,
+                    size_limit: Some(64 << 20),
+                },
+            ]
+        );
+        assert_eq!(dirs[0].tmpfs(), None);
+        assert_eq!(
+            dirs[1].tmpfs(),
+            Some(proto::TmpfsMount {
+                path: "/empty-dir/shm".into(),
+                size_bytes: 64 << 20,
+            })
         );
         assert!(empty_dirs_from_pod(&pod()).is_empty());
         assert_eq!(scratch_dir(".."), None);

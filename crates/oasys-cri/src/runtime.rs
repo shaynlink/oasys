@@ -3,8 +3,8 @@ use crate::error::{CriError, Result, io};
 use crate::guest::{ForeignVm, GuestKind, foreign_size, foreign_vm_spec, validate_plan};
 use crate::kube_pods::{auth_for, fetch_pod};
 use crate::plan::{
-    PlannedContainer, PodVm, ebpf_agent, plan_from_annotation, pod_vm_spec, scratch_capacity,
-    validate_sandbox, vm_size,
+    EmptyDir, PlannedContainer, PodVm, ebpf_agent, plan_from_annotation, pod_vm_spec,
+    scratch_capacity, validate_sandbox, vm_size,
 };
 use crate::reconcile::{VmObservation, reconcile};
 use crate::state::{ContainerState, SandboxRecord, SandboxState, StateStore};
@@ -177,7 +177,7 @@ impl Runtime {
         &self,
         sandbox_id: &str,
         config: &cri::PodSandboxConfig,
-        directories: &[String],
+        empty_dirs: &[EmptyDir],
     ) -> Result<String> {
         let path = self.images.sandbox_dir(sandbox_id).join("scratch.ext4");
         let response = self
@@ -186,20 +186,20 @@ impl Runtime {
                 layers: vec![],
                 output_path: path.display().to_string(),
                 capacity_bytes: scratch_capacity(config),
-                directories: directories.to_vec(),
+                directories: empty_dirs.iter().map(|dir| dir.dir.clone()).collect(),
             })
             .await?;
         Ok(response.output_path)
     }
 
     /// Crée et démarre la pod-vm avec tous les disques déjà préparés (puis l'agent eBPF demandé).
-    /// `empty_dirs` : dossiers des emptyDir à créer sur le disque scratch.
+    /// `empty_dirs` : emptyDir à créer sur le disque scratch (tmpfs par-dessus si en mémoire).
     pub(crate) async fn boot_vm(
         &self,
         record: &mut SandboxRecord,
         config: &cri::PodSandboxConfig,
         planned: &[PlannedContainer],
-        empty_dirs: &[String],
+        empty_dirs: &[EmptyDir],
     ) -> Result<()> {
         let (cpus, memory_mib) = vm_size(config, planned);
         let scratch = self.prepare_scratch(&record.id, config, empty_dirs).await?;
@@ -229,6 +229,7 @@ impl Runtime {
                 container_id: SCRATCH_DISK_ID.into(),
                 disk_id: SCRATCH_DISK_ID.into(),
                 target: GUEST_SCRATCH.into(),
+                tmpfs: empty_dirs.iter().filter_map(EmptyDir::tmpfs).collect(),
             })
             .await?;
         if let Some(spec) = ebpf_agent(&self.config, &record.id, record.ip.as_str(), config) {

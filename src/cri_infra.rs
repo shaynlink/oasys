@@ -455,6 +455,7 @@ impl Infra {
                     container_id: format!("oasys-data-{}", data.id),
                     disk_id: data.disk_id(),
                     target: DataDisk::guest_path(&data.id),
+                    tmpfs: vec![],
                 })
                 .await?;
         }
@@ -465,6 +466,7 @@ impl Infra {
                 container_id: "main".into(),
                 disk_id: "c-main".into(),
                 target: target.clone(),
+                tmpfs: vec![],
             })
             .await?;
         self.vmd
