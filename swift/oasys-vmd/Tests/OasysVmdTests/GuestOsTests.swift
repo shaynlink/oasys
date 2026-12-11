@@ -1,5 +1,6 @@
 import Containerization
 import Foundation
+import GRPCCore
 import SwiftASN1
 import Testing
 import X509
@@ -221,5 +222,16 @@ struct GuestFakeFactory: MachineFactory {
                 try await Task.sleep(for: .seconds(30))
             }
         }
+    }
+
+    @Test func forwardedRpcErrorsDropForeignMetadata() {
+        let foreign = RPCError(
+            code: .notFound,
+            message: "process exec-1 introuvable",
+            metadata: [":status": "200", "content-type": "application/grpc"])
+        let forwarded = VmdError.rpc(foreign)
+        #expect(forwarded.code == .notFound)
+        #expect(forwarded.message == "process exec-1 introuvable")
+        #expect(forwarded.metadata.isEmpty)
     }
 }

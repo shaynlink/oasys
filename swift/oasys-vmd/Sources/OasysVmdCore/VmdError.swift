@@ -36,9 +36,14 @@ public enum VmdError: Error, Equatable, CustomStringConvertible {
         }
     }
 
-    /// Convertit n'importe quelle erreur en `RPCError` (les `RPCError` passent telles quelles).
+    /// Convertit n'importe quelle erreur en `RPCError`. Une `RPCError` reçue d'un autre serveur
+    /// (vminitd, agent invité) garde son code et son message mais perd ses métadonnées : ce sont les
+    /// en-têtes de ce serveur (`:status`, `content-type`…), et un pseudo-en-tête placé dans nos
+    /// trailers est une erreur HTTP/2 qui fait fermer toute la connexion par grpc-swift.
     public static func rpc(_ error: any Error) -> RPCError {
-        if let rpc = error as? RPCError { return rpc }
+        if let rpc = error as? RPCError {
+            return RPCError(code: rpc.code, message: rpc.message, cause: rpc.cause)
+        }
         if let vmd = error as? VmdError { return vmd.rpcError }
         return VmdError.backend(String(describing: error)).rpcError
     }

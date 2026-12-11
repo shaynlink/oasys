@@ -1,7 +1,7 @@
 use crate::config::{
     CriConfig, DEFAULT_CONTAINER_MEMORY_MIB, DEFAULT_SCRATCH_BYTES, EBPF_ANNOTATION,
-    GUEST_HOSTPATHS, GUEST_KUBELET_ROOT, GUEST_POD_LOGS, GUEST_VOLUMES, POD_VM_OVERHEAD_MIB,
-    SCRATCH_DISK_ID, SCRATCH_SIZE_ANNOTATION, VM_LABEL,
+    GUEST_HOSTPATHS, GUEST_KUBELET_ROOT, GUEST_POD_LOGS, GUEST_VOLUMES, SCRATCH_DISK_ID,
+    SCRATCH_SIZE_ANNOTATION, VM_LABEL, pod_vm_overhead_mib,
 };
 use crate::error::{CriError, Result};
 use k8s_openapi::api::core::v1::{Container, Pod};
@@ -141,10 +141,15 @@ pub fn plan_from_annotation(annotations: &HashMap<String, String>) -> Vec<Planne
         .unwrap_or_default()
 }
 
-/// Taille de la VM : ressources du pod fournies par le kubelet, sinon somme des conteneurs
-/// (les init s'exécutent seuls : on garde le max entre le plus gros init et la somme applicative),
-/// plus le surcoût fixe (ADR-004).
+/// Taille de la VM d'un pod Linux : besoins du pod plus le surcoût de la pod-vm (ADR-004).
 pub fn vm_size(config: &cri::PodSandboxConfig, planned: &[PlannedContainer]) -> (u32, u64) {
+    let (cpus, pod_mib) = pod_size(config, planned);
+    (cpus, pod_mib + pod_vm_overhead_mib(pod_mib))
+}
+
+/// Besoins du pod (vCPU, MiB) : ressources fournies par le kubelet, sinon somme des conteneurs
+/// (les init s'exécutent seuls : on garde le max entre le plus gros init et la somme applicative).
+pub fn pod_size(config: &cri::PodSandboxConfig, planned: &[PlannedContainer]) -> (u32, u64) {
     let host_cpus = std::thread::available_parallelism().map_or(4, |n| n.get() as u32);
     let pod_resources = config.linux.as_ref().and_then(|l| l.resources.as_ref());
     let (app, init): (Vec<&PlannedContainer>, Vec<&PlannedContainer>) =
@@ -160,7 +165,7 @@ pub fn vm_size(config: &cri::PodSandboxConfig, planned: &[PlannedContainer]) -> 
     if memory_bytes == 0 {
         memory_bytes = DEFAULT_CONTAINER_MEMORY_MIB * 1024 * 1024;
     }
-    let memory_mib = memory_bytes.div_ceil(1024 * 1024) + POD_VM_OVERHEAD_MIB;
+    let memory_mib = memory_bytes.div_ceil(1024 * 1024);
     let mut millis: u64 = app
         .iter()
         .map(|c| c.cpu_millis)
@@ -413,7 +418,7 @@ mod tests {
         assert_eq!(cpus, 2);
         assert_eq!(
             memory,
-            512 + POD_VM_OVERHEAD_MIB,
+            512 + pod_vm_overhead_mib(512),
             "l'init (512Mi) dépasse la somme applicative (320Mi)"
         );
     }
@@ -430,10 +435,10 @@ mod tests {
             }),
             ..Default::default()
         });
-        assert_eq!(vm_size(&c, &[]), (1, 1024 + POD_VM_OVERHEAD_MIB));
+        assert_eq!(vm_size(&c, &[]), (1, 1024 + pod_vm_overhead_mib(1024)));
         assert_eq!(
             vm_size(&config(), &[]).1,
-            DEFAULT_CONTAINER_MEMORY_MIB + POD_VM_OVERHEAD_MIB
+            DEFAULT_CONTAINER_MEMORY_MIB + pod_vm_overhead_mib(DEFAULT_CONTAINER_MEMORY_MIB)
         );
     }
 

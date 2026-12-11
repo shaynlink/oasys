@@ -9,9 +9,9 @@
 //! VM (ou la racine Darwin) et la commande est lancée par `oasys-guest-agent`. Les volumes du
 //! kubelet ne sont pas propagés (ni virtiofs vers l'agent, ni montages Darwin).
 
-use crate::config::{CriConfig, POD_VM_OVERHEAD_MIB, VM_LABEL};
+use crate::config::{CriConfig, VM_LABEL};
 use crate::error::{CriError, Result};
-use crate::plan::{PlannedContainer, vm_size};
+use crate::plan::{PlannedContainer, pod_size};
 use oasys_cri_proto::runtime::v1 as cri;
 use oasys_image::ImageRecord;
 use oasys_vmd_client::proto;
@@ -146,8 +146,7 @@ pub fn foreign_size(
     planned: &[PlannedContainer],
     image: &ImageRecord,
 ) -> (u32, u64) {
-    let (cpus, memory_mib) = vm_size(config, planned);
-    let memory_mib = memory_mib.saturating_sub(POD_VM_OVERHEAD_MIB);
+    let (cpus, memory_mib) = pod_size(config, planned);
     match &image.vm {
         Some(vm) => (
             cpus.max(vm.cpu_count),

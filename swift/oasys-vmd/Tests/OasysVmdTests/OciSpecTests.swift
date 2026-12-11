@@ -75,6 +75,18 @@ import Testing
         }
     }
 
+    @Test func execSpecsCarryTheContainerRootAndALinuxSection() throws {
+        let exec = try OciSpecBuilder.build(
+            spec(container: "app", process: "exec-1"), role: .exec(containerID: "app"))
+        #expect(exec.linux != nil)
+        #expect(exec.root?.path == spec(container: "app", process: "exec-1").rootfsTarget)
+        var rootless = spec(container: "app", process: "exec-1")
+        rootless.rootfsTarget = ""
+        #expect(throws: VmdError.self) {
+            try OciSpecBuilder.build(rootless, role: .exec(containerID: "app"))
+        }
+    }
+
     @Test func emptyArgsAreRejected() {
         var empty = spec(container: "app", process: "exec-1")
         empty.args = []

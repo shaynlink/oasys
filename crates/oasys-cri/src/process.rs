@@ -247,6 +247,8 @@ pub fn exec_process(
         vm_id: main.vm_id.clone(),
         process_id: exec_id.into(),
         container_id: main.container_id.clone(),
+        // vminitd résout l'utilisateur de l'exec dans la racine du conteneur visé.
+        rootfs_target: main.rootfs_target.clone(),
         args: cmd,
         env: main.env.clone(),
         cwd: main.cwd.clone(),
@@ -391,5 +393,32 @@ mod tests {
             None
         );
         assert_eq!(scratch_source("/etc/kubernetes.io~empty-dir/x"), None);
+    }
+
+    #[test]
+    fn exec_joins_the_main_container_root() {
+        let main = proto::ProcessSpec {
+            vm_id: "sandbox".into(),
+            process_id: "app".into(),
+            container_id: "app".into(),
+            rootfs_target: "/run/oasys/containers/app/rootfs".into(),
+            env: vec!["PATH=/bin".into()],
+            user: Some(proto::User {
+                uid: 1000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let exec = exec_process(&main, "exec-1", vec!["sh".into()], true);
+        assert_eq!(exec.process_id, "exec-1");
+        assert_eq!(exec.container_id, "app");
+        assert_eq!(exec.rootfs_target, main.rootfs_target);
+        assert_eq!(exec.env, main.env);
+        assert_eq!(exec.user, main.user);
+        assert!(exec.terminal);
+        assert!(
+            exec.log_path.is_empty(),
+            "un exec n'écrit pas dans le journal CRI"
+        );
     }
 }

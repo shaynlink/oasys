@@ -313,7 +313,8 @@ pub fn up(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
     let started = Instant::now();
 
     let vmd_bin = find_binary(paths, "oasys-vmd", options.vmd_bin.as_deref())?;
-    start_daemon(
+    let previous_vmd = daemon_pid(&layout, "oasys-vmd");
+    let vmd = start_daemon(
         &layout,
         "oasys-vmd",
         &vmd_bin,
@@ -328,6 +329,12 @@ pub fn up(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
         &layout.socket("vmd"),
     )?;
     println!("✔ oasys-vmd");
+    // Un nouvel oasys-vmd n'a plus aucune pod-vm : oasys-cri ne réaligne son état sur les VM
+    // qu'à son démarrage (`recover`), il est donc relancé, sinon le kubelet recrée sans fin des
+    // conteneurs dans des VM disparues au lieu de recréer les sandbox.
+    if previous_vmd != Some(vmd) && stop_daemon(&layout, "oasys-cri") {
+        println!("oasys-cri relancé : ses pod-vm ont disparu avec l'ancien oasys-vmd");
+    }
 
     let rt = runtime()?;
     let tools = rt.block_on(async {
@@ -515,8 +522,13 @@ pub fn down(paths: &OasysPaths, purge: bool) -> Result<()> {
         let removed = runtime()?.block_on(async {
             let infra = Infra::open(&layout, "127.0.0.1:5050").await?;
             infra.delete_all().await
-        })?;
-        println!("✔ {removed} VM supprimée(s)");
+        });
+        // Les démons s'arrêtent quoi qu'il arrive : un oasys-cri survivant garderait un état qui
+        // désigne des VM disparues avec oasys-vmd (qui emporte ses VM en s'arrêtant).
+        match removed {
+            Ok(removed) => println!("✔ {removed} VM supprimée(s)"),
+            Err(error) => eprintln!("suppression des VM incomplète : {error:#}"),
+        }
     }
     for daemon in DAEMONS {
         if stop_daemon(&layout, daemon) {

@@ -21,8 +21,18 @@ pub const SCRATCH_SIZE_ANNOTATION: &str = "oasys.dev/scratch-size";
 pub const EBPF_ANNOTATION: &str = "oasys.dev/ebpf";
 /// Label posé sur toutes les VM créées par oasys-cri (réconciliation I5).
 pub const VM_LABEL: &str = "oasys.dev/cri";
-/// Surcoût mémoire d'une pod-vm (noyau + vminitd), déclaré dans la `RuntimeClass oasys`.
-pub const POD_VM_OVERHEAD_MIB: u64 = 48;
+/// Part fixe du surcoût mémoire d'une pod-vm, déclarée dans la `RuntimeClass oasys`
+/// (`overhead.podFixed`). Mesurée dans l'invité (ADR-004) : ~45 MiB que le noyau ne rend pas
+/// disponibles (`MemTotal`) et ~50 MiB occupés par le noyau, vminitd et l'initfs au repos.
+pub const POD_VM_FIXED_OVERHEAD_MIB: u64 = 112;
+
+/// Surcoût mémoire d'une pod-vm pour `pod_mib` MiB demandés par le pod : la part fixe, plus un
+/// huitième pour ce qui croît avec la taille de la VM (tables de pages, structures du noyau, cache
+/// de l'initfs). Sans lui, le conteneur n'a pas sa limite à disposition et, sans swap, le noyau
+/// évince en boucle les pages de son exécutable (blocage silencieux, sans OOM).
+pub fn pod_vm_overhead_mib(pod_mib: u64) -> u64 {
+    POD_VM_FIXED_OVERHEAD_MIB + pod_mib.div_ceil(8)
+}
 /// Mémoire par défaut d'un conteneur sans requests ni limits.
 pub const DEFAULT_CONTAINER_MEMORY_MIB: u64 = 128;
 

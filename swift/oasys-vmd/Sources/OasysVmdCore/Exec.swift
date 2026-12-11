@@ -49,6 +49,7 @@ public enum ExecSession {
             options: nil
         )
         let stdin = try await stdinHandle
+        defer { try? stdin?.close() }
         let outputs: [(FileHandle, Bool)] =
             [(try await stdoutHandle, false)] + [try await stderrHandle].compactMap { $0.map { ($0, true) } }
         _ = try await agent.startProcess(id: spec.processID, containerID: role.containerID)
@@ -62,6 +63,8 @@ public enum ExecSession {
                     continuation.yield(.with { $0.kind = isStderr ? .stderr(data) : .stdout(data) })
                 },
                 onEnd: {
+                    // Les connexions vsock du `VsockListener` ne se ferment pas seules.
+                    try? handle.close()
                     let done = remaining.withLock { count -> Bool in
                         count -= 1
                         return count == 0

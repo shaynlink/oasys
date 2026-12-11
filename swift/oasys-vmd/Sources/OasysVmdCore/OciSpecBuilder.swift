@@ -89,10 +89,17 @@ public enum OciSpecBuilder {
         switch role {
         case .vmRoot:
             return ContainerizationOCI.Spec(process: process)
-        case .exec:
+        case .exec(let containerID):
+            // vminitd n'utilise que `process` pour un exec (il rejoint le conteneur existant), mais
+            // exige `linux` et résout l'utilisateur dans `<root>/etc/passwd` : la racine est celle du
+            // conteneur visé.
+            guard spec.rootfsTarget.hasPrefix("/") else {
+                throw VmdError.invalidArgument("exec dans \(containerID) : rootfs_target du conteneur requis")
+            }
             return ContainerizationOCI.Spec(
                 process: process,
-                root: ContainerizationOCI.Root(path: spec.rootfsTarget, readonly: false)
+                root: ContainerizationOCI.Root(path: spec.rootfsTarget, readonly: false),
+                linux: ContainerizationOCI.Linux()
             )
         case .containerInit(let containerID):
             guard spec.rootfsTarget.hasPrefix("/") else {

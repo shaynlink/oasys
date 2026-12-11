@@ -501,7 +501,10 @@ async fn kubelet_lifecycle_end_to_end() {
         ["c-app", "oasys-scratch"]
     );
     assert!(h.fake.state().mounted.contains("/run/oasys/scratch"));
-    assert_eq!(vm_spec.memory_mib, 128 + 48);
+    assert_eq!(
+        vm_spec.memory_mib,
+        128 + oasys_cri::config::pod_vm_overhead_mib(128)
+    );
 
     let refused = h
         .client

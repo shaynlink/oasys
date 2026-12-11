@@ -1,5 +1,6 @@
-# RuntimeClass appliquée par `oasys cri up` (PR 25). overhead.podFixed.memory = surcoût d'une
-# pod-vm (noyau + vminitd), ADR-004 ; le scheduler l'ajoute aux requests de chaque pod.
+# RuntimeClass appliquée par `oasys cri up` (PR 25). overhead.podFixed.memory = part fixe du
+# surcoût d'une pod-vm (POD_VM_FIXED_OVERHEAD_MIB, ADR-004) ; le scheduler l'ajoute aux requests
+# de chaque pod. La part proportionnelle (1/8 du pod) n'est pas exprimable ici.
 apiVersion: node.k8s.io/v1
 kind: RuntimeClass
 metadata:
@@ -7,7 +8,7 @@ metadata:
 handler: oasys
 overhead:
   podFixed:
-    memory: 48Mi
+    memory: 112Mi
     cpu: 10m
 scheduling:
   nodeSelector:

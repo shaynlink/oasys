@@ -172,9 +172,11 @@ CRI (`<RFC3339Nano> <stream> <F|P> <ligne>`). Le kubelet le lit via le montage v
 
 ### 2.7 Overhead mémoire
 
-`vm_memory = Σ limits.memory des conteneurs (ou requests, sinon 128 MiB) + 48 MiB`
-(constante `POD_VM_OVERHEAD_MIB`, mesurée en PR 9 et ajustée dans DECISIONS.md).
-Le kubelet déclare `PodOverhead` via la `RuntimeClass oasys` (`overhead.podFixed.memory: 48Mi`).
+`vm_memory = pod + 112 MiB + pod / 8`, où `pod = Σ limits.memory des conteneurs (ou requests,
+sinon 128 MiB)` (`pod_vm_overhead_mib`, ADR-004). Les 48 MiB mesurés en PR 9 étaient l'empreinte
+hôte d'une VM vide ; dans l'invité, ~45 MiB ne sont jamais disponibles et ~50 MiB sont pris au
+repos, et un pod limité à 96 Mi (CoreDNS) se bloquait faute de mémoire.
+Le kubelet déclare `PodOverhead` via la `RuntimeClass oasys` (`overhead.podFixed.memory: 112Mi`).
 
 ---
 

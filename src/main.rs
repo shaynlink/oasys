@@ -63,11 +63,16 @@ fn main() -> Result<()> {
     // installé explicitement ; l'erreur signale seulement un fournisseur déjà installé.
     let _ = rustls::crypto::ring::default_provider().install_default();
     // Traces des bibliothèques (hyper, h2, tonic, kube) sur stderr, filtrées par RUST_LOG : la
-    // sortie normale de la CLI reste inchangée tant que RUST_LOG n'est pas positionné.
+    // sortie normale de la CLI reste inchangée tant que RUST_LOG n'est pas positionné. La cible
+    // `sqlite` (journal global de SQLite relayé par liliadb) signale chaque instruction en échec,
+    // y compris les migrations idempotentes que liliadb ignore ; les vraies erreurs remontent par
+    // les `Result` de liliadb. Sans couleurs quand stderr est un fichier (journaux launchd).
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn,sqlite=off".into()),
         )
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_writer(std::io::stderr)
         .init();
     let start = std::time::Instant::now();

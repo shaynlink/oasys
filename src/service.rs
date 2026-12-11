@@ -314,16 +314,24 @@ pub fn install(paths: &OasysPaths, options: &ServiceOptions) -> Result<()> {
     Ok(())
 }
 
+/// zot n'écoute qu'après son passage de GC au démarrage, qui dure plusieurs dizaines de secondes
+/// sur un stockage chargé (mesuré : ~40 s).
+const REGISTRY_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
 fn wait_for_registry() -> Result<()> {
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], REGISTRY_PORT));
-    for _ in 0..60 {
+    let deadline = std::time::Instant::now() + REGISTRY_START_TIMEOUT;
+    while std::time::Instant::now() < deadline {
         if std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(1)).is_ok()
         {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    bail!("le registre ne répond pas sur {address} — journal : ~/.oasys/logs/registry.log")
+    bail!(
+        "le registre ne répond pas sur {address} après {} s — journal : ~/.oasys/logs/registry.log",
+        REGISTRY_START_TIMEOUT.as_secs()
+    )
 }
 
 /// Réécrit et recharge les agents avec les options enregistrées (après `oasys upgrade`).

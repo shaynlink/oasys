@@ -56,16 +56,19 @@ refusé avec `FailedPrecondition`.
 Le scheduler raisonne sur la capacité du nœud et les requests ; chaque pod coûte en plus un noyau
 et vminitd.
 ### Décision
-- `POD_VM_OVERHEAD_MIB = 48`, déclaré dans `RuntimeClass oasys` (`overhead.podFixed`).
+- Surcoût = `POD_VM_FIXED_OVERHEAD_MIB` (112 MiB, déclaré dans `RuntimeClass oasys`,
+  `overhead.podFixed`) + 1/8 de la mémoire du pod.
 - Mémoire de la VM = max(somme des limites applicatives, plus gros init), 128 MiB par conteneur
-  sans limite, + 48 MiB. vCPU = somme des limites CPU arrondie au supérieur, bornée par l'hôte.
+  sans limite, + ce surcoût. vCPU = somme des limites CPU arrondie au supérieur, bornée par l'hôte.
   Les ressources pod-level envoyées par le kubelet priment.
 - La node-vm annonce les cœurs de l'hôte et 75 % de sa RAM : la mémoire d'une VM n'est engagée
   qu'à l'usage (le kubelet n'en consomme qu'une fraction), et cette capacité est celle que les
   pod-vm se partagent réellement.
 ### Conséquences
-La surréservation reste possible si les pods n'ont pas de limites ; la valeur de 48 MiB doit être
-remesurée avec `oasys_pod_vm_memory_bytes` à chaque montée de noyau.
+La surréservation reste possible si les pods n'ont pas de limites. Le surcoût se remesure dans
+l'invité à chaque montée de noyau : `MemAvailable` d'un pod limité à 96 Mi, 256 Mi et 1 Gi doit
+rester au-dessus de sa limite (avec l'ancien surcoût fixe de 48 MiB : 50, 207 et 862 MiB ; avec
+112 MiB + 1/8 : 128, 299 et 1 046 MiB).
 
 ## ADR-005 — Écarts d'API et streaming
 ### Contexte

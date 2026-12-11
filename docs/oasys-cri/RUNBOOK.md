@@ -57,6 +57,14 @@ Pannes courantes :
   d'outils doit exister (`--tools`).
 - **Volume vide côté pod** : le lien `…/volumes/kubernetes.io~csi/<pv>/mount` doit pointer vers
   `/var/lib/oasys/volumes/<pv>` (ADR-007).
+- **`vmnet_network_create: … 1001`** dans `oasys-vmd.log` : macOS n'a pas encore libéré le
+  réseau 10.244.0.0/16 de l'oasys-vmd précédent. D'ordinaire c'est l'affaire de quelques
+  secondes, et `oasys cri run` réessaie toutes les 30 s. Si l'erreur dure plus de quelques
+  minutes, relever l'état puis relancer le service réseau de macOS (le cluster repart seul) :
+  ```bash
+  ifconfig -a > ~/vmnet-ifconfig.txt; netstat -rn -f inet > ~/vmnet-routes.txt
+  sudo killall InternetSharing
+  ```
 
 ## Infra permanente (launchd)
 Registre, cluster et gateway tournent en agents launchd de ta session : relancés s'ils tombent,
