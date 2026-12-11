@@ -66,11 +66,13 @@ fn main() -> Result<()> {
     // sortie normale de la CLI reste inchangée tant que RUST_LOG n'est pas positionné. La cible
     // `sqlite` (journal global de SQLite relayé par liliadb) signale chaque instruction en échec,
     // y compris les migrations idempotentes que liliadb ignore ; les vraies erreurs remontent par
-    // les `Result` de liliadb. Sans couleurs quand stderr est un fichier (journaux launchd).
+    // les `Result` de liliadb. De même, `kube_client::client::builder` journalise chaque échec de
+    // connexion, attendu pendant les attentes de démarrage et renvoyé à l'appelant de toute façon.
+    // Sans couleurs quand stderr est un fichier (journaux launchd).
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn,sqlite=off".into()),
+                .unwrap_or_else(|_| "warn,sqlite=off,kube_client::client::builder=off".into()),
         )
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_writer(std::io::stderr)
