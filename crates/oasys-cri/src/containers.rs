@@ -1,14 +1,17 @@
 use crate::error::{CriError, Result, io};
-use crate::plan::{PlannedContainer, disk_id};
+use crate::kube_pods::{claim_volume, get_pod};
+use crate::plan::{PlannedContainer, SubPathVolume, disk_id, subpath_target};
 use crate::process::{
-    ContainerProcess, container_mounts, container_process, exec_process, rootfs_target, stop_signal,
+    ContainerProcess, container_mounts, container_process, exec_process, rootfs_target,
+    stop_signal, subpath_ref, subpath_source,
 };
 use crate::runtime::{Runtime, new_id, now_ns};
-use crate::state::{ContainerRecord, ContainerState, MountRecord, SandboxState};
+use crate::state::{ContainerRecord, ContainerState, MountRecord, SandboxRecord, SandboxState};
 use base64::Engine;
 use oasys_cri_proto::runtime::v1 as cri;
 use oasys_vmd_client::proto;
 use prost::Message;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -139,6 +142,52 @@ impl Runtime {
         })
     }
 
+    /// Sources des montages `subPath` (ADR-016), relues dans le Pod et ses PVC : le bind du
+    /// kubelet reste dans la node-vm.
+    async fn resolve_subpaths(
+        &self,
+        sandbox: &SandboxRecord,
+        mounts: &[cri::Mount],
+    ) -> Result<HashMap<String, proto::ProcessMount>> {
+        let refs: Vec<_> = mounts
+            .iter()
+            .filter_map(|m| subpath_ref(&m.host_path).map(|r| (m.host_path.clone(), r)))
+            .collect();
+        if refs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let client = self.kube.as_ref().ok_or_else(|| {
+            CriError::FailedPrecondition("montage subPath sans API Kubernetes (ADR-016)".into())
+        })?;
+        let pod = get_pod(client, &sandbox.namespace, &sandbox.name, &sandbox.uid)
+            .await?
+            .ok_or_else(|| CriError::NotFound {
+                kind: "Pod",
+                id: format!("{}/{}", sandbox.namespace, sandbox.name),
+            })?;
+        let mut resolved = HashMap::new();
+        for (host_path, reference) in refs {
+            let target = subpath_target(&pod, &reference.container, reference.index)?;
+            if reference.pod_uid != sandbox.uid || target.volume != reference.volume {
+                return Err(CriError::InvalidArgument(format!(
+                    "montage subPath {host_path} étranger au Pod {}",
+                    sandbox.name
+                )));
+            }
+            let pv = match &target.kind {
+                SubPathVolume::Claim(claim) => {
+                    claim_volume(client, &sandbox.namespace, claim).await?
+                }
+                _ => None,
+            };
+            resolved.insert(
+                host_path,
+                subpath_source(&reference.pod_uid, &target, pv.as_deref())?,
+            );
+        }
+        Ok(resolved)
+    }
+
     pub async fn create_container(&self, request: cri::CreateContainerRequest) -> Result<String> {
         let mut sandbox = self.sandbox(&request.pod_sandbox_id)?;
         if sandbox.state != SandboxState::Ready {
@@ -169,7 +218,8 @@ impl Runtime {
         let linux = sandbox.guest.is_linux();
         // Hors Linux, les volumes du kubelet ne sont pas propagés (ADR-010).
         let mounts = if linux {
-            container_mounts(&self.config, &config.mounts)?
+            let subpaths = self.resolve_subpaths(&sandbox, &config.mounts).await?;
+            container_mounts(&self.config, &config.mounts, &subpaths)?
         } else {
             vec![]
         };

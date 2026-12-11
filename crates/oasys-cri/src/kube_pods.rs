@@ -1,7 +1,7 @@
 use crate::error::Result;
 use crate::plan::{EmptyDir, PlannedContainer, empty_dirs_from_pod, plan_from_pod};
 use base64::Engine;
-use k8s_openapi::api::core::v1::{Pod, Secret};
+use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod, Secret};
 use kube::{Api, Client};
 use oasys_image::RegistryAuth;
 
@@ -67,6 +67,31 @@ pub fn auth_for(auths: &[(String, RegistryAuth)], registry: &str) -> RegistryAut
         .unwrap_or(RegistryAuth::Anonymous)
 }
 
+/// Le Pod `namespace/name` s'il existe avec cet UID.
+pub async fn get_pod(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+    uid: &str,
+) -> Result<Option<Pod>> {
+    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    Ok(pods
+        .get_opt(name)
+        .await?
+        .filter(|pod| pod.metadata.uid.as_deref() == Some(uid)))
+}
+
+/// Volume (PV) lié à la claim, `None` tant qu'elle n'est pas liée.
+pub async fn claim_volume(client: &Client, namespace: &str, claim: &str) -> Result<Option<String>> {
+    let claims: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), namespace);
+    Ok(claims
+        .get_opt(claim)
+        .await?
+        .and_then(|pvc| pvc.spec)
+        .and_then(|spec| spec.volume_name)
+        .filter(|name| !name.is_empty()))
+}
+
 /// Lit le Pod (vérifie l'UID) et ses `imagePullSecrets`. `None` si le Pod n'existe pas dans l'API.
 pub async fn fetch_pod(
     client: &Client,
@@ -74,13 +99,9 @@ pub async fn fetch_pod(
     name: &str,
     uid: &str,
 ) -> Result<Option<PodInfo>> {
-    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
-    let Some(pod) = pods.get_opt(name).await? else {
+    let Some(pod) = get_pod(client, namespace, name, uid).await? else {
         return Ok(None);
     };
-    if pod.metadata.uid.as_deref() != Some(uid) {
-        return Ok(None);
-    }
     let secrets: Api<Secret> = Api::namespaced(client.clone(), namespace);
     let mut auths = Vec::new();
     for reference in pod

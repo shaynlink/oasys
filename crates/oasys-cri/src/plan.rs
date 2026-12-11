@@ -248,6 +248,108 @@ pub fn empty_dirs_from_pod(pod: &Pod) -> Vec<EmptyDir> {
         .collect()
 }
 
+/// Volume visé par un montage `subPath` (ADR-016).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubPathVolume {
+    /// Dossier peuplé par le kubelet : `volumes/<plugin>/<volume>` (configMap, secret…).
+    Kubelet(&'static str),
+    /// emptyDir sur le disque scratch de la pod-vm.
+    EmptyDir,
+    /// PVC (pilote CSI oasys) : nom de la claim.
+    Claim(String),
+}
+
+/// Cible d'un montage `subPath` : volume du Pod et chemin relatif dans celui-ci.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubPathTarget {
+    pub volume: String,
+    pub kind: SubPathVolume,
+    pub sub_path: String,
+}
+
+/// Le kubelet monte un `subPath` en bind dans la node-vm (`volume-subpaths/<volume>/
+/// <conteneur>/<index>`), invisible de la pod-vm : la cible est relue dans le Pod, `index`
+/// étant celui du montage dans `volumeMounts` du conteneur.
+pub fn subpath_target(pod: &Pod, container: &str, index: usize) -> Result<SubPathTarget> {
+    let spec = pod
+        .spec
+        .as_ref()
+        .ok_or_else(|| CriError::InvalidArgument("Pod sans spec".into()))?;
+    let mounts = spec
+        .containers
+        .iter()
+        .chain(spec.init_containers.iter().flatten())
+        .find(|c| c.name == container)
+        .map(|c| c.volume_mounts.as_deref().unwrap_or_default())
+        .or_else(|| {
+            spec.ephemeral_containers
+                .iter()
+                .flatten()
+                .find(|c| c.name == container)
+                .map(|c| c.volume_mounts.as_deref().unwrap_or_default())
+        })
+        .ok_or_else(|| CriError::NotFound {
+            kind: "conteneur du Pod",
+            id: container.into(),
+        })?;
+    let mount = mounts.get(index).ok_or_else(|| {
+        CriError::InvalidArgument(format!("{container} : volumeMounts[{index}] absent du Pod"))
+    })?;
+    if mount
+        .sub_path_expr
+        .as_deref()
+        .is_some_and(|e| !e.is_empty())
+    {
+        return Err(CriError::Unimplemented {
+            method: "CreateContainer",
+            reason: "subPathExpr (seul subPath est pris en charge, ADR-016)",
+        });
+    }
+    let sub_path = mount.sub_path.clone().unwrap_or_default();
+    let valid = !sub_path.is_empty()
+        && !sub_path.starts_with('/')
+        && sub_path
+            .split('/')
+            .all(|s| !s.is_empty() && s != "." && s != "..");
+    if !valid {
+        return Err(CriError::InvalidArgument(format!(
+            "{container} : subPath {sub_path:?} invalide"
+        )));
+    }
+    let volume = spec
+        .volumes
+        .iter()
+        .flatten()
+        .find(|v| v.name == mount.name)
+        .ok_or_else(|| CriError::NotFound {
+            kind: "volume du Pod",
+            id: mount.name.clone(),
+        })?;
+    let kind = if volume.config_map.is_some() {
+        SubPathVolume::Kubelet("kubernetes.io~configmap")
+    } else if volume.secret.is_some() {
+        SubPathVolume::Kubelet("kubernetes.io~secret")
+    } else if volume.projected.is_some() {
+        SubPathVolume::Kubelet("kubernetes.io~projected")
+    } else if volume.downward_api.is_some() {
+        SubPathVolume::Kubelet("kubernetes.io~downward-api")
+    } else if volume.empty_dir.is_some() {
+        SubPathVolume::EmptyDir
+    } else if let Some(claim) = &volume.persistent_volume_claim {
+        SubPathVolume::Claim(claim.claim_name.clone())
+    } else {
+        return Err(CriError::Unimplemented {
+            method: "CreateContainer",
+            reason: "subPath sur ce type de volume (configMap, secret, projected, downwardAPI, emptyDir, PVC seulement)",
+        });
+    };
+    Ok(SubPathTarget {
+        volume: volume.name.clone(),
+        kind,
+        sub_path,
+    })
+}
+
 /// Capacité du disque scratch : annotation `oasys.dev/scratch-size` (quantité), sinon 20 GiB.
 pub fn scratch_capacity(config: &cri::PodSandboxConfig) -> u64 {
     config
@@ -420,6 +522,55 @@ mod tests {
             }
         }))
         .expect("pod")
+    }
+
+    #[test]
+    fn subpath_targets_are_read_from_the_pod() {
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "m", "namespace": "o", "uid": "u"},
+            "spec": {
+                "initContainers": [{"name": "init", "image": "busybox",
+                    "volumeMounts": [{"name": "data", "mountPath": "/d", "subPath": "a/b"}]}],
+                "containers": [{"name": "mimir", "image": "mimir", "volumeMounts": [
+                    {"name": "config", "mountPath": "/etc/mimir/mimir.yaml", "subPath": "mimir.yaml"},
+                    {"name": "pg", "mountPath": "/pg", "subPath": "pgdata"},
+                    {"name": "config", "mountPath": "/x", "subPath": "../etc"},
+                    {"name": "config", "mountPath": "/y", "subPathExpr": "$(POD)"}
+                ]}],
+                "volumes": [
+                    {"name": "config", "configMap": {"name": "c"}},
+                    {"name": "data", "emptyDir": {}},
+                    {"name": "pg", "persistentVolumeClaim": {"claimName": "pg-0"}}
+                ]
+            }
+        }))
+        .expect("pod");
+        assert_eq!(
+            subpath_target(&pod, "mimir", 0).expect("configMap"),
+            SubPathTarget {
+                volume: "config".into(),
+                kind: SubPathVolume::Kubelet("kubernetes.io~configmap"),
+                sub_path: "mimir.yaml".into(),
+            }
+        );
+        assert_eq!(
+            subpath_target(&pod, "mimir", 1).expect("pvc").kind,
+            SubPathVolume::Claim("pg-0".into())
+        );
+        assert_eq!(
+            subpath_target(&pod, "init", 0).expect("emptyDir").kind,
+            SubPathVolume::EmptyDir
+        );
+        assert!(matches!(
+            subpath_target(&pod, "mimir", 2),
+            Err(CriError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            subpath_target(&pod, "mimir", 3),
+            Err(CriError::Unimplemented { .. })
+        ));
+        assert!(subpath_target(&pod, "mimir", 9).is_err());
+        assert!(subpath_target(&pod, "ghost", 0).is_err());
     }
 
     #[test]

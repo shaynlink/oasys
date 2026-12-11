@@ -268,3 +268,21 @@ redimensionnement en place (`InPlacePodVerticalScaling`, verrouillé à true). A
 ### Conséquences
 Changer les ressources d'un pod revient à le recréer, comme avant l'arrivée du redimensionnement
 en place.
+
+## ADR-016 — Montages `subPath` résolus depuis le Pod
+### Contexte
+Le kubelet monte un `subPath` en bind dans la node-vm (`pods/<uid>/volume-subpaths/<volume>/
+<conteneur>/<index>`). Ce montage ne traverse pas le partage virtiofs : la pod-vm n'y voit que le
+fichier vide qui lui sert de point de montage (configurations de Mimir, Tempo, k6… vides).
+### Décision
+- `CreateContainer` relit le Pod dans l'API : `index` désigne le montage dans `volumeMounts` du
+  conteneur, d'où le volume et le `subPath`.
+- La source devient le chemin réel dans la pod-vm : `volumes/kubernetes.io~<plugin>/<volume>/
+  <subPath>` (configMap, secret, projected, downwardAPI), le disque scratch (emptyDir) ou
+  `kubernetes.io~csi/<pv>/mount/<subPath>` (PVC, volume lu sur la claim) ; pour ces deux
+  derniers, la source est créée si besoin, comme le fait le kubelet.
+- `subPathExpr` et les autres types de volume renvoient `Unimplemented` ; sans API, un montage
+  `subPath` échoue (`FailedPrecondition`), le kubelet réessaie.
+### Conséquences
+Comme dans Kubernetes, un fichier configMap monté en `subPath` n'est pas mis à jour : la
+source est le lien du volume résolu au montage.

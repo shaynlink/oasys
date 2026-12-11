@@ -1,9 +1,10 @@
 use crate::config::{CriConfig, GUEST_KUBELET_ROOT, GUEST_SCRATCH};
 use crate::error::{CriError, Result};
-use crate::plan::EmptyDir;
+use crate::plan::{EmptyDir, SubPathTarget, SubPathVolume};
 use oasys_cri_proto::runtime::v1 as cri;
 use oasys_image::RuntimeConfig;
 use oasys_vmd_client::proto;
+use std::collections::HashMap;
 
 /// Point de montage du rootfs d'un conteneur dans la pod-vm.
 pub fn rootfs_target(container_id: &str) -> String {
@@ -119,12 +120,78 @@ pub fn scratch_directories(mounts: &[proto::ProcessMount]) -> Vec<EmptyDir> {
         .collect()
 }
 
+/// Montage `subPath` du kubelet : `<racine>/pods/<uid>/volume-subpaths/<volume>/<conteneur>/<index>`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SubPathRef {
+    pub pod_uid: String,
+    pub volume: String,
+    pub container: String,
+    pub index: usize,
+}
+
+pub fn subpath_ref(host_path: &str) -> Option<SubPathRef> {
+    let rest = host_path
+        .strip_prefix(GUEST_KUBELET_ROOT)?
+        .strip_prefix("/pods/")?;
+    let (pod_uid, rest) = rest.split_once("/volume-subpaths/")?;
+    let mut parts = rest.split('/');
+    let (Some(volume), Some(container), Some(index), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    Some(SubPathRef {
+        pod_uid: pod_uid.into(),
+        volume: volume.into(),
+        container: container.into(),
+        index: index.parse().ok()?,
+    })
+}
+
+/// Source d'un montage subPath dans la pod-vm (ADR-016) : le fichier ou dossier du volume
+/// sur le partage du kubelet (`pv` : volume lié à la claim), ou sur le disque scratch.
+pub fn subpath_source(
+    pod_uid: &str,
+    target: &SubPathTarget,
+    pv: Option<&str>,
+) -> Result<proto::ProcessMount> {
+    let pod = format!("{GUEST_KUBELET_ROOT}/pods/{pod_uid}/volumes");
+    let (source, ensure_source) = match &target.kind {
+        SubPathVolume::Kubelet(plugin) => (
+            format!("{pod}/{plugin}/{}/{}", target.volume, target.sub_path),
+            false,
+        ),
+        SubPathVolume::EmptyDir => {
+            let dir = crate::plan::scratch_dir(&target.volume).ok_or_else(|| {
+                CriError::InvalidArgument(format!("emptyDir {} invalide", target.volume))
+            })?;
+            (format!("{GUEST_SCRATCH}{dir}/{}", target.sub_path), true)
+        }
+        SubPathVolume::Claim(claim) => {
+            let pv = pv.ok_or_else(|| {
+                CriError::FailedPrecondition(format!("PVC {claim} sans volume lié"))
+            })?;
+            (
+                format!("{pod}/kubernetes.io~csi/{pv}/mount/{}", target.sub_path),
+                true,
+            )
+        }
+    };
+    Ok(proto::ProcessMount {
+        source,
+        destination: String::new(),
+        read_only: false,
+        ensure_source,
+    })
+}
+
 /// Valide et traduit les montages kubelet (I3) : seuls les chemins partagés sont acceptés,
 /// et ils sont identiques dans la node-vm et dans la pod-vm. Les emptyDir sont redirigés vers
-/// le disque scratch de la VM.
+/// le disque scratch de la VM. `subpaths` : sources des montages `subPath`, par `host_path`.
 pub fn container_mounts(
     config: &CriConfig,
     mounts: &[cri::Mount],
+    subpaths: &HashMap<String, proto::ProcessMount>,
 ) -> Result<Vec<proto::ProcessMount>> {
     mounts
         .iter()
@@ -133,6 +200,19 @@ pub fn container_mounts(
                 return Err(CriError::Unimplemented {
                     method: "CreateContainer",
                     reason: "volumes de type image (ADR-005)",
+                });
+            }
+            if subpath_ref(&mount.host_path).is_some() {
+                let resolved = subpaths.get(&mount.host_path).ok_or_else(|| {
+                    CriError::FailedPrecondition(format!(
+                        "montage subPath {} sans le Pod de l'API (ADR-016)",
+                        mount.host_path
+                    ))
+                })?;
+                return Ok(proto::ProcessMount {
+                    destination: mount.container_path.clone(),
+                    read_only: mount.readonly,
+                    ..resolved.clone()
                 });
             }
             if let Some(source) = scratch_source(&mount.host_path) {
@@ -424,12 +504,81 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            &HashMap::new(),
         )
         .expect("mounts");
         assert_eq!(
             scratch_directories(&mounts),
             [EmptyDir::on_disk("/empty-dir/run".into())]
         );
+    }
+
+    #[test]
+    fn subpath_mounts_use_the_volume_instead_of_the_node_bind_mount() {
+        let host_path = "/var/lib/kubelet/pods/u1/volume-subpaths/config/mimir/0";
+        assert_eq!(
+            subpath_ref(host_path),
+            Some(SubPathRef {
+                pod_uid: "u1".into(),
+                volume: "config".into(),
+                container: "mimir".into(),
+                index: 0,
+            })
+        );
+        assert_eq!(subpath_ref("/var/lib/kubelet/pods/u1/volumes/x/y"), None);
+        assert_eq!(
+            subpath_ref("/var/lib/kubelet/pods/u1/volume-subpaths/a/b/x"),
+            None
+        );
+
+        let target = |kind| SubPathTarget {
+            volume: "config".into(),
+            kind,
+            sub_path: "mimir.yaml".into(),
+        };
+        let config_map = subpath_source(
+            "u1",
+            &target(SubPathVolume::Kubelet("kubernetes.io~configmap")),
+            None,
+        )
+        .expect("configMap");
+        assert_eq!(
+            config_map.source,
+            "/var/lib/kubelet/pods/u1/volumes/kubernetes.io~configmap/config/mimir.yaml"
+        );
+        assert!(!config_map.ensure_source);
+        let scratch =
+            subpath_source("u1", &target(SubPathVolume::EmptyDir), None).expect("emptyDir");
+        assert_eq!(
+            scratch.source,
+            "/run/oasys/scratch/empty-dir/config/mimir.yaml"
+        );
+        assert!(scratch.ensure_source);
+        let claim = target(SubPathVolume::Claim("pg-0".into()));
+        assert!(subpath_source("u1", &claim, None).is_err());
+        assert_eq!(
+            subpath_source("u1", &claim, Some("pvc-1"))
+                .expect("pvc")
+                .source,
+            "/var/lib/kubelet/pods/u1/volumes/kubernetes.io~csi/pvc-1/mount/mimir.yaml"
+        );
+
+        let config = crate::config::tests::config();
+        let mount = cri::Mount {
+            host_path: host_path.into(),
+            container_path: "/etc/mimir/mimir.yaml".into(),
+            readonly: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            container_mounts(&config, std::slice::from_ref(&mount), &HashMap::new()),
+            Err(CriError::FailedPrecondition(_))
+        ));
+        let resolved = HashMap::from([(host_path.to_string(), config_map)]);
+        let mounts = container_mounts(&config, &[mount], &resolved).expect("mounts");
+        assert_eq!(mounts[0].destination, "/etc/mimir/mimir.yaml");
+        assert!(mounts[0].read_only);
+        assert!(mounts[0].source.ends_with("/config/mimir.yaml"));
     }
 
     #[test]
