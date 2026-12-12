@@ -155,6 +155,25 @@ fn sso_unavailable() -> Response<Body> {
     )
 }
 
+/// Retour de Dex pour « Cet appareil » : le seul chemin où le certificat client est indispensable.
+fn needs_device_certificate(path: &str) -> bool {
+    path == "/dex/callback/device"
+}
+
+/// Remplace l'erreur 500 de Dex quand le navigateur n'a présenté aucun certificat client.
+fn device_certificate_missing() -> Response<Body> {
+    text(
+        StatusCode::FORBIDDEN,
+        "Oasys : ce navigateur n'a présenté aucun certificat d'appareil.\n\n\
+         1. Appareil pas encore inscrit : `oasys device enroll --email <adresse>`, puis les \
+         commandes `security` affichées.\n\
+         2. Appareil déjà inscrit : quitte complètement le navigateur (⌘Q) et rouvre-le. Il garde \
+         en mémoire l'absence de certificat jusqu'à son redémarrage.\n\
+         3. Recommence la connexion depuis le début et choisis « Cet appareil ».\n"
+            .into(),
+    )
+}
+
 fn redirect(status: StatusCode, location: &str) -> Response<Body> {
     let mut resp = Response::new(empty());
     *resp.status_mut() = status;
@@ -412,6 +431,12 @@ impl Proxy {
             }
         }
         if route.device_identity
+            && conn.device.is_none()
+            && needs_device_certificate(req.uri().path())
+        {
+            return device_certificate_missing();
+        }
+        if route.device_identity
             && let (Some(device), Some(names)) = (&conn.device, &self.device_headers)
         {
             let headers = req.headers_mut();
@@ -667,6 +692,21 @@ mod tests {
         strip_hop_by_hop(&mut headers, false);
         assert!(!headers.contains_key("upgrade"));
         assert!(!headers.contains_key("connection"));
+    }
+
+    #[test]
+    fn only_the_device_callback_requires_a_certificate() {
+        assert!(needs_device_certificate("/dex/callback/device"));
+        // Session Dex existante, passkey et device code : sans certificat.
+        for path in [
+            "/dex/auth/device",
+            "/dex/callback",
+            "/dex/device/callback",
+            "/dex/device",
+        ] {
+            assert!(!needs_device_certificate(path), "{path}");
+        }
+        assert_eq!(device_certificate_missing().status(), StatusCode::FORBIDDEN);
     }
 
     #[test]

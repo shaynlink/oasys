@@ -215,7 +215,8 @@ fn run_cli(cli: Cli) -> Result<()> {
                 );
                 println!("  security set-identity-preference -c '{name}' -s 'https://dex.{tld}/'");
                 println!(
-                    "\nAu premier usage, macOS demande l'accès à la clé : « Toujours autoriser ». \
+                    "\nQuitte ensuite complètement le navigateur (⌘Q) et rouvre-le : il ne voit le \
+                     certificat qu'après un redémarrage. Au premier usage, macOS demande l'accès à la clé : « Toujours autoriser ». \
                      Sur la page de connexion, choisis ensuite « Cet appareil »."
                 );
             }

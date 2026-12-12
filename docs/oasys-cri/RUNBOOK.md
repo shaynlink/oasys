@@ -134,7 +134,7 @@ Dex (`https://dex.oasys/dex`) authentifie les sites, la CLI et kubectl, de trois
 - **passkey / Touch ID** (Pocket ID) : `oasys platform install dex`, puis créer son compte et sa
   passkey sur `https://id.oasys` ;
 - **« Cet appareil »** (certificat client) : `oasys device enroll --email <adresse>`, puis lancer
-  les commandes `security` affichées. `oasys device list` et `oasys device revoke <nom>` ;
+  les commandes `security` affichées et redémarrer le navigateur (⌘Q). `oasys device list` et `oasys device revoke <nom>` ;
 - **compte local** de secours de Dex.
 
 Sites : `oasys platform install oauth2-proxy`. Le gateway protège les Ingress annotés
