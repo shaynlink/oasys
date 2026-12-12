@@ -55,6 +55,8 @@ A long-running VM host (Kubernetes runtime running one VM per pod) cannot restar
 crash without root intervention or a reboot.
 
 ## Attachments
-- `diag-*/` (ifconfig, routes, processes, InternetSharing/vmnet log of the last hour)
-- `com.apple.vmnet.plist` (`sudo plutil -p …`)
-- sysdiagnose taken while subnets were blocked
+- `main.swift`, `ent.plist`, and `repro.sh`
+- `diag-20261211-012938/` (ifconfig, routes, processes, InternetSharing/vmnet log
+  of the last hour, and `vmnet-plist.txt`)
+- `/private/var/tmp/sysdiagnose_2026.12.11_01-31-16+0100_macOS_Mac_26B131.tar.gz`
+  (taken while the subnets were blocked)
