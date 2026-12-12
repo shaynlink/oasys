@@ -29,6 +29,11 @@ pub enum Command {
         #[command(subcommand)]
         action: CaCommand,
     },
+    /// Certificats d'appareil : connexion « Cet appareil » à Dex, sans mot de passe
+    Device {
+        #[command(subcommand)]
+        action: DeviceCommand,
+    },
     /// Gestion DNS interne (sans .local) et serveur UDP local
     Dns {
         #[command(subcommand)]
@@ -276,6 +281,29 @@ pub struct ManifestFileArg {
     /// Chemin vers oasys.yaml
     #[arg(short, long, default_value = "oasys.yaml")]
     pub file: PathBuf,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DeviceCommand {
+    /// Émet le certificat client de cet appareil (CA « Appareils ») et le prépare pour le Trousseau
+    Enroll {
+        /// Adresse e-mail de l'identité portée par le certificat
+        #[arg(long)]
+        email: String,
+        /// Nom de l'appareil (défaut : nom local du Mac)
+        #[arg(long)]
+        name: Option<String>,
+        /// TLD des services Oasys (pour la préférence d'identité de dex.<tld>)
+        #[arg(long, default_value = "oasys")]
+        tld: String,
+    },
+    /// Liste les appareils inscrits et l'état de leurs certificats
+    List,
+    /// Révoque les certificats d'un appareil (le gateway les refuse aussitôt)
+    Revoke {
+        /// Nom de l'appareil
+        name: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

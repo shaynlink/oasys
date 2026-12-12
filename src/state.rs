@@ -41,6 +41,15 @@ impl OasysPaths {
         self.pki_dir().join("device-ca.crt")
     }
 
+    pub fn device_ca_key(&self) -> PathBuf {
+        self.pki_dir().join("device-ca.key")
+    }
+
+    /// Liste de révocation des certificats d'appareil (vérifiée par le gateway).
+    pub fn device_ca_crl(&self) -> PathBuf {
+        self.pki_dir().join("device-ca.crl")
+    }
+
     pub fn domain_cert_dir(&self, domain: &str) -> PathBuf {
         self.pki_dir().join("certs").join(domain)
     }

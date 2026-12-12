@@ -353,7 +353,10 @@ fn dex_values(ctx: &PlatformContext<'_>) -> Result<Value> {
             },
             "telemetry": {"http": "0.0.0.0:5558"},
             "oauth2": {"skipApprovalScreen": true},
-            "connectors": [crate::pocket_id::dex_connector(secrets, ctx.tld)?],
+            "connectors": [
+                crate::pocket_id::dex_connector(secrets, ctx.tld)?,
+                crate::device::dex_connector(ctx.paths)?
+            ],
             // Compte admin de secours (mot de passe), à côté des passkeys.
             "enablePasswordDB": true,
             "staticPasswords": [{
@@ -1203,6 +1206,14 @@ mod tests {
                 );
             }
             assert_eq!(dex["config"]["connectors"][0]["id"], "passkey");
+            let device = &dex["config"]["connectors"][1];
+            assert_eq!(device["type"], "authproxy");
+            assert!(
+                device["config"]["userHeader"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("x-oasys-device-")
+            );
             assert_eq!(
                 platform_spec(PlatformComponent::Dex).depends_on,
                 &[PlatformComponent::PocketId]

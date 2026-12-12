@@ -5,12 +5,14 @@
 //! - Route `oasys.dev/auth: sso` : chaque requête est soumise à `/oauth2/auth` d'oauth2-proxy ;
 //!   un navigateur non connecté est renvoyé vers sa page de connexion.
 //! - Route `oasys.dev/device-identity: "true"` : le certificat d'appareil vérifié pendant la
-//!   poignée de main TLS est transmis en `X-Remote-User*` (connecteur `authproxy` de Dex).
+//!   poignée de main TLS est transmis au connecteur `authproxy` de Dex, sous des noms d'en-têtes
+//!   secrets (`device::DeviceHeaders`) qu'un pod joignant Dex directement ne connaît pas.
 //! - Route `oasys.dev/backend-protocol: https` : l'application sert elle-même du TLS (Dex,
 //!   Pocket ID, joints aussi en https dans le cluster) ; le gateway vérifie son certificat
 //!   contre la Root CA Oasys.
 //! - Le port HTTP ne fait que rediriger vers HTTPS.
 
+use crate::device::DeviceHeaders;
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Uri};
@@ -119,6 +121,8 @@ pub struct Proxy {
     client: Client<HttpConnector, Body>,
     /// Client TLS des upstreams https : Root CA Oasys seule.
     upstream_tls: Option<TlsConnector>,
+    /// Noms secrets des en-têtes d'identité d'appareil (connecteur `authproxy` de Dex).
+    device_headers: Option<DeviceHeaders>,
     https_port: u16,
 }
 
@@ -212,6 +216,14 @@ fn strip_identity(headers: &mut HeaderMap) {
     for name in IDENTITY_HEADERS {
         headers.remove(*name);
     }
+    let forged: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| DeviceHeaders::is_device_header(name.as_str()))
+        .cloned()
+        .collect();
+    for name in forged {
+        headers.remove(name);
+    }
 }
 
 fn is_upgrade<B>(req: &Request<B>) -> bool {
@@ -260,6 +272,7 @@ impl Proxy {
         sso: SsoEndpoint,
         https_port: u16,
         root_ca_pem: Option<&str>,
+        device_headers: Option<DeviceHeaders>,
     ) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
@@ -271,6 +284,7 @@ impl Proxy {
             sso,
             client,
             upstream_tls,
+            device_headers,
             https_port,
         }
     }
@@ -376,13 +390,22 @@ impl Proxy {
             }
         }
         if route.device_identity
-            && let Some(device) = &conn.device
+            && let (Some(device), Some(names)) = (&conn.device, &self.device_headers)
         {
             let headers = req.headers_mut();
-            set(headers, "x-remote-user", &device.email);
-            set(headers, "x-remote-user-id", &device.email);
-            set(headers, "x-remote-user-email", &device.email);
-            set(headers, "x-remote-user-name", &device.name);
+            for (name, value) in [
+                (&names.user_id, &device.email),
+                (&names.user, &device.email),
+                (&names.email, &device.email),
+                (&names.name, &device.name),
+            ] {
+                if let (Ok(name), Ok(value)) = (
+                    HeaderName::from_bytes(name.as_bytes()),
+                    HeaderValue::from_str(value),
+                ) {
+                    headers.insert(name, value);
+                }
+            }
         }
 
         let mut resp = self.forward(req, &host, &route, conn.peer).await;
@@ -610,6 +633,10 @@ mod tests {
     fn client_identity_headers_and_hop_by_hop_are_removed() {
         let mut headers = HeaderMap::new();
         headers.insert("x-remote-user", HeaderValue::from_static("mallory"));
+        headers.insert(
+            "x-oasys-device-guess-user",
+            HeaderValue::from_static("mallory"),
+        );
         headers.insert("x-forwarded-email", HeaderValue::from_static("m@x"));
         headers.insert(
             "connection",
@@ -621,6 +648,7 @@ mod tests {
         strip_identity(&mut headers);
         strip_hop_by_hop(&mut headers, true);
         assert!(!headers.contains_key("x-remote-user"));
+        assert!(!headers.contains_key("x-oasys-device-guess-user"));
         assert!(!headers.contains_key("x-forwarded-email"));
         assert!(!headers.contains_key("x-private"));
         assert!(headers.contains_key("upgrade"), "gardé pour un websocket");

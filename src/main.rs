@@ -6,6 +6,7 @@ mod config;
 mod cri_cluster;
 mod cri_infra;
 mod cri_pki;
+mod device;
 mod dns;
 mod doctor;
 mod gateway;
@@ -32,9 +33,9 @@ mod vm_images;
 use anyhow::{Result, bail};
 use clap::{Parser, ValueEnum};
 use cli::{
-    CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand, DnsCommand, EnvCommand,
-    GatewayCommand, GrafanaCommand, NetworkCommand, PlatformCommand, ServiceCommand, StackCommand,
-    StateCommand, VmCommand, VmImageBuild, VmImageCommand,
+    CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand, DeviceCommand, DnsCommand,
+    EnvCommand, GatewayCommand, GrafanaCommand, NetworkCommand, PlatformCommand, ServiceCommand,
+    StackCommand, StateCommand, VmCommand, VmImageBuild, VmImageCommand,
 };
 use cluster::ClusterSpec;
 use config::{ConfigError, Manifest, default_manifest_template, normalize_tld};
@@ -93,6 +94,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Init(_) => "init",
         Command::Validate(_) => "validate",
         Command::Ca { .. } => "ca",
+        Command::Device { .. } => "device",
         Command::Dns { .. } => "dns",
         Command::Cluster { .. } => "cluster",
         Command::Env { .. } => "env",
@@ -185,6 +187,54 @@ fn run_cli(cli: Cli) -> Result<()> {
                 println!("  cert     : {}", issued.cert_pem.display());
                 println!("  key      : {}", issued.key_pem.display());
                 println!("  fullchain: {}", issued.fullchain_pem.display());
+            }
+        },
+        Command::Device { action } => match action {
+            DeviceCommand::Enroll { email, name, tld } => {
+                let name = name.unwrap_or_else(device::default_device_name);
+                let enrolled = device::enroll(&paths, &name, &email)?;
+                println!(
+                    "Appareil « {name} » inscrit (certificat valable 1 an, série {}).",
+                    enrolled.record.serial
+                );
+                println!("\nÀ lancer pour l'ajouter au Trousseau (session) :");
+                println!(
+                    "  security import '{}' -k ~/Library/Keychains/login.keychain-db -f pkcs12 -P '{}'",
+                    enrolled.p12.display(),
+                    enrolled.p12_password
+                );
+                println!("  security set-identity-preference -c '{name}' -s 'https://dex.{tld}/'");
+                println!(
+                    "\nAu premier usage, macOS demande l'accès à la clé : « Toujours autoriser ». \
+                     Sur la page de connexion, choisis ensuite « Cet appareil »."
+                );
+            }
+            DeviceCommand::List => {
+                let records = device::load_registry(&paths)?;
+                if records.is_empty() {
+                    println!("Aucun appareil inscrit (oasys device enroll --email <e-mail>).");
+                }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or_default();
+                for r in records {
+                    let state = match r.revoked_at {
+                        Some(_) => "révoqué",
+                        None if r.not_after < now => "expiré",
+                        None => "actif",
+                    };
+                    println!(
+                        "  {:<24} {:<32} {:<8} série {}",
+                        r.name, r.email, state, r.serial
+                    );
+                }
+            }
+            DeviceCommand::Revoke { name } => {
+                let count = device::revoke(&paths, &name)?;
+                println!(
+                    "{count} certificat(s) de « {name} » révoqué(s) ; le gateway les refuse dès la prochaine connexion."
+                );
             }
         },
         Command::Dns { action } => match action {

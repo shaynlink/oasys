@@ -13,7 +13,8 @@ use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{RootCertStore, ServerConfig};
 use rustls_pki_types::{
-    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, PrivatePkcs1KeyDer,
+    PrivatePkcs8KeyDer, PrivateSec1KeyDer,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -23,7 +24,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::LazyConfigAcceptor;
 
@@ -141,10 +142,14 @@ fn load_certified_key(
 /// demandé qu'aux hôtes qui en consomment l'identité : ailleurs, le navigateur ne propose rien.
 struct GatewayTls {
     plain: Arc<ServerConfig>,
-    device: RwLock<Option<Arc<ServerConfig>>>,
+    /// Configuration avec certificat d'appareil et dates de la CA et de la CRL qui l'ont produite.
+    device: RwLock<Option<(SystemTime, SystemTime, Arc<ServerConfig>)>>,
     resolver: Arc<OasysCertResolver>,
     device_ca: PathBuf,
+    device_crl: PathBuf,
 }
+
+type DeviceTrust = (RootCertStore, Vec<CertificateRevocationListDer<'static>>);
 
 impl GatewayTls {
     fn new(paths: &OasysPaths) -> Result<Self> {
@@ -154,19 +159,23 @@ impl GatewayTls {
             device: RwLock::new(None),
             resolver,
             device_ca: paths.device_ca_cert(),
+            device_crl: paths.device_ca_crl(),
         })
     }
 
     fn config(
         resolver: &Arc<OasysCertResolver>,
-        device_roots: Option<RootCertStore>,
+        device_trust: Option<DeviceTrust>,
     ) -> Result<ServerConfig> {
         let provider = Arc::new(ring::default_provider());
         let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()?;
-        let mut config = match device_roots {
-            Some(roots) => builder.with_client_cert_verifier(
+        let mut config = match device_trust {
+            // Révocation vérifiée pour le certificat de l'appareil (la CA n'a pas de CRL parente).
+            Some((roots, crls)) => builder.with_client_cert_verifier(
                 WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                    .with_crls(crls)
+                    .only_check_end_entity_revocation()
                     .allow_unauthenticated()
                     .build()
                     .context("vérificateur des certificats d'appareil")?,
@@ -178,24 +187,40 @@ impl GatewayTls {
         Ok(config)
     }
 
-    /// Configuration avec certificat d'appareil, construite dès que la CA existe
-    /// (`oasys device enroll` peut la créer après le démarrage du gateway).
+    /// Configuration avec certificat d'appareil, construite dès que la CA et sa CRL existent
+    /// (`oasys device enroll`) et reconstruite quand l'une change (`oasys device revoke`).
     fn device(&self) -> Option<Arc<ServerConfig>> {
-        if let Some(found) = self.device.read().ok()?.as_ref() {
-            return Some(Arc::clone(found));
+        let modified = |path: &PathBuf| fs::metadata(path).and_then(|m| m.modified()).ok();
+        let (ca_at, crl_at) = (modified(&self.device_ca)?, modified(&self.device_crl)?);
+        if let Some((ca, crl, config)) = self.device.read().ok()?.as_ref()
+            && *ca == ca_at
+            && *crl == crl_at
+        {
+            return Some(Arc::clone(config));
         }
-        let pem_raw = fs::read_to_string(&self.device_ca).ok()?;
         let mut roots = RootCertStore::empty();
-        for block in pem::parse_many(&pem_raw).ok()? {
+        for block in pem::parse_many(fs::read_to_string(&self.device_ca).ok()?).ok()? {
             if block.tag() == "CERTIFICATE" {
                 roots
                     .add(CertificateDer::from(block.into_contents()))
                     .ok()?;
             }
         }
-        let config = Arc::new(Self::config(&self.resolver, Some(roots)).ok()?);
+        let crls = pem::parse_many(fs::read_to_string(&self.device_crl).ok()?)
+            .ok()?
+            .into_iter()
+            .filter(|block| block.tag() == "X509 CRL")
+            .map(|block| CertificateRevocationListDer::from(block.into_contents()))
+            .collect();
+        let config = match Self::config(&self.resolver, Some((roots, crls))) {
+            Ok(config) => Arc::new(config),
+            Err(e) => {
+                eprintln!("Gateway : certificats d'appareil désactivés ({e:#})");
+                return None;
+            }
+        };
         if let Ok(mut slot) = self.device.write() {
-            *slot = Some(Arc::clone(&config));
+            *slot = Some((ca_at, crl_at, Arc::clone(&config)));
         }
         Some(config)
     }
@@ -577,11 +602,15 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
 
         let tls = Arc::new(GatewayTls::new(paths)?);
         let root_ca = fs::read_to_string(paths.root_ca_cert()).ok();
+        let device_headers = crate::device::header_token(paths)
+            .map(|token| crate::device::DeviceHeaders::from_token(&token))
+            .ok();
         let proxy = Proxy::new(
             Arc::clone(&routes),
             Arc::clone(&sso),
             opts.https_port,
             root_ca.as_deref(),
+            device_headers,
         );
 
         let https_addr = format!("{}:{}", opts.bind, opts.https_port);

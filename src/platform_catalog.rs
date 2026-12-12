@@ -1,7 +1,9 @@
 //! Static catalogue of the Oasys platform modules: open-source only, single replica, lightest
 //! upstream variant (native images, no bundled databases/caches), wired to the shared backends.
 
-use crate::gateway::{AUTH_ENDPOINT_ANNOTATION, BACKEND_PROTOCOL_ANNOTATION};
+use crate::gateway::{
+    AUTH_ENDPOINT_ANNOTATION, BACKEND_PROTOCOL_ANNOTATION, DEVICE_IDENTITY_ANNOTATION,
+};
 use crate::platform::{
     HelmChartSpec, InstallProbe, PLATFORM_NAMESPACE, PlatformComponent, PlatformComponentSpec,
     PlatformPort, UiRoute,
@@ -800,7 +802,10 @@ pub fn platform_spec(component: PlatformComponent) -> PlatformComponentSpec {
                 host: "dex",
                 service: "dex",
                 port: DEX_HTTPS_PORT,
-                annotations: &[(BACKEND_PROTOCOL_ANNOTATION, "https")],
+                annotations: &[
+                    (BACKEND_PROTOCOL_ANNOTATION, "https"),
+                    (DEVICE_IDENTITY_ANNOTATION, "true"),
+                ],
             }),
             probe: None,
         },
