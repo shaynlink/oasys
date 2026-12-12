@@ -978,6 +978,22 @@ pub fn insert_coredns_rewrite(corefile: &str, from: &str, to: &str) -> Option<St
     inserted.then(|| out.join("\n") + "\n")
 }
 
+/// Returns the exact-name rewrites managed in a CoreDNS root block.
+///
+/// The cluster bootstrap reapplies the CoreDNS base manifest after a host restart. Keeping
+/// these rules separate from the base configuration prevents public OIDC names such as
+/// `dex.oasys` from falling back to the host resolver between restarts.
+pub fn coredns_exact_name_rewrites(corefile: &str) -> Vec<(String, String)> {
+    corefile
+        .lines()
+        .filter_map(|line| {
+            let parts = line.split_whitespace().collect::<Vec<_>>();
+            (parts.len() >= 5 && parts[0] == "rewrite" && parts[1] == "name" && parts[2] == "exact")
+                .then(|| (parts[3].to_string(), parts[4].to_string()))
+        })
+        .collect()
+}
+
 /// Makes a public `<host>.<tld>` name resolve to its in-cluster Service from every pod.
 pub fn ensure_coredns_rewrite(client: &OasysKubeClient, from: &str, to: &str) -> Result<bool> {
     let corefile = client
@@ -1148,6 +1164,24 @@ mod tests {
                 .is_none()
         );
         assert!(insert_coredns_rewrite("example.org {\n}\n", "a", "b").is_none());
+    }
+
+    #[test]
+    fn coredns_rewrites_are_recoverable_from_a_previous_corefile() {
+        let corefile = ".:53 {\n    rewrite name exact dex.oasys dex.oasys-auth.svc.cluster.local answer auto\n    rewrite name suffix apps.oasys apps.internal\n    rewrite name exact pocket.oasys pocket.oasys-auth.svc.cluster.local answer auto\n}\n";
+        assert_eq!(
+            coredns_exact_name_rewrites(corefile),
+            vec![
+                (
+                    "dex.oasys".into(),
+                    "dex.oasys-auth.svc.cluster.local".into()
+                ),
+                (
+                    "pocket.oasys".into(),
+                    "pocket.oasys-auth.svc.cluster.local".into()
+                ),
+            ]
+        );
     }
 
     #[test]
