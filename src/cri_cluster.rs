@@ -192,6 +192,8 @@ fn control_plane_vm(layout: &CriLayout, net: &Network, options: &UpOptions) -> I
                 (DataDisk::guest_path("kine"), "/var/lib/kine".into(), false),
             ],
             privileged: false,
+            // cp-start.sh redirige dex.<tld>:443 vers le gateway de l'hôte (nftables).
+            capabilities: vec!["NET_ADMIN".into()],
         },
     }
 }
@@ -276,6 +278,7 @@ fn node_vm(layout: &CriLayout, net: &Network, options: &UpOptions) -> Result<Inf
             // Le kubelet gère le nœud : sysctl (/proc/sys), cgroups, montages de volumes. La VM
             // du nœud est sa frontière d'isolation (ADR-008).
             privileged: true,
+            capabilities: vec![],
         },
     })
 }

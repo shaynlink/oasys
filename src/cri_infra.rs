@@ -252,6 +252,8 @@ pub struct InfraProcess {
     pub mounts: Vec<(String, String, bool)>,
     /// Profil privilégié dans la VM (toutes capabilities, /proc/sys et /sys en écriture).
     pub privileged: bool,
+    /// Capabilities ajoutées au profil par défaut (sans objet si `privileged`).
+    pub capabilities: Vec<String>,
 }
 
 /// VM d'infrastructure : une image, un disque persistant, un processus, des relais vsock.
@@ -494,6 +496,7 @@ impl Infra {
                 log_path: self.layout.log_file(&vm.id).display().to_string(),
                 hostname: vm.id.clone(),
                 privileged: vm.process.privileged,
+                add_capabilities: vm.process.capabilities.clone(),
                 ..Default::default()
             })
             .await?;
