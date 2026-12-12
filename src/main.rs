@@ -14,6 +14,7 @@ mod gateway_http;
 mod grafana;
 mod internal_db;
 mod kube_client;
+mod login;
 mod network;
 mod pki;
 mod platform;
@@ -33,9 +34,9 @@ mod vm_images;
 use anyhow::{Result, bail};
 use clap::{Parser, ValueEnum};
 use cli::{
-    CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand, DeviceCommand, DnsCommand,
-    EnvCommand, GatewayCommand, GrafanaCommand, NetworkCommand, PlatformCommand, ServiceCommand,
-    StackCommand, StateCommand, VmCommand, VmImageBuild, VmImageCommand,
+    AuthCommand, CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand, DeviceCommand,
+    DnsCommand, EnvCommand, GatewayCommand, GrafanaCommand, NetworkCommand, PlatformCommand,
+    ServiceCommand, StackCommand, StateCommand, VmCommand, VmImageBuild, VmImageCommand,
 };
 use cluster::ClusterSpec;
 use config::{ConfigError, Manifest, default_manifest_template, normalize_tld};
@@ -95,6 +96,8 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Validate(_) => "validate",
         Command::Ca { .. } => "ca",
         Command::Device { .. } => "device",
+        Command::Login { .. } => "login",
+        Command::Auth { .. } => "auth",
         Command::Dns { .. } => "dns",
         Command::Cluster { .. } => "cluster",
         Command::Env { .. } => "env",
@@ -188,6 +191,13 @@ fn run_cli(cli: Cli) -> Result<()> {
                 println!("  key      : {}", issued.key_pem.display());
                 println!("  fullchain: {}", issued.fullchain_pem.display());
             }
+        },
+        Command::Login { tld, no_browser } => login::login(&paths, &tld, !no_browser)?,
+        Command::Auth { action } => match action {
+            AuthCommand::Token { tld } => println!("{}", login::exec_credential(&paths, &tld)?),
+            AuthCommand::Whoami { tld } => login::whoami(&paths, &tld)?,
+            AuthCommand::Logout { tld } => login::logout(&paths, &tld)?,
+            AuthCommand::Grant { email, role } => login::grant(&paths, &email, &role)?,
         },
         Command::Device { action } => match action {
             DeviceCommand::Enroll { email, name, tld } => {

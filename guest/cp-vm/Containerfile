@@ -3,7 +3,7 @@
 FROM docker.io/library/alpine:3.22
 ARG K8S_VERSION=v1.36.7
 ARG KINE_VERSION=v0.14.4
-RUN apk add --no-cache ca-certificates curl \
+RUN apk add --no-cache ca-certificates curl nftables \
  && for bin in kube-apiserver kube-controller-manager kube-scheduler kubectl; do \
       curl -fsSL -o /usr/local/bin/$bin "https://dl.k8s.io/${K8S_VERSION}/bin/linux/arm64/$bin"; \
       chmod 0755 /usr/local/bin/$bin; \

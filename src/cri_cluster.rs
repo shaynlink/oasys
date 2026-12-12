@@ -67,6 +67,11 @@ pub fn pod_network_gateway() -> Result<Ipv4Addr> {
     Ok(network()?.gateway)
 }
 
+/// Adresse de la VM du control plane (source des requêtes de l'apiserver vers Dex).
+pub fn control_plane_address() -> Result<Ipv4Addr> {
+    Ok(network()?.control_plane)
+}
+
 fn network() -> Result<Network> {
     let subnet: ipnet::Ipv4Net = POD_SUBNET.parse()?;
     let gateway = subnet.hosts().next().context("pod CIDR vide")?;
@@ -127,6 +132,7 @@ fn write_cluster_files(layout: &CriLayout, net: &Network) -> Result<()> {
         &cp.join("advertise-address"),
         &net.control_plane.to_string(),
     )?;
+    crate::login::ensure_apiserver_files(&cp, net.gateway, crate::gateway::GATEWAY_HTTPS_PORT)?;
     let local = "https://127.0.0.1:6443";
     write_secret_file(
         &cp.join("controller-manager.kubeconfig"),

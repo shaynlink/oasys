@@ -327,7 +327,15 @@ fn dex_values(ctx: &PlatformContext<'_>) -> Result<Value> {
                 "redirectURIs": redirects
             }))
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        // Client public de la CLI (`oasys login`, kubectl) : flux device code, sans secret.
+        .chain([json!({
+            "id": crate::login::CLI_CLIENT_ID,
+            "name": "Oasys CLI",
+            "public": true
+        })])
+        .collect::<Vec<_>>();
     let (ca_volume, ca_mount, ca_env) = oasys_ca_trust();
     Ok(json!({
         "replicaCount": 1,
@@ -1320,7 +1328,7 @@ mod tests {
             assert_eq!(dex["config"]["storage"]["type"], "postgres");
             assert_eq!(
                 dex["config"]["staticClients"].as_array().unwrap().len(),
-                OIDC_CLIENTS.len()
+                OIDC_CLIENTS.len() + 1
             );
 
             let falco = helm_values(PlatformComponent::Falco, ctx).unwrap().unwrap();

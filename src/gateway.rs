@@ -28,6 +28,10 @@ use std::time::{Duration, SystemTime};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::LazyConfigAcceptor;
 
+/// Port HTTPS du gateway (443 y est redirigé par pf sur la boucle locale).
+pub const GATEWAY_HTTPS_PORT: u16 = 8443;
+/// Nouvel essai d'écoute sur la passerelle du réseau des pods (réseau vmnet pas encore créé).
+const POD_LISTENER_RETRY: Duration = Duration::from_secs(10);
 /// Annotation d'Ingress : `sso` place l'application derrière oauth2-proxy (forward-auth).
 pub const AUTH_ANNOTATION: &str = "oasys.dev/auth";
 /// Annotation d'Ingress : l'application reçoit l'identité du certificat d'appareil (Dex).
@@ -504,6 +508,37 @@ fn persist_pf_redirect(rules: &str) -> Result<()> {
     Ok(())
 }
 
+/// Écoute `https_port` sur la passerelle du réseau des pods dès qu'elle existe, pour la seule VM
+/// du control plane ; reprend l'écoute si l'interface disparaît (redémarrage du réseau).
+async fn serve_control_plane_listener(https_port: u16, tls: Arc<GatewayTls>, proxy: Proxy) {
+    loop {
+        let addrs = crate::cri_cluster::pod_network_gateway()
+            .and_then(|gw| Ok((gw, crate::cri_cluster::control_plane_address()?)));
+        let listener = match addrs {
+            Ok((gateway, cp)) => TcpListener::bind((gateway, https_port))
+                .await
+                .ok()
+                .map(|l| (l, cp)),
+            Err(_) => None,
+        };
+        let Some((listener, control_plane)) = listener else {
+            tokio::time::sleep(POD_LISTENER_RETRY).await;
+            continue;
+        };
+        loop {
+            let Ok((tcp, peer)) = listener.accept().await else {
+                break;
+            };
+            if peer.ip() != std::net::IpAddr::V4(control_plane) {
+                continue;
+            }
+            let _ = tcp.set_nodelay(true);
+            tokio::spawn(serve_tls_conn(tcp, peer, Arc::clone(&tls), proxy.clone()));
+        }
+        tokio::time::sleep(POD_LISTENER_RETRY).await;
+    }
+}
+
 pub fn setup_pf_redirect(
     https_port: u16,
     http_port: u16,
@@ -637,6 +672,13 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
             }
         }
 
+        // L'apiserver (VM du control plane) joint Dex par le gateway, sur la passerelle du réseau
+        // des pods : seule la VM du control plane y est servie.
+        let pod_task = tokio::spawn(serve_control_plane_listener(
+            opts.https_port,
+            Arc::clone(&tls),
+            proxy.clone(),
+        ));
         let https_proxy = proxy.clone();
         let https_task = tokio::spawn(async move {
             loop {
@@ -670,6 +712,7 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
         tokio::signal::ctrl_c().await?;
         https_task.abort();
         http_task.abort();
+        pod_task.abort();
         if let Ok(mut guard) = forwards.lock() {
             for (_, mut fwd) in guard.drain() {
                 let _ = fwd.child.kill();

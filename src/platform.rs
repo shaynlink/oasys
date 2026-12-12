@@ -7,8 +7,8 @@ use crate::kube_client::OasysKubeClient;
 use crate::platform_catalog::{ALL_PLATFORM_COMPONENTS, PlatformProfile, platform_spec};
 use crate::platform_shared::{
     AUTH_NAMESPACE, DEX_HOST, DEX_SERVICE, OBSERVABILITY_NAMESPACE, PlatformSecrets, SharedBackend,
-    ensure_coredns_rewrite, ensure_platform_secrets, postgres_consumer, render_ui_ingress,
-    valkey_consumer,
+    ensure_coredns_rewrite, ensure_platform_secrets, oidc_issuer, postgres_consumer,
+    render_ui_ingress, valkey_consumer,
 };
 use crate::platform_values::{ApplyPhase, ManifestDoc, component_manifests, helm_values};
 use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
@@ -1017,6 +1017,15 @@ fn install_component(
             }
             None => println!("  coredns rewrite name exact {public} {internal} answer auto"),
         }
+    }
+    if component == PlatformComponent::Dex
+        && !dry_run
+        && crate::login::configure_apiserver(paths, &options.tld)?
+    {
+        println!(
+            "    apiserver : jetons de la CLI acceptés (issuer {}, rechargé sous une minute)",
+            oidc_issuer(&options.tld)
+        );
     }
     if component == PlatformComponent::PocketId {
         match client {

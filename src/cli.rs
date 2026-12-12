@@ -29,6 +29,20 @@ pub enum Command {
         #[command(subcommand)]
         action: CaCommand,
     },
+    /// Connexion SSO de la CLI et de kubectl (device code Dex : passkey ou « Cet appareil »)
+    Login {
+        /// TLD des services Oasys (issuer https://dex.<tld>/dex)
+        #[arg(long, default_value = "oasys")]
+        tld: String,
+        /// N'ouvre pas le navigateur (l'URL et le code restent affichés)
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Session SSO : jeton kubectl, identité, déconnexion, droits Kubernetes
+    Auth {
+        #[command(subcommand)]
+        action: AuthCommand,
+    },
     /// Certificats d'appareil : connexion « Cet appareil » à Dex, sans mot de passe
     Device {
         #[command(subcommand)]
@@ -281,6 +295,33 @@ pub struct ManifestFileArg {
     /// Chemin vers oasys.yaml
     #[arg(short, long, default_value = "oasys.yaml")]
     pub file: PathBuf,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthCommand {
+    /// ExecCredential pour kubectl (plugin exec du kubeconfig écrit par `oasys login`)
+    Token {
+        #[arg(long, default_value = "oasys")]
+        tld: String,
+    },
+    /// Identité de la session courante
+    Whoami {
+        #[arg(long, default_value = "oasys")]
+        tld: String,
+    },
+    /// Supprime la session locale
+    Logout {
+        #[arg(long, default_value = "oasys")]
+        tld: String,
+    },
+    /// Lie une identité SSO (e-mail) à un ClusterRole du cluster oasys-cri
+    Grant {
+        /// Adresse e-mail de l'identité (revendication `email` de Dex)
+        email: String,
+        /// ClusterRole accordé
+        #[arg(long, default_value = "cluster-admin")]
+        role: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -798,7 +839,7 @@ pub enum GatewayCommand {
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         bind: String,
-        #[arg(long, default_value_t = 8443)]
+        #[arg(long, default_value_t = crate::gateway::GATEWAY_HTTPS_PORT)]
         https_port: u16,
         #[arg(long, default_value_t = 8080)]
         http_port: u16,

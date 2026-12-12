@@ -10,6 +10,27 @@ pki="$cp/pki"
 ip="$(cat "$cp/advertise-address")"
 endpoint="${KINE_ENDPOINT:-sqlite:///var/lib/kine/state.db?_journal=WAL&cache=shared}"
 
+# SSO de la CLI : l'apiserver vérifie les jetons Dex (authentication-config.yaml, rechargé à chaud)
+# et joint https://dex.<tld> par le gateway du Mac. `hosts` (écrit par `oasys platform install
+# dex`) résout dex.<tld> vers la passerelle de l'hôte, où le gateway écoute sur son port HTTPS.
+# Sans ces fichiers (ou en cas d'échec), le cluster démarre normalement, sans SSO pour kubectl.
+if [ -r "$cp/host-gateway" ]; then
+  read -r host_gw host_gw_port < "$cp/host-gateway"
+  nft -f - <<NFT || echo "redirection vers le gateway de l'hôte impossible" >&2
+table ip oasys_gateway {
+  chain output {
+    type nat hook output priority -100;
+    ip daddr $host_gw tcp dport 443 dnat to $host_gw:$host_gw_port
+  }
+}
+NFT
+fi
+sync_hosts() {
+  [ -r "$cp/hosts" ] || return 0
+  cmp -s "$cp/hosts" /etc/hosts || cat "$cp/hosts" > /etc/hosts || echo "/etc/hosts non modifiable" >&2
+}
+sync_hosts
+
 # PID des processus du control plane : paramètres positionnels, sans découpage de mots.
 set --
 kine --endpoint "$endpoint" --listen-address 127.0.0.1:2379 &
@@ -31,6 +52,7 @@ kube-apiserver \
   --service-account-issuer=https://kubernetes.default.svc.cluster.local \
   --service-account-key-file="$pki/sa.pub" \
   --service-account-signing-key-file="$pki/sa.key" \
+  --authentication-config="$cp/authentication-config.yaml" \
   --authorization-mode=Node,RBAC \
   --enable-admission-plugins=NodeRestriction \
   --allow-privileged=false \
@@ -76,5 +98,6 @@ set -- "$@" "$!"
 trap 'kill "$@" 2>/dev/null; exit 0' TERM INT
 while :; do
   check_alive "$@"
+  sync_hosts
   sleep 5
 done
