@@ -1,0 +1,395 @@
+// API du démon oasys-vmd : seul propriétaire des micro-VM Apple sur l'hôte.
+// Aucune notion Kubernetes ici (invariant I4) : VM, processus, montages, interfaces.
+syntax = "proto3";
+
+package oasys.vmd.v1;
+
+service Vmd {
+  rpc Version(VersionRequest) returns (VersionResponse);
+
+  rpc CreateVm(VmSpec) returns (VmInfo);
+  rpc StartVm(VmRef) returns (VmInfo);
+  rpc StopVm(StopVmRequest) returns (VmInfo);
+  rpc DeleteVm(VmRef) returns (VmInfo);
+  rpc ListVms(ListVmsRequest) returns (ListVmsResponse);
+  rpc GetVmStats(VmRef) returns (VmStats);
+
+  rpc BuildRootfs(BuildRootfsRequest) returns (BuildRootfsResponse);
+  rpc MountRootfs(MountRootfsRequest) returns (Empty);
+  rpc Spawn(ProcessSpec) returns (SpawnResponse);
+  rpc Signal(SignalRequest) returns (Empty);
+  rpc Wait(ProcessRef) returns (stream WaitEvent);
+  rpc ReopenLog(ProcessRef) returns (Empty);
+
+  rpc Exec(stream ExecChunk) returns (stream ExecChunk);
+  rpc PortForward(stream PortForwardChunk) returns (stream PortForwardChunk);
+
+  rpc ConfigureNetwork(ConfigureNetworkRequest) returns (Empty);
+  rpc RelayVsock(RelayVsockRequest) returns (Empty);
+}
+
+message Empty {}
+
+message VersionRequest {}
+
+message VersionResponse {
+  string vmd_version = 1;
+  string containerization_version = 2;
+  string macos_version = 3;
+}
+
+enum VmState {
+  VM_STATE_UNSPECIFIED = 0;
+  VM_STATE_CREATED = 1;
+  VM_STATE_RUNNING = 2;
+  VM_STATE_STOPPED = 3;
+}
+
+// Partage virtiofs d'un dossier hôte dans la VM.
+message Mount {
+  string host_path = 1;
+  string guest_path = 2;
+  bool read_only = 3;
+}
+
+// Interface réseau attachée au réseau vmnet partagé du démon ; l'adresse est
+// attribuée par l'appelant (IPAM oasys-net) et configurée dans la VM au démarrage.
+message Nic {
+  string name = 1;
+  string network = 2;
+  string mac_address = 3;
+  string address_cidr = 4;
+  string gateway = 5;
+}
+
+// Disque bloc (image ext4 hôte) attaché en virtio-blk au démarrage de la VM.
+// Virtualization.framework ne permet pas le hotplug : tout disque doit être
+// déclaré dans le VmSpec (voir ADR-003).
+message Disk {
+  string id = 1;
+  string host_path = 2;
+  bool read_only = 3;
+}
+
+message VmSpec {
+  string id = 1;
+  uint32 cpus = 2;
+  uint64 memory_mib = 3;
+  // Chemin hôte du noyau (vmlinux) et de l'initfs (image vminitd).
+  string kernel = 4;
+  string initfs = 5;
+  repeated Mount mounts = 6;
+  repeated Nic nics = 7;
+  repeated uint32 vsock_ports = 8;
+  map<string, string> labels = 9;
+  // Active Rosetta pour les binaires linux/amd64.
+  bool rosetta = 10;
+  repeated Disk disks = 11;
+  repeated string dns_servers = 12;
+  repeated string dns_search = 13;
+  string hostname = 14;
+  // Système invité. LINUX démarre `kernel` + `initfs` (Containerization) ; les autres
+  // systèmes décrivent leur démarrage dans `boot`.
+  GuestOs guest_os = 15;
+  oneof boot {
+    MacOSBoot macos = 16;
+    UefiBoot uefi = 17;
+    DarwinHost darwin = 19;
+  }
+  // Affichage : seul DISPLAY_NONE (sans écran) est servi pour l'instant (ADR-011).
+  Display display = 18;
+}
+
+enum GuestOs {
+  GUEST_OS_LINUX = 0;
+  GUEST_OS_MACOS = 1;
+  GUEST_OS_WINDOWS = 2;
+  // Runtime Darwin sans VM (ADR-012) : processus confinés sur l'hôte, réseau de l'hôte.
+  GUEST_OS_DARWIN = 3;
+}
+
+// VM macOS native (Virtualization.framework). Fichiers issus d'une image OCI au format Tart,
+// clonés par VM.
+message MacOSBoot {
+  // Disque de démarrage (image brute APFS).
+  string disk = 1;
+  // Stockage auxiliaire (NVRAM).
+  string nvram = 2;
+  // VZMacHardwareModel.dataRepresentation en base64 (champ `hardwareModel` d'une image Tart).
+  string hardware_model = 3;
+  // VZMacMachineIdentifier.dataRepresentation en base64 ; vide = identifiant neuf (VM clonée).
+  string machine_identifier = 4;
+}
+
+// VM UEFI exécutée par QEMU + Hypervisor.framework (Windows ARM).
+message UefiBoot {
+  // Disque de démarrage (image brute).
+  string disk = 1;
+  // Variables UEFI propres à la VM (copie du gabarit EDK2).
+  string firmware_vars = 2;
+  // Média supplémentaire en lecture seule (ISO, ex. autounattend lors de la construction
+  // d'image). vmd attache toujours sa propre ISO de configuration (mTLS de l'agent, réseau).
+  string config_disk = 3;
+}
+
+// Conteneur Darwin exécuté sur l'hôte par oasys-guest-agent (pas de VM, pas de NIC).
+message DarwinHost {
+  // Racine du conteneur (rootfs Darwin extrait de l'image, clone APFS par sandbox).
+  string root = 1;
+  // Confinement `sandbox-exec` : écriture limitée à la racine et aux dossiers temporaires.
+  bool sandbox = 2;
+  // Utilisateur dédié (`sudo -n -u`, ex. `_oasysdarwin`) ; vide = utilisateur de vmd.
+  string run_as = 3;
+}
+
+enum DisplayKind {
+  DISPLAY_NONE = 0;
+  // Réservés à l'affichage graphique (ADR-011) : refusés avec Unimplemented.
+  DISPLAY_VNC = 1;
+  DISPLAY_WINDOW = 2;
+}
+
+message Display {
+  DisplayKind kind = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 dpi = 4;
+}
+
+message VmRef {
+  string id = 1;
+}
+
+message StopVmRequest {
+  string id = 1;
+  uint32 timeout_s = 2;
+}
+
+message NicStatus {
+  string name = 1;
+  string address_cidr = 2;
+  string mac_address = 3;
+}
+
+message VmInfo {
+  VmSpec spec = 1;
+  VmState state = 2;
+  repeated NicStatus nics = 3;
+  // Horodatages Unix en nanosecondes (0 si l'événement n'a pas eu lieu).
+  int64 created_at_ns = 4;
+  int64 started_at_ns = 5;
+  int64 stopped_at_ns = 6;
+}
+
+message ListVmsRequest {
+  map<string, string> label_selector = 1;
+}
+
+message ListVmsResponse {
+  repeated VmInfo vms = 1;
+}
+
+message VmStats {
+  string id = 1;
+  uint64 cpu_ns = 2;
+  uint64 mem_used_bytes = 3;
+  // Empreinte physique réelle de la VM côté hôte (processus XPC Virtualization).
+  uint64 host_footprint_bytes = 4;
+  uint64 net_rx_bytes = 5;
+  uint64 net_tx_bytes = 6;
+  // Énergie cumulée en millijoules, absente si la mesure n'est pas disponible.
+  optional uint64 energy_mj = 7;
+  int64 timestamp_ns = 8;
+  repeated ContainerUsage containers = 9;
+}
+
+// Consommation d'un conteneur (cgroup v2 dans la VM).
+message ContainerUsage {
+  string container_id = 1;
+  uint64 cpu_ns = 2;
+  uint64 mem_used_bytes = 3;
+  // usage - inactive_file, comme le working set du kubelet.
+  uint64 mem_working_set_bytes = 4;
+}
+
+// Couche OCI compressée stockée sur l'hôte (blob du store oasys-image).
+message Layer {
+  string path = 1;
+  // Type média OCI/Docker : détermine la compression (gzip, zstd ou aucune).
+  string media_type = 2;
+}
+
+// Construit une image ext4 en appliquant les couches dans l'ordre (whiteouts compris).
+message BuildRootfsRequest {
+  repeated Layer layers = 1;
+  string output_path = 2;
+  uint64 capacity_bytes = 3;
+  // Dossiers vides créés en mode 0777, chemins absolus dans le disque (emptyDir du disque
+  // scratch : vminitd crée ses dossiers en 0755, sans chmod possible).
+  repeated string directories = 4;
+}
+
+message BuildRootfsResponse {
+  string output_path = 1;
+  uint64 size_bytes = 2;
+}
+
+// Monte dans la VM le disque `disk_id` (déclaré au CreateVm) sur `target`.
+message MountRootfsRequest {
+  string vm_id = 1;
+  string container_id = 2;
+  string disk_id = 3;
+  string target = 4;
+  // tmpfs montés ensuite par-dessus des dossiers du disque (emptyDir `medium: Memory`, ADR-009).
+  repeated TmpfsMount tmpfs = 5;
+}
+
+message TmpfsMount {
+  // Dossier relatif à `target` (chemin absolu dans le disque, sans `.` ni `..`).
+  string path = 1;
+  // Taille maximale ; 0 = défaut du noyau (moitié de la mémoire de la VM).
+  uint64 size_bytes = 2;
+}
+
+message ProcessMount {
+  // Chemin source dans la VM (ex. /var/lib/kubelet/pods/.../volumes/...).
+  string source = 1;
+  // Chemin cible relatif au rootfs du conteneur.
+  string destination = 2;
+  bool read_only = 3;
+  // Crée la source dans la VM avant le montage (emptyDir sur le disque scratch, ADR-009).
+  bool ensure_source = 4;
+}
+
+message User {
+  uint32 uid = 1;
+  uint32 gid = 2;
+  repeated uint32 additional_gids = 3;
+  // Nom à résoudre dans /etc/passwd du rootfs si uid n'est pas fourni.
+  string username = 4;
+}
+
+// `container_id` vide = processus lancé à la racine de la VM (outils réseau, agents).
+message ProcessSpec {
+  string vm_id = 1;
+  string process_id = 2;
+  repeated string args = 3;
+  repeated string env = 4;
+  string cwd = 5;
+  User user = 6;
+  bool terminal = 7;
+  string rootfs_target = 8;
+  repeated ProcessMount mounts = 9;
+  // Fichier journal hôte au format CRI ; vide pour Exec.
+  string log_path = 10;
+  string hostname = 11;
+  string container_id = 12;
+  // Ajouts au conteneur au-delà du profil OCI par défaut.
+  repeated string add_capabilities = 13;
+  repeated string drop_capabilities = 14;
+  bool read_only_rootfs = 15;
+  bool no_new_privileges = 16;
+  // Limites cgroup v2 du conteneur (0 = illimité).
+  uint64 memory_limit_bytes = 17;
+  uint64 cpu_quota_us = 18;
+  uint64 cpu_period_us = 19;
+  // Conteneur privilégié dans sa pod-VM (ADR-008) : toutes les capabilities, /sys et cgroup
+  // en écriture, /dev complet.
+  bool privileged = 20;
+}
+
+message SpawnResponse {
+  uint32 pid = 1;
+}
+
+message ProcessRef {
+  string vm_id = 1;
+  string process_id = 2;
+  string container_id = 3;
+}
+
+message SignalRequest {
+  string vm_id = 1;
+  string process_id = 2;
+  int32 signal = 3;
+  string container_id = 4;
+}
+
+message WaitEvent {
+  int32 exit_code = 1;
+  int64 finished_at_ns = 2;
+}
+
+message TerminalSize {
+  uint32 width = 1;
+  uint32 height = 2;
+}
+
+// Premier message client : `start` ; ensuite stdin / resize / close_stdin.
+// Côté serveur : stdout / stderr puis un unique `exit`.
+message ExecChunk {
+  oneof kind {
+    ExecStart start = 1;
+    bytes stdin = 2;
+    bytes stdout = 3;
+    bytes stderr = 4;
+    TerminalSize resize = 5;
+    bool close_stdin = 6;
+    WaitEvent exit = 7;
+  }
+}
+
+message ExecStart {
+  ProcessSpec process = 1;
+  bool stdin = 2;
+}
+
+// Premier message client : `open` ; ensuite des octets dans les deux sens.
+message PortForwardChunk {
+  oneof kind {
+    PortForwardOpen open = 1;
+    bytes data = 2;
+  }
+}
+
+message PortForwardOpen {
+  string vm_id = 1;
+  uint32 port = 2;
+}
+
+message Route {
+  string destination_cidr = 1;
+  string gateway = 2;
+}
+
+message ConfigureNetworkRequest {
+  string vm_id = 1;
+  string nic = 2;
+  string address_cidr = 3;
+  string gateway = 4;
+  repeated Route routes = 5;
+  // Ruleset nftables complet appliqué atomiquement (`nft -f`) ; vide = inchangé.
+  string nft_ruleset = 6;
+  repeated string dns_servers = 7;
+  repeated string dns_search = 8;
+  // Invité macOS : ruleset pf (ancre com.apple/oasys) appliqué par l'agent ; vide = inchangé.
+  string pf_ruleset = 9;
+  // Invité Windows : Services TCP en redirections `netsh interface portproxy` (ADR-012).
+  repeated PortProxy port_proxies = 10;
+}
+
+// Redirection d'un ClusterIP:port vers un endpoint, portée par l'agent invité.
+message PortProxy {
+  string listen_address = 1;
+  uint32 listen_port = 2;
+  string connect_address = 3;
+  uint32 connect_port = 4;
+}
+
+message RelayVsockRequest {
+  string vm_id = 1;
+  uint32 port = 2;
+  string host_unix_path = 3;
+  // Socket créé dans la VM par vminitd ; chaque connexion est relayée vers host_unix_path.
+  string guest_unix_path = 4;
+}

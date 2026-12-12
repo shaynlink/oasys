@@ -1,33 +1,121 @@
 mod cache;
+mod ci_runners;
 mod cli;
 mod cluster;
 mod config;
+mod cri_cluster;
+mod cri_infra;
+mod cri_pki;
+mod device;
 mod dns;
 mod doctor;
+mod gateway;
+mod gateway_http;
+mod grafana;
 mod internal_db;
+mod kube_client;
+mod login;
 mod network;
 mod pki;
+mod platform;
+mod platform_catalog;
+mod platform_shared;
+mod platform_values;
+mod pocket_id;
 mod render;
+mod service;
 mod services;
+mod stack;
 mod state;
+mod telemetry;
+mod upgrade;
+mod vm_images;
 
-use anyhow::{bail, Result};
-use clap::Parser;
+use anyhow::{Result, bail};
+use clap::{Parser, ValueEnum};
 use cli::{
-    CaCommand, CacheCommand, Cli, ClusterCommand, Command, DnsCommand, EnvCommand, NetworkCommand,
-    StateCommand,
+    AuthCommand, CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand, DeviceCommand,
+    DnsCommand, EnvCommand, GatewayCommand, GrafanaCommand, NetworkCommand, PlatformCommand,
+    ServiceCommand, StackCommand, StateCommand, VmCommand, VmImageBuild, VmImageCommand,
 };
 use cluster::ClusterSpec;
-use config::{default_manifest_template, normalize_tld, ConfigError, Manifest};
+use config::{ConfigError, Manifest, default_manifest_template, normalize_tld};
 use dns::DnsStore;
+use gateway::GatewayOptions;
+use grafana::{GRAFANA_NAMESPACE, GrafanaBuildRecord, GrafanaBuildSpec, GrafanaDeploySpec};
 use internal_db::{
     AuditEntry, InternalDb, SPACE_AUDIT_LOG, SPACE_DNS_RECORDS, SPACE_ENVIRONMENTS,
-    SPACE_SERVICE_BINDINGS,
+    SPACE_PLATFORM_META, SPACE_SERVICE_BINDINGS,
 };
-use state::{write_file_ensuring_parent, write_secret_file, OasysPaths};
+use platform::{
+    PlatformComponent, PlatformInstallOptions, component_dependencies, install_platform,
+    platform_plan, render_platform_component,
+};
+use platform_catalog::{
+    ALL_PLATFORM_COMPONENTS, PLATFORM_LOCAL_TOOLS, PlatformProfile, platform_spec,
+    profile_components,
+};
+use stack::{
+    ALL_STACK_COMPONENTS, StackBuildOptions, StackBuildRecord, StackComponent, StackDeployOptions,
+    apply_component, build_component, component_spec, render_component,
+};
+use state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
 
 fn main() -> Result<()> {
+    // oci-client (oasys-image) active rustls avec aws-lc-rs et kube avec ring : face à deux
+    // fournisseurs, rustls n'en choisit aucun et panique. ring, celui du reste d'Oasys, est
+    // installé explicitement ; l'erreur signale seulement un fournisseur déjà installé.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Traces des bibliothèques (hyper, h2, tonic, kube) sur stderr, filtrées par RUST_LOG : la
+    // sortie normale de la CLI reste inchangée tant que RUST_LOG n'est pas positionné. La cible
+    // `sqlite` (journal global de SQLite relayé par liliadb) signale chaque instruction en échec,
+    // y compris les migrations idempotentes que liliadb ignore ; les vraies erreurs remontent par
+    // les `Result` de liliadb. De même, `kube_client::client::builder` journalise chaque échec de
+    // connexion, attendu pendant les attentes de démarrage et renvoyé à l'appelant de toute façon.
+    // Sans couleurs quand stderr est un fichier (journaux launchd).
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn,sqlite=off,kube_client::client::builder=off".into()),
+        )
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .with_writer(std::io::stderr)
+        .init();
+    let start = std::time::Instant::now();
     let cli = Cli::parse();
+    let cmd_tag = command_name(&cli.command);
+    let res = run_cli(cli);
+    telemetry::emit_control_plane_span(cmd_tag, start.elapsed().as_millis(), res.is_ok());
+    res
+}
+
+fn command_name(cmd: &Command) -> &'static str {
+    match cmd {
+        Command::Doctor(_) => "doctor",
+        Command::Init(_) => "init",
+        Command::Validate(_) => "validate",
+        Command::Ca { .. } => "ca",
+        Command::Device { .. } => "device",
+        Command::Login { .. } => "login",
+        Command::Auth { .. } => "auth",
+        Command::Dns { .. } => "dns",
+        Command::Cluster { .. } => "cluster",
+        Command::Env { .. } => "env",
+        Command::Network { .. } => "network",
+        Command::Cache { .. } => "cache",
+        Command::State { .. } => "state",
+        Command::Grafana { .. } => "grafana",
+        Command::Stack { .. } => "stack",
+        Command::Platform { .. } => "platform",
+        Command::Gateway { .. } => "gateway",
+        Command::Cri { .. } => "cri",
+        Command::Service { .. } => "service",
+        Command::Upgrade { .. } => "upgrade",
+        Command::Vm { .. } => "vm",
+    }
+}
+
+fn run_cli(cli: Cli) -> Result<()> {
     let paths = OasysPaths::resolve(cli.home.as_deref())?;
 
     match cli.command {
@@ -48,7 +136,10 @@ fn main() -> Result<()> {
             let project = args.project.unwrap_or_else(|| {
                 std::env::current_dir()
                     .ok()
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+                    .and_then(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                    })
                     .unwrap_or_else(|| "my-app".into())
             });
             if args.file.exists() && !args.force {
@@ -101,6 +192,62 @@ fn main() -> Result<()> {
                 println!("  fullchain: {}", issued.fullchain_pem.display());
             }
         },
+        Command::Login { tld, no_browser } => login::login(&paths, &tld, !no_browser)?,
+        Command::Auth { action } => match action {
+            AuthCommand::Token { tld } => println!("{}", login::exec_credential(&paths, &tld)?),
+            AuthCommand::Whoami { tld } => login::whoami(&paths, &tld)?,
+            AuthCommand::Logout { tld } => login::logout(&paths, &tld)?,
+            AuthCommand::Grant { email, role } => login::grant(&paths, &email, &role)?,
+        },
+        Command::Device { action } => match action {
+            DeviceCommand::Enroll { email, name, tld } => {
+                let name = name.unwrap_or_else(device::default_device_name);
+                let enrolled = device::enroll(&paths, &name, &email)?;
+                println!(
+                    "Appareil « {name} » inscrit (certificat valable 1 an, série {}).",
+                    enrolled.record.serial
+                );
+                println!("\nÀ lancer pour l'ajouter au Trousseau (session) :");
+                println!(
+                    "  security import '{}' -k ~/Library/Keychains/login.keychain-db -f pkcs12 -P '{}'",
+                    enrolled.p12.display(),
+                    enrolled.p12_password
+                );
+                println!("  security set-identity-preference -c '{name}' -s 'https://dex.{tld}/'");
+                println!(
+                    "\nQuitte ensuite complètement le navigateur (⌘Q) et rouvre-le : il ne voit le \
+                     certificat qu'après un redémarrage. Au premier usage, macOS demande l'accès à la clé : « Toujours autoriser ». \
+                     Sur la page de connexion, choisis ensuite « Cet appareil »."
+                );
+            }
+            DeviceCommand::List => {
+                let records = device::load_registry(&paths)?;
+                if records.is_empty() {
+                    println!("Aucun appareil inscrit (oasys device enroll --email <e-mail>).");
+                }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or_default();
+                for r in records {
+                    let state = match r.revoked_at {
+                        Some(_) => "révoqué",
+                        None if r.not_after < now => "expiré",
+                        None => "actif",
+                    };
+                    println!(
+                        "  {:<24} {:<32} {:<8} série {}",
+                        r.name, r.email, state, r.serial
+                    );
+                }
+            }
+            DeviceCommand::Revoke { name } => {
+                let count = device::revoke(&paths, &name)?;
+                println!(
+                    "{count} certificat(s) de « {name} » révoqué(s) ; le gateway les refuse dès la prochaine connexion."
+                );
+            }
+        },
         Command::Dns { action } => match action {
             DnsCommand::Setup { tld, port, dry_run } => {
                 dns::setup_macos_resolver(&tld, port, dry_run)?;
@@ -126,8 +273,12 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            DnsCommand::Serve { bind, port } => {
-                dns::serve_dns(&paths, &bind, port)?;
+            DnsCommand::Serve {
+                bind,
+                port,
+                metrics_port,
+            } => {
+                dns::serve_dns(&paths, &bind, port, metrics_port)?;
             }
         },
         Command::Cluster { action } => match action {
@@ -147,14 +298,35 @@ fn main() -> Result<()> {
                 cpus,
                 memory,
                 workers,
+                tld,
+                skip_internal_stack,
+                skip_platform,
                 dry_run,
             } => cluster::cluster_up(
+                &paths,
                 &ClusterSpec {
                     name,
                     cpus,
                     memory,
                     workers,
                 },
+                &tld,
+                !skip_internal_stack,
+                !skip_platform,
+                dry_run,
+            )?,
+            ClusterCommand::BootstrapInternal {
+                tld,
+                with_postgres,
+                skip_platform,
+                cluster,
+                dry_run,
+            } => cluster::bootstrap_internal_stack(
+                &paths,
+                &tld,
+                with_postgres,
+                !skip_platform,
+                cluster.as_deref(),
                 dry_run,
             )?,
             ClusterCommand::Down { name, dry_run } => cluster::cluster_down(&name, dry_run)?,
@@ -189,7 +361,7 @@ fn main() -> Result<()> {
                     println!("{}\n", services::render_redis_acl(r));
                 }
                 if let Some(env_path) = write_env {
-                    let body = services::render_local_env_file(&paths, &creds);
+                    let body = services::render_local_env_file(&paths, &manifest, &creds);
                     write_secret_file(&env_path, &body)?;
                     println!("Fichier .env écrit (mode 0600): {}", env_path.display());
                 }
@@ -207,10 +379,22 @@ fn main() -> Result<()> {
         Command::Cache { action } => match action {
             CacheCommand::Init { out } => {
                 let dir = cache::init_cache_manifests(&paths, out.as_deref())?;
-                println!("Caches initialisés et manifestes générés dans {}", dir.display());
+                println!(
+                    "Caches initialisés et manifestes générés dans {}",
+                    dir.display()
+                );
             }
             CacheCommand::Env => {
                 print!("{}", cache::render_cache_shell_exports(&paths));
+            }
+            CacheCommand::Serve { bind, port } => {
+                cache::serve_cache_proxy(&paths, &bind, port)?;
+            }
+            CacheCommand::Stats => {
+                cache::print_cache_stats(&paths)?;
+            }
+            CacheCommand::Clean { include_sources } => {
+                cache::clean_cache(&paths, include_sources)?;
             }
         },
         Command::State { action } => match action {
@@ -232,7 +416,10 @@ fn main() -> Result<()> {
                 let db = InternalDb::open(&paths)?;
                 let entries: Vec<(String, AuditEntry)> = db.scan_json(SPACE_AUDIT_LOG)?;
                 for (_, entry) in entries.into_iter().rev().take(limit) {
-                    println!("  [{}] {:<28} {}", entry.timestamp_ms, entry.action, entry.target);
+                    println!(
+                        "  [{}] {:<28} {}",
+                        entry.timestamp_ms, entry.action, entry.target
+                    );
                 }
             }
             StateCommand::Backup { destination } => {
@@ -241,7 +428,645 @@ fn main() -> Result<()> {
                 println!("Backup LiliaDB créé: {}", destination.display());
             }
         },
+        Command::Grafana { action } => match action {
+            GrafanaCommand::Build {
+                version,
+                tag,
+                cpus,
+                memory,
+                source_dir,
+                upstream_dockerfile,
+                load_cluster,
+                force,
+                refresh,
+                no_cache_proxy,
+                dry_run,
+            } => {
+                let image_tag = tag.unwrap_or_else(|| format!("oasys/grafana:{version}"));
+                grafana::build_grafana(
+                    &paths,
+                    &GrafanaBuildSpec {
+                        version,
+                        image_tag,
+                        cpus,
+                        memory,
+                        source_dir,
+                        upstream_dockerfile,
+                        load_cluster,
+                        force,
+                        refresh,
+                        no_cache_proxy,
+                    },
+                    dry_run,
+                )?;
+            }
+            GrafanaCommand::Render {
+                host,
+                tld,
+                image,
+                no_tls,
+                with_postgres,
+                local_port,
+                require_auth,
+                out,
+            } => {
+                let (out_dir, files) = grafana::render_grafana_manifests(
+                    &paths,
+                    &GrafanaDeploySpec {
+                        host,
+                        tld,
+                        image,
+                        tls: !no_tls,
+                        with_postgres_datasource: with_postgres,
+                        local_port: Some(local_port),
+                        require_auth,
+                    },
+                    out.as_deref(),
+                )?;
+                println!(
+                    "Manifestes Grafana Oasys générés dans {} ({} fichiers):",
+                    out_dir.display(),
+                    files.len()
+                );
+                for f in files {
+                    println!("  - {}", f.display());
+                }
+            }
+            GrafanaCommand::Apply {
+                host,
+                tld,
+                image,
+                no_tls,
+                with_postgres,
+                local_port,
+                require_auth,
+                dry_run,
+            } => {
+                grafana::apply_grafana(
+                    &paths,
+                    &GrafanaDeploySpec {
+                        host,
+                        tld,
+                        image,
+                        tls: !no_tls,
+                        with_postgres_datasource: with_postgres,
+                        local_port: Some(local_port),
+                        require_auth,
+                    },
+                    dry_run,
+                )?;
+            }
+            GrafanaCommand::Credentials => {
+                let creds = grafana::ensure_grafana_admin(&paths)?;
+                println!("Grafana Admin (stocké dans LiliaDB):");
+                println!("  user    : {}", creds.username);
+                println!("  password: {}", creds.password);
+            }
+            GrafanaCommand::Status => {
+                let db = InternalDb::open(&paths)?;
+                if let Some(build) =
+                    db.get_json::<GrafanaBuildRecord>(SPACE_PLATFORM_META, "grafana_build")?
+                {
+                    println!(
+                        "Build Grafana : {} ({}, source: {})",
+                        build.image_tag, build.version, build.source_dir
+                    );
+                } else {
+                    println!(
+                        "Build Grafana : aucun build enregistré (lance `oasys grafana build`)"
+                    );
+                }
+                let status = std::process::Command::new("kubectl")
+                    .args(["-n", GRAFANA_NAMESPACE, "get", "pods,svc,ingress"])
+                    .status();
+                if let Ok(s) = status
+                    && !s.success()
+                {
+                    println!("Cluster K8s non joignable ou namespace {GRAFANA_NAMESPACE} absent.");
+                }
+            }
+        },
+        Command::Stack { action } => match action {
+            StackCommand::List => {
+                println!(
+                    "Composants Observability & Load-Testing Oasys (buildés depuis sources officielles):"
+                );
+                for &component in ALL_STACK_COMPONENTS {
+                    let s = component_spec(component);
+                    let kind = match s.workload_kind {
+                        stack::WorkloadKind::Deployment => "Deployment",
+                        stack::WorkloadKind::DaemonSet => "DaemonSet",
+                        stack::WorkloadKind::Job => "Job",
+                    };
+                    let ports = s
+                        .ports
+                        .iter()
+                        .map(|p| format!("{}/{}", p.port, p.name))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!(
+                        "  - {:<14} {:<12} {:<10} [{}] ({})",
+                        s.id, s.default_version, kind, ports, s.upstream_repo
+                    );
+                }
+            }
+            StackCommand::Build {
+                component,
+                version,
+                tag,
+                cpus,
+                memory,
+                source_dir,
+                upstream_dockerfile,
+                load_cluster,
+                force,
+                refresh,
+                no_cache_proxy,
+                dry_run,
+            } => {
+                build_component(
+                    &paths,
+                    component,
+                    &StackBuildOptions {
+                        version,
+                        tag,
+                        cpus,
+                        memory,
+                        source_dir,
+                        upstream_dockerfile,
+                        load_cluster,
+                        force,
+                        refresh,
+                        no_cache_proxy,
+                    },
+                    dry_run,
+                )?;
+            }
+            StackCommand::BuildAll {
+                cpus,
+                memory,
+                load_cluster,
+                force,
+                refresh,
+                no_cache_proxy,
+                dry_run,
+            } => {
+                let _proxy_session = if dry_run {
+                    None
+                } else {
+                    cache::CacheProxyGuard::start_or_reuse(&paths, !no_cache_proxy)
+                };
+                let opts = StackBuildOptions {
+                    version: None,
+                    tag: None,
+                    cpus,
+                    memory,
+                    source_dir: None,
+                    upstream_dockerfile: false,
+                    load_cluster,
+                    force,
+                    refresh,
+                    no_cache_proxy,
+                };
+                for &component in ALL_STACK_COMPONENTS {
+                    build_component(&paths, component, &opts, dry_run)?;
+                }
+            }
+            StackCommand::Render {
+                component,
+                tld,
+                registry,
+                image,
+                no_tls,
+                with_postgres,
+                out,
+            } => {
+                let (out_dir, files, fqdn) = render_component(
+                    &paths,
+                    component,
+                    &StackDeployOptions {
+                        tld,
+                        image,
+                        registry,
+                        tls: !no_tls,
+                        with_postgres,
+                    },
+                    out.as_deref(),
+                )?;
+                println!(
+                    "Manifestes {} générés dans {} ({} fichiers, route: {}):",
+                    component_spec(component).display_name,
+                    out_dir.display(),
+                    files.len(),
+                    fqdn.as_deref().unwrap_or("interne uniquement")
+                );
+                for f in files {
+                    println!("  - {}", f.display());
+                }
+            }
+            StackCommand::RenderAll {
+                tld,
+                registry,
+                no_tls,
+                with_postgres,
+            } => {
+                let opts = StackDeployOptions {
+                    tld,
+                    image: None,
+                    registry,
+                    tls: !no_tls,
+                    with_postgres,
+                };
+                for &component in ALL_STACK_COMPONENTS {
+                    let (out_dir, files, fqdn) = render_component(&paths, component, &opts, None)?;
+                    println!(
+                        "  - {:<14} -> {} ({} fichiers, route: {})",
+                        component_spec(component).id,
+                        out_dir.display(),
+                        files.len(),
+                        fqdn.as_deref().unwrap_or("interne")
+                    );
+                }
+            }
+            StackCommand::Apply {
+                component,
+                tld,
+                registry,
+                image,
+                no_tls,
+                with_postgres,
+                dry_run,
+            } => {
+                apply_component(
+                    &paths,
+                    component,
+                    &StackDeployOptions {
+                        tld,
+                        image,
+                        registry,
+                        tls: !no_tls,
+                        with_postgres,
+                    },
+                    dry_run,
+                )?;
+            }
+            StackCommand::ApplyAll {
+                tld,
+                registry,
+                no_tls,
+                with_postgres,
+                dry_run,
+            } => {
+                let opts = StackDeployOptions {
+                    tld,
+                    image: None,
+                    registry,
+                    tls: !no_tls,
+                    with_postgres,
+                };
+                for &component in ALL_STACK_COMPONENTS {
+                    apply_component(&paths, component, &opts, dry_run)?;
+                }
+            }
+            StackCommand::Push { registry } => stack::push_images(&registry)?,
+            StackCommand::Status => {
+                let db = InternalDb::open(&paths)?;
+                println!("Builds enregistrés dans LiliaDB:");
+                for &component in ALL_STACK_COMPONENTS {
+                    let s = component_spec(component);
+                    if component == StackComponent::Grafana {
+                        if let Some(b) =
+                            db.get_json::<GrafanaBuildRecord>(SPACE_PLATFORM_META, "grafana_build")?
+                        {
+                            println!("  - {:<14} {} ({})", s.id, b.image_tag, b.version);
+                        } else {
+                            println!("  - {:<14} non buildé", s.id);
+                        }
+                    } else if let Some(b) = db.get_json::<StackBuildRecord>(
+                        SPACE_PLATFORM_META,
+                        &format!("stack_build_{}", s.id),
+                    )? {
+                        println!("  - {:<14} {} ({})", s.id, b.image_tag, b.version);
+                    } else {
+                        println!("  - {:<14} non buildé", s.id);
+                    }
+                }
+                let status = std::process::Command::new("kubectl")
+                    .args(["-n", GRAFANA_NAMESPACE, "get", "pods,ds,jobs,svc,ingress"])
+                    .status();
+                if let Ok(s) = status
+                    && !s.success()
+                {
+                    println!("Cluster K8s non joignable ou namespace {GRAFANA_NAMESPACE} absent.");
+                }
+            }
+        },
+        Command::Platform { action } => match action {
+            PlatformCommand::List => print_platform_catalogue(),
+            PlatformCommand::Plan {
+                components,
+                profile,
+                cluster,
+            } => {
+                let selected = select_platform_components(&components, &profile)?;
+                platform_plan(&selected, cluster.as_deref())?;
+            }
+            PlatformCommand::Render {
+                components,
+                profile,
+                cluster,
+                tld,
+                out,
+            } => {
+                let selected = select_platform_components(&components, &profile)?;
+                if out.is_some() && selected.len() > 1 {
+                    bail!("`--out` n'est utilisable qu'avec un seul module");
+                }
+                let options = PlatformInstallOptions {
+                    cluster,
+                    tld: normalize_tld(&tld),
+                    ..Default::default()
+                };
+                for component in selected {
+                    let render =
+                        render_platform_component(&paths, component, &options, out.as_deref())?;
+                    println!(
+                        "{} rendu dans {}:",
+                        platform_spec(component).display_name,
+                        render.out_dir.display()
+                    );
+                    for file in render.files() {
+                        println!("  - {}", file.display());
+                    }
+                }
+            }
+            PlatformCommand::Install {
+                components,
+                profile,
+                cluster,
+                tld,
+                ignore_budget,
+                dry_run,
+            } => {
+                let selected = select_platform_components(&components, &profile)?;
+                install_platform(
+                    &paths,
+                    &selected,
+                    &PlatformInstallOptions {
+                        cluster,
+                        tld: normalize_tld(&tld),
+                        ignore_budget,
+                        upgrade_requested: true,
+                        storage_class: crate::platform::LOCAL_PATH_STORAGE_CLASS.to_string(),
+                    },
+                    dry_run,
+                )?;
+            }
+            PlatformCommand::Upgrade {
+                cluster,
+                tld,
+                dry_run,
+            } => {
+                let installed = platform::installed_components(cluster.as_deref())?;
+                if installed.is_empty() {
+                    println!("aucun module plateforme installé");
+                } else {
+                    install_platform(
+                        &paths,
+                        &installed,
+                        &PlatformInstallOptions {
+                            cluster,
+                            tld: normalize_tld(&tld),
+                            ignore_budget: true,
+                            upgrade_requested: true,
+                            storage_class: crate::platform::LOCAL_PATH_STORAGE_CLASS.to_string(),
+                        },
+                        dry_run,
+                    )?;
+                }
+            }
+            PlatformCommand::Status { cluster } => platform::platform_status(cluster.as_deref())?,
+            PlatformCommand::Tools => print_platform_tools(),
+        },
+        Command::Gateway { action } => match action {
+            GatewayCommand::Serve {
+                bind,
+                https_port,
+                http_port,
+                dns_port,
+                metrics_port,
+                no_dns,
+            } => gateway::serve_gateway(
+                &paths,
+                &GatewayOptions {
+                    bind,
+                    https_port,
+                    http_port,
+                    with_dns: !no_dns,
+                    dns_port,
+                    metrics_port,
+                },
+            )?,
+            GatewayCommand::Routes => {
+                let client = kube_client::OasysKubeClient::connect(None)?;
+                let routes = client.discover_ingress_routes_raw()?;
+                if routes.is_empty() {
+                    println!("Aucune route Ingress trouvée dans le cluster.");
+                } else {
+                    for (host, namespace, service, port) in routes {
+                        println!("  {host:<28} -> {namespace}/{service} :{port}");
+                    }
+                }
+            }
+            GatewayCommand::PfSetup {
+                https_port,
+                http_port,
+                persist,
+                dry_run,
+            } => gateway::setup_pf_redirect(https_port, http_port, persist, dry_run)?,
+        },
+        Command::Cri { action } => match action {
+            CriCommand::Up(args) => cri_cluster::up(&paths, &cri_options(args))?,
+            CriCommand::Run(args) => cri_cluster::run(&paths, &cri_options(args))?,
+            CriCommand::Down { purge } => cri_cluster::down(&paths, purge)?,
+            CriCommand::Status => cri_cluster::status(&paths)?,
+        },
+        Command::Service { action } => match action {
+            ServiceCommand::Install {
+                enable_darwin_runtime,
+                darwin_run_as,
+            } => service::install(
+                &paths,
+                &service::ServiceOptions {
+                    darwin_runtime: enable_darwin_runtime.then_some(darwin_run_as),
+                },
+            )?,
+            ServiceCommand::Reload => service::reload(&paths)?,
+            ServiceCommand::Uninstall => service::uninstall()?,
+            ServiceCommand::Status => service::status(&paths)?,
+            ServiceCommand::Restart { agent } => service::restart(agent)?,
+        },
+        Command::Upgrade { rollback: true, .. } => upgrade::rollback(&paths)?,
+        Command::Upgrade {
+            reference,
+            repo,
+            skip_guest,
+            codesign_identity,
+            rollback: false,
+        } => upgrade::upgrade(
+            &paths,
+            &upgrade::UpgradeOptions {
+                repository: repo,
+                reference,
+                skip_guest,
+                codesign_identity,
+            },
+        )?,
+        Command::Vm {
+            action:
+                VmCommand::Image {
+                    action:
+                        VmImageCommand::Build {
+                            target: VmImageBuild::DarwinRunner { tag },
+                        },
+                },
+        } => vm_images::build_darwin_runner(&tag)?,
+        Command::Vm {
+            action:
+                VmCommand::Image {
+                    action:
+                        VmImageCommand::Build {
+                            target: VmImageBuild::Macos { from, agent, tag },
+                        },
+                },
+        } => vm_images::build_macos(&paths, &vm_images::MacosBuildOptions { from, agent, tag })?,
+        Command::Vm {
+            action:
+                VmCommand::Image {
+                    action:
+                        VmImageCommand::Build {
+                            target:
+                                VmImageBuild::Windows {
+                                    iso,
+                                    drivers,
+                                    agent,
+                                    tag,
+                                    cpus,
+                                    memory_mib,
+                                    disk_gib,
+                                    edition,
+                                    product_key,
+                                },
+                        },
+                },
+        } => vm_images::build_windows(
+            &paths,
+            &vm_images::WindowsBuildOptions {
+                iso,
+                drivers,
+                agent,
+                tag,
+                cpus,
+                memory_mib,
+                disk_gib,
+                edition,
+                product_key,
+            },
+        )?,
     }
 
     Ok(())
+}
+
+fn select_platform_components(
+    components: &[PlatformComponent],
+    profiles: &[PlatformProfile],
+) -> Result<Vec<PlatformComponent>> {
+    let mut selected = components.to_vec();
+    for profile in profiles {
+        selected.extend(profile_components(*profile));
+    }
+    if selected.is_empty() {
+        bail!("Spécifie au moins un module ou un `--profile` (ex: --profile core)");
+    }
+    selected.sort();
+    selected.dedup();
+    Ok(selected)
+}
+
+fn print_platform_catalogue() {
+    for profile in PlatformProfile::value_variants() {
+        if *profile == PlatformProfile::All {
+            continue;
+        }
+        let components = profile_components(*profile);
+        let total: u32 = components
+            .iter()
+            .map(|c| platform_spec(*c).memory_mib)
+            .sum();
+        println!("[{}] ~{total} MiB", profile.id());
+        for component in components {
+            let spec = platform_spec(component);
+            let backends = spec
+                .backends
+                .iter()
+                .map(|b| b.label())
+                .collect::<Vec<_>>()
+                .join(",");
+            let deps = component_dependencies(component)
+                .iter()
+                .map(|d| platform_spec(*d).id)
+                .collect::<Vec<_>>()
+                .join(",");
+            let ports = spec
+                .ports
+                .iter()
+                .map(|p| format!("{}/{}:{}", p.port, p.name, p.protocol))
+                .collect::<Vec<_>>()
+                .join(",");
+            println!(
+                "  - {:<18} {:<14} ~{:>4} MiB  ports=[{ports}] backends=[{backends}] deps=[{deps}]\n      {} ({})",
+                spec.id, spec.default_version, spec.memory_mib, spec.description, spec.docs_url
+            );
+        }
+    }
+    let total: u32 = ALL_PLATFORM_COMPONENTS
+        .iter()
+        .map(|c| platform_spec(*c).memory_mib)
+        .sum();
+    println!(
+        "Catalogue complet: {} modules, ~{total} MiB",
+        ALL_PLATFORM_COMPONENTS.len()
+    );
+}
+
+fn print_platform_tools() {
+    for tool in PLATFORM_LOCAL_TOOLS {
+        let found = std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).any(|dir| dir.join(tool.binary).is_file()))
+            .unwrap_or(false);
+        println!(
+            "  [{}] {:<10} {:<9} {} ({})",
+            if found { "x" } else { " " },
+            tool.id,
+            tool.category,
+            tool.description,
+            tool.docs_url
+        );
+        if !found {
+            println!("        installer: {}", tool.install_hint);
+        }
+    }
+}
+
+fn cri_options(args: cli::CriUpArgs) -> cri_cluster::UpOptions {
+    cri_cluster::UpOptions {
+        registry: args.registry,
+        k8s_version: args.k8s_version,
+        kine_endpoint: args.kine_endpoint,
+        vmd_bin: args.vmd_bin,
+        cri_bin: args.cri_bin,
+        csi_bin: args.csi_bin,
+        darwin_runtime: args.enable_darwin_runtime.then_some(args.darwin_run_as),
+    }
 }

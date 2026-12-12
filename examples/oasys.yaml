@@ -34,6 +34,16 @@ services:
     enabled: true
     read_only: false
     allow_keys_command: false
+  nats:
+    enabled: true
+    subject_prefix: disblock.dev
+  kafka:
+    enabled: true
+    topic_prefix: disblock.dev
+  dapr:
+    enabled: true
+  openfeature:
+    enabled: true
 
 cache:
   oci_registry: true
@@ -52,3 +62,20 @@ workloads:
     replicas: 1
     routes:
       - disblock.oasys
+
+# Runners GitHub Actions auto-scalés (ARC). Le Secret `github-app` (GitHub App recommandée)
+# est créé par toi dans le namespace du projet : Oasys ne fait que le référencer.
+# Dépôt public : exige l'approbation des workflows des forks (Settings > Actions).
+ci:
+  runners:
+    - name: oasys-linux
+      github_url: https://github.com/disblock/app
+      secret: github-app
+      mode: linux-dind
+      max: 4
+    - name: oasys-macos
+      github_url: https://github.com/disblock/app
+      secret: github-app
+      mode: macos
+      image: ghcr.io/cirruslabs/macos-tahoe-base:latest
+      max: 2

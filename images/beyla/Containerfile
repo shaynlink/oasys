@@ -1,0 +1,118 @@
+# Oasys Grafana Beyla (eBPF) — Built from official source (https://github.com/grafana/beyla)
+# Optimized with shared BuildKit apt, gradle, apk, gomod, and gobuild cache mounts.
+ARG RUNTIME_IMG=scratch
+ARG GEN_IMG=ghcr.io/open-telemetry/obi-generator:0.2.18@sha256:00da54aef610c9d8ed77757afab9c419079f17852bad0e02fe0102e5ce508be4
+
+FROM golang:1.27.4@sha256:5f1b98fa02fe396ebce2a0227a0e08309e11792915b9dd2e1f71053d7e7e6666 AS jni-builder
+ARG BUILDARCH=arm64
+COPY --from=gradle:9.9.1-jdk21-noble@sha256:59e9d5c9f158ab16081ff924a02e99a1c2a5ac636dafb6f00fedccdaaf293d43 /opt/java/openjdk/include /opt/java/include
+WORKDIR /build
+COPY .obi-src/pkg/internal/java/agent/src/main/c/ src/main/c/
+COPY .obi-src/pkg/internal/java/agent/Makefile.jni Makefile.jni
+
+RUN --mount=type=cache,id=oasys-apt-cache,sharing=locked,target=/var/cache/apt \
+    --mount=type=cache,id=oasys-apt-lists,sharing=locked,target=/var/lib/apt/lists \
+    rm -f /etc/apt/apt.conf.d/docker-clean && \
+    apt-get update && \
+    case "$BUILDARCH" in \
+      amd64) apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross ;; \
+      arm64) apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross ;; \
+    esac
+
+RUN case "$BUILDARCH" in \
+      amd64) SLUG=linux-amd64 ;; \
+      arm64) SLUG=linux-aarch64 ;; \
+    esac && \
+    make -f Makefile.jni CC=gcc JAVA_HOME=/opt/java JNI_HEADERS_DIR=src/main/c BUILD_DIR="build/jni/$SLUG" TARGET_DIR="target/classes/native/$SLUG"
+
+RUN case "$BUILDARCH" in \
+      amd64) CC=aarch64-linux-gnu-gcc; SLUG=linux-aarch64 ;; \
+      arm64) CC=x86_64-linux-gnu-gcc;  SLUG=linux-amd64 ;; \
+    esac && \
+    make -f Makefile.jni CC="$CC" JAVA_HOME=/opt/java JNI_HEADERS_DIR=src/main/c BUILD_DIR="build/jni/$SLUG" TARGET_DIR="target/classes/native/$SLUG"
+
+FROM gradle:9.9.1-jdk21-noble@sha256:59e9d5c9f158ab16081ff924a02e99a1c2a5ac636dafb6f00fedccdaaf293d43 AS javaagent-builder
+
+WORKDIR /build
+
+COPY .obi-src/pkg/internal/java .
+COPY internal/java/agent/ agent/
+
+COPY --from=jni-builder /build/target/classes/native/linux-amd64/libobijni.so  agent/target/classes/native/linux-amd64/libobijni.so
+COPY --from=jni-builder /build/target/classes/native/linux-aarch64/libobijni.so agent/target/classes/native/linux-aarch64/libobijni.so
+
+RUN --mount=type=cache,id=oasys-gradle,sharing=locked,target=/root/.gradle \
+    gradle build -x buildNativeLib-amd64 -x buildNativeLib-aarch64 --no-daemon
+
+FROM $GEN_IMG AS builder
+
+ENV GOTOOLCHAIN=auto
+ARG TARGETARCH
+ARG DEV_OBI
+ENV GOARCH=$TARGETARCH
+
+WORKDIR /src
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk ca-certificates curl git bash make
+
+COPY --from=ghcr.io/jdx/mise:2026.11.11@sha256:14a30b9945ea5c2fbae70d8b6be8f2c8b2456698f2a258f3f6315f7784c84676 /usr/local/bin/mise /usr/local/bin/mise
+ENV MISE_ENABLE_TOOLS=none
+
+COPY .git/ .git/
+COPY cmd/ cmd/
+COPY pkg/ pkg/
+COPY bpf/ bpf/
+COPY vendor/ vendor/
+COPY go.mod go.mod
+COPY go.sum go.sum
+COPY .obi-src/ .obi-src/
+COPY mise.toml mise.lock ./
+COPY .mise/ .mise/
+COPY internal/java/mise.toml internal/java/mise.lock internal/java/
+COPY internal/java/.mise/ internal/java/.mise/
+COPY internal/test/oats/mise.toml internal/test/oats/
+COPY Makefile Makefile
+COPY scripts/obi-configbridge/ scripts/obi-configbridge/
+COPY LICENSE LICENSE
+COPY NOTICE NOTICE
+COPY third_party_licenses.csv third_party_licenses.csv
+
+ENV BPF2GO=/go/bin/bpf2go
+
+ARG GOPROXY=https://proxy.golang.org,direct
+ARG GOSUMDB=sum.golang.org
+ENV GOPROXY=${GOPROXY} GOSUMDB=${GOSUMDB}
+
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    --mount=type=cache,id=oasys-gobuild,target=/root/.cache/go-build \
+    if [ -z "${DEV_OBI}" ]; then \
+    rm -f .obi-src/.git && \
+    for llvm_bin in /usr/lib/llvm*/bin; do PATH="$llvm_bin:$PATH"; done; \
+    export PATH && \
+    make -C .obi-src generate BPF2GO=/go/bin/bpf2go && \
+    BPF2GO=/go/bin/bpf2go BPF_CLANG=clang mise run --skip-tools --skip-deps generate:beyla && \
+    go mod vendor; \
+    fi
+
+COPY --from=javaagent-builder /build/build/obi-java-agent.jar /src/vendor/go.opentelemetry.io/obi/pkg/internal/java/embedded/obi-java-agent.jar
+ARG BUILD_TAGS
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    --mount=type=cache,id=oasys-gobuild,target=/root/.cache/go-build \
+    mise run --skip-tools compile
+
+FROM ${RUNTIME_IMG} AS final
+
+WORKDIR /
+
+COPY --from=builder /src/bin/beyla .
+COPY --from=builder /src/LICENSE .
+COPY --from=builder /src/NOTICE .
+COPY --from=builder /src/third_party_licenses.csv .
+COPY --from=builder /etc/ssl/certs /etc/ssl/certs
+
+ENTRYPOINT ["/beyla"]
+
+LABEL org.opencontainers.image.title="Oasys Grafana Beyla" \
+      org.opencontainers.image.source="https://github.com/grafana/beyla" \
+      org.oasys.dev/managed="true"

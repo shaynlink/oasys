@@ -6,17 +6,68 @@ rust-version = "1.100.0"
 description = "Orchestrateur de développement local sans Docker pour macOS Apple Silicon (apple/container + Kubernetes/Cilium)"
 license = "MIT"
 
+[workspace]
+members = [".", "crates/*"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT"
+
+[workspace.dependencies]
+k8s-openapi = { version = "0.29", features = ["v1_35"] }
+kube = { version = "5.3", default-features = false, features = ["client", "config", "derive", "runtime", "rustls-tls", "ring"] }
+prost = "0.14"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+tokio = { version = "1.48", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tonic = { version = "0.14", default-features = false, features = ["codegen", "transport", "router", "server", "channel"] }
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-stream = "0.1"
+tower = { version = "0.5", features = ["util"] }
+
 [dependencies]
 anyhow = "1.0"
+base64 = "0.22"
+bcrypt = "0.19.3"
+bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+hex = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["client-legacy", "server-auto", "http1", "http2"] }
+ipnet = "2.12"
+k8s-openapi.workspace = true
+kube.workspace = true
+libc = "0.2"
 lilia-core = { path = "../liliadb/crates/lilia-core", default-features = false }
 lilia-storage-sqlite = { path = "../liliadb/crates/lilia-storage-sqlite", default-features = false }
+oasys-cri-state = { path = "crates/oasys-cri-state" }
+oasys-image = { path = "crates/oasys-image" }
+oasys-net = { path = "crates/oasys-net" }
+oasys-vmd-client = { path = "crates/oasys-vmd-client" }
 pem = "3.0"
 rand = "0.9"
 rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
-serde = { version = "1.0", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.12"
+serde.workspace = true
 serde_json = "1.0"
 serde_yaml_ng = "0.10"
-thiserror = "2.0"
+sha2 = "0.10"
+tar = "0.4"
+thiserror.workspace = true
 time = "0.3"
+tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 x509-parser = "0.16"
+
+[dev-dependencies]
+tempfile = "3"

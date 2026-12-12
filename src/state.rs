@@ -35,6 +35,21 @@ impl OasysPaths {
         self.pki_dir().join("root-ca.key")
     }
 
+    /// CA « Appareils » : signe les certificats clients des appareils (`oasys device enroll`),
+    /// distincte de la Root CA pour qu'un certificat de serveur ne vaille jamais identité.
+    pub fn device_ca_cert(&self) -> PathBuf {
+        self.pki_dir().join("device-ca.crt")
+    }
+
+    pub fn device_ca_key(&self) -> PathBuf {
+        self.pki_dir().join("device-ca.key")
+    }
+
+    /// Liste de révocation des certificats d'appareil (vérifiée par le gateway).
+    pub fn device_ca_crl(&self) -> PathBuf {
+        self.pki_dir().join("device-ca.crl")
+    }
+
     pub fn domain_cert_dir(&self, domain: &str) -> PathBuf {
         self.pki_dir().join("certs").join(domain)
     }
@@ -82,8 +97,12 @@ impl OasysPaths {
 /// Writes a regular file after ensuring its parent directory exists.
 pub fn write_file_ensuring_parent(path: &Path, contents: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Création du dossier parent impossible: {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Création du dossier parent impossible: {}",
+                parent.display()
+            )
+        })?;
     }
     fs::write(path, contents).with_context(|| format!("Écriture impossible: {}", path.display()))
 }
@@ -95,8 +114,9 @@ pub fn write_secret_file(path: &Path, contents: &str) -> Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(path, perms)
-            .with_context(|| format!("Application des droits 0600 impossible: {}", path.display()))?;
+        fs::set_permissions(path, perms).with_context(|| {
+            format!("Application des droits 0600 impossible: {}", path.display())
+        })?;
     }
     Ok(())
 }

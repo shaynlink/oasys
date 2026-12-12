@@ -11,23 +11,31 @@ pub enum ConfigError {
     #[error("Version de manifeste non supportée '{0}' (attendu: 'v1')")]
     UnsupportedVersion(String),
 
-    #[error("Identifiant invalide pour {field} ('{value}'): doit respecter [a-z][a-z0-9-]{{1,{max_len}}}")]
+    #[error(
+        "Identifiant invalide pour {field} ('{value}'): doit respecter [a-z][a-z0-9-]{{1,{max_len}}}"
+    )]
     InvalidIdentifier {
         field: &'static str,
         value: String,
         max_len: usize,
     },
 
-    #[error("Le TLD '.local' est interdit sur macOS (conflit mDNS/Bonjour) — utilise un TLD dédié comme 'oasys' ou 'test'")]
+    #[error(
+        "Le TLD '.local' est interdit sur macOS (conflit mDNS/Bonjour) — utilise un TLD dédié comme 'oasys' ou 'test'"
+    )]
     ForbiddenLocalTld,
 
-    #[error("Le domaine '{0}' utilise '.local' qui est interdit sur macOS — utilise '.oasys' ou '.test'")]
+    #[error(
+        "Le domaine '{0}' utilise '.local' qui est interdit sur macOS — utilise '.oasys' ou '.test'"
+    )]
     ForbiddenLocalDomain(String),
 
     #[error("Nom DNS invalide: '{0}'")]
     InvalidDnsName(String),
 
-    #[error("Port hôte invalide ({0}) pour '{1}': apple/container interdit les ports < 1024 sans privilèges root")]
+    #[error(
+        "Port hôte invalide ({0}) pour '{1}': apple/container interdit les ports < 1024 sans privilèges root"
+    )]
     PrivilegedHostPort(u16, String),
 
     #[error("Port hôte dupliqué dans network.local.expose_ports: {0}")]
@@ -41,6 +49,15 @@ pub enum ConfigError {
 
     #[error("Le workload '{0}' doit avoir une image non vide et un port > 0")]
     InvalidWorkload(String),
+
+    #[error("Préfixe invalide pour {field} ('{value}'): autorisé [a-z0-9][a-z0-9._-]{{0,99}}")]
+    InvalidPrefix { field: &'static str, value: String },
+
+    #[error("Runner CI '{name}' invalide: {reason}")]
+    InvalidRunner { name: String, reason: String },
+
+    #[error("Nom de runner CI dupliqué: '{0}'")]
+    DuplicateRunner(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,6 +73,94 @@ pub struct Manifest {
     pub cache: CacheConfig,
     #[serde(default)]
     pub workloads: Vec<WorkloadConfig>,
+    #[serde(default)]
+    pub ci: CiConfig,
+}
+
+/// Intégration continue : runners GitHub Actions auto-scalés par ARC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CiConfig {
+    #[serde(default)]
+    pub runners: Vec<RunnerConfig>,
+}
+
+/// Où s'exécutent les jobs d'un runner.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunnerMode {
+    /// Pod-VM Linux, Docker-in-Docker (conteneur dind privilégié dans la VM).
+    LinuxDind,
+    /// Pod-VM Linux, jobs conteneurisés lancés en pods (volume de travail oasys-apfs).
+    LinuxKubernetes,
+    /// VM macOS (image OCI au format Tart), deux au plus par Mac.
+    Macos,
+    /// VM Windows ARM (QEMU + Hypervisor.framework).
+    Windows,
+    /// Processus confinés sur l'hôte macOS, sans VM (`oasys cri up --enable-darwin-runtime`).
+    Darwin,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerConfig {
+    /// Nom de la scale set, utilisé tel quel dans `runs-on:`.
+    pub name: String,
+    /// Organisation, dépôt ou entreprise (`https://github.com/<org>[/<repo>]`).
+    pub github_url: String,
+    /// Secret Kubernetes existant du namespace du projet (GitHub App ou PAT), jamais créé par Oasys.
+    pub secret: String,
+    pub mode: RunnerMode,
+    /// Image du runner : image de VM obligatoire pour macOS et Windows ; pour Darwin, défaut
+    /// `127.0.0.1:5050/oasys/darwin-runner:<version>` (`oasys vm image build darwin-runner`).
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub min: u32,
+    #[serde(default = "default_runner_max")]
+    pub max: u32,
+    /// Taille du volume de travail en mode `linux-kubernetes`.
+    #[serde(default = "default_work_volume")]
+    pub work_volume: String,
+}
+
+fn default_runner_max() -> u32 {
+    2
+}
+
+fn default_work_volume() -> String {
+    "10Gi".into()
+}
+
+impl RunnerConfig {
+    fn validate(&self) -> std::result::Result<(), ConfigError> {
+        validate_identifier("ci.runners.name", &self.name, 40)?;
+        let invalid = |reason: &str| ConfigError::InvalidRunner {
+            name: self.name.clone(),
+            reason: reason.into(),
+        };
+        let path = self
+            .github_url
+            .strip_prefix("https://github.com/")
+            .ok_or_else(|| invalid("github_url doit commencer par https://github.com/"))?;
+        if path.trim_matches('/').is_empty() || path.split('/').count() > 3 {
+            return Err(invalid(
+                "github_url doit viser une organisation, un dépôt ou une entreprise",
+            ));
+        }
+        validate_identifier("ci.runners.secret", &self.secret, 62)?;
+        if self.max == 0 || self.min > self.max {
+            return Err(invalid("0 <= min <= max et max > 0"));
+        }
+        let vm = matches!(self.mode, RunnerMode::Macos | RunnerMode::Windows);
+        if vm && self.image.as_deref().is_none_or(|i| i.trim().is_empty()) {
+            return Err(invalid("image de VM obligatoire pour macOS et Windows"));
+        }
+        if self.mode == RunnerMode::Macos && self.max > 2 {
+            return Err(invalid(
+                "licence macOS : deux VM macOS au plus par Mac (max <= 2)",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -134,6 +239,14 @@ pub struct ServicesConfig {
     pub postgres: Option<PostgresServiceConfig>,
     #[serde(default)]
     pub redis: Option<RedisServiceConfig>,
+    #[serde(default)]
+    pub nats: Option<NatsServiceConfig>,
+    #[serde(default)]
+    pub kafka: Option<KafkaServiceConfig>,
+    #[serde(default)]
+    pub dapr: Option<ToggleServiceConfig>,
+    #[serde(default)]
+    pub openfeature: Option<ToggleServiceConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -154,6 +267,30 @@ pub struct RedisServiceConfig {
     pub read_only: bool,
     #[serde(default)]
     pub allow_keys_command: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NatsServiceConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Préfixe de sujets NATS (défaut: `<project>.<environment>`).
+    #[serde(default)]
+    pub subject_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KafkaServiceConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Préfixe de topics Kafka (défaut: `<project>.<environment>`).
+    #[serde(default)]
+    pub topic_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ToggleServiceConfig {
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -296,6 +433,23 @@ impl Manifest {
             }
         }
 
+        if let Some(prefix) = self
+            .services
+            .nats
+            .as_ref()
+            .and_then(|n| n.subject_prefix.as_deref())
+        {
+            validate_prefix("services.nats.subject_prefix", prefix)?;
+        }
+        if let Some(prefix) = self
+            .services
+            .kafka
+            .as_ref()
+            .and_then(|k| k.topic_prefix.as_deref())
+        {
+            validate_prefix("services.kafka.topic_prefix", prefix)?;
+        }
+
         let mut workload_names = HashSet::new();
         for w in &self.workloads {
             if w.name.trim().is_empty() || w.image.trim().is_empty() || w.port == 0 {
@@ -306,6 +460,14 @@ impl Manifest {
             }
             for route in &w.routes {
                 validate_dns_name(route)?;
+            }
+        }
+
+        let mut runner_names = HashSet::new();
+        for runner in &self.ci.runners {
+            runner.validate()?;
+            if !runner_names.insert(runner.name.as_str()) {
+                return Err(ConfigError::DuplicateRunner(runner.name.clone()));
             }
         }
 
@@ -337,6 +499,25 @@ pub fn validate_dns_name(name: &str) -> std::result::Result<(), ConfigError> {
         if !valid_chars || label.starts_with('-') || label.ends_with('-') {
             return Err(ConfigError::InvalidDnsName(name.to_string()));
         }
+    }
+    Ok(())
+}
+
+fn validate_prefix(field: &'static str, value: &str) -> std::result::Result<(), ConfigError> {
+    let valid = !value.is_empty()
+        && value.len() <= 100
+        && value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
+    if !valid {
+        return Err(ConfigError::InvalidPrefix {
+            field,
+            value: value.to_string(),
+        });
     }
     Ok(())
 }
@@ -396,6 +577,16 @@ services:
     enabled: true
     read_only: false
     allow_keys_command: false
+  nats:
+    enabled: false
+    # subject_prefix: {project}.{{env}}
+  kafka:
+    enabled: false
+    # topic_prefix: {project}.{{env}}
+  dapr:
+    enabled: false
+  openfeature:
+    enabled: false
 
 cache:
   oci_registry: true
@@ -415,6 +606,46 @@ workloads:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn example_manifest_declares_valid_ci_runners() {
+        let manifest: Manifest =
+            serde_yaml_ng::from_str(include_str!("../examples/oasys.yaml")).expect("exemple");
+        manifest.validate().expect("valide");
+        assert_eq!(manifest.ci.runners.len(), 2);
+        assert_eq!(manifest.ci.runners[1].mode, RunnerMode::Macos);
+    }
+
+    #[test]
+    fn ci_runners_are_checked() {
+        let base: Manifest =
+            serde_yaml_ng::from_str(include_str!("../examples/oasys.yaml")).expect("exemple");
+        let broken = |edit: &dyn Fn(&mut RunnerConfig)| {
+            let mut manifest = base.clone();
+            edit(&mut manifest.ci.runners[1]);
+            manifest.validate()
+        };
+        assert!(matches!(
+            broken(&|r| r.max = 3),
+            Err(ConfigError::InvalidRunner { .. })
+        ));
+        assert!(matches!(
+            broken(&|r| r.image = None),
+            Err(ConfigError::InvalidRunner { .. })
+        ));
+        assert!(matches!(
+            broken(&|r| r.github_url = "https://gitlab.com/acme".into()),
+            Err(ConfigError::InvalidRunner { .. })
+        ));
+        assert!(matches!(
+            broken(&|r| r.name = "oasys-linux".into()),
+            Err(ConfigError::DuplicateRunner(_))
+        ));
+        assert!(matches!(
+            broken(&|r| r.secret = "Github_App".into()),
+            Err(ConfigError::InvalidIdentifier { .. })
+        ));
+    }
 
     fn sample_yaml(tld: &str, route: &str) -> String {
         format!(

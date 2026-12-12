@@ -1,0 +1,26 @@
+[package]
+name = "oasys-image"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Store d'images OCI d'oasys-cri : pull, blobs adressés par contenu, rootfs ext4 et clones APFS"
+
+[dependencies]
+oci-client = { version = "0.18", default-features = false, features = ["rustls-tls"] }
+oasys-cri-state = { path = "../oasys-cri-state" }
+serde.workspace = true
+serde_json = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+thiserror.workspace = true
+tokio.workspace = true
+libc = "0.2"
+lz4_flex = "0.14"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+tar = "0.4"
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }

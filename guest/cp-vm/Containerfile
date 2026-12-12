@@ -1,0 +1,15 @@
+# Control plane d'oasys-cri : kine (SQLite sur le disque de la VM, ou Postgres plateforme)
+# + kube-apiserver + kube-controller-manager + kube-scheduler, binaires statiques officiels.
+FROM docker.io/library/alpine:3.22
+ARG K8S_VERSION=v1.36.7
+ARG KINE_VERSION=v0.14.4
+RUN apk add --no-cache ca-certificates curl nftables \
+ && for bin in kube-apiserver kube-controller-manager kube-scheduler kubectl; do \
+      curl -fsSL -o /usr/local/bin/$bin "https://dl.k8s.io/${K8S_VERSION}/bin/linux/arm64/$bin"; \
+      chmod 0755 /usr/local/bin/$bin; \
+    done \
+ && curl -fsSL -o /usr/local/bin/kine "https://github.com/k3s-io/kine/releases/download/${KINE_VERSION}/kine-arm64" \
+ && chmod 0755 /usr/local/bin/kine \
+ && mkdir -p /var/lib/kine
+COPY cp-start.sh /usr/local/bin/cp-start.sh
+ENTRYPOINT ["/usr/local/bin/cp-start.sh"]

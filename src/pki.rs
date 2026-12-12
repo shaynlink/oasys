@@ -1,6 +1,6 @@
 use crate::config::validate_dns_name;
-use crate::state::{write_file_ensuring_parent, write_secret_file, OasysPaths};
-use anyhow::{bail, Context, Result};
+use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
+use anyhow::{Context, Result, bail};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, SanType,
@@ -75,9 +75,8 @@ pub fn issue_domain_cert(
     let primary = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     validate_dns_name(&primary)?;
 
-    let ca_cert_pem = fs::read_to_string(paths.root_ca_cert()).with_context(|| {
-        "Root CA absente — lance d'abord `oasys ca init`".to_string()
-    })?;
+    let ca_cert_pem = fs::read_to_string(paths.root_ca_cert())
+        .with_context(|| "Root CA absente — lance d'abord `oasys ca init`".to_string())?;
     let ca_key_pem = fs::read_to_string(paths.root_ca_key()).with_context(|| {
         "Clé privée Root CA absente — lance d'abord `oasys ca init`".to_string()
     })?;
@@ -145,6 +144,36 @@ pub fn issue_domain_cert(
         key_pem: key_pem_path,
         fullchain_pem: fullchain_pem_path,
     })
+}
+
+/// Certificat de `domain` émis par la Root CA : réutilisé tant qu'il couvre encore 30 jours,
+/// réémis sinon. Renvoie `(fullchain, clé)` en PEM.
+pub fn ensure_domain_cert(paths: &OasysPaths, domain: &str) -> Result<(String, String)> {
+    if !paths.root_ca_cert().exists() || !paths.root_ca_key().exists() {
+        init_root_ca(paths, false)?;
+    }
+    let primary = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let dir = paths.domain_cert_dir(&primary);
+    let (fullchain, key) = (dir.join("fullchain.pem"), dir.join("key.pem"));
+    let fresh = fs::read_to_string(&fullchain).ok().is_some_and(|pem| {
+        ::pem::parse(pem).ok().is_some_and(|block| {
+            x509_parser::parse_x509_certificate(block.contents())
+                .ok()
+                .is_some_and(|(_, cert)| {
+                    let not_after = cert.validity().not_after.timestamp();
+                    not_after - OffsetDateTime::now_utc().unix_timestamp() > 30 * 86_400
+                })
+        })
+    });
+    if !fresh || !key.exists() {
+        issue_domain_cert(paths, &primary, &[])?;
+    }
+    Ok((
+        fs::read_to_string(&fullchain)
+            .with_context(|| format!("Lecture {} impossible", fullchain.display()))?,
+        fs::read_to_string(&key)
+            .with_context(|| format!("Lecture {} impossible", key.display()))?,
+    ))
 }
 
 /// Returns parsed status details for the Root CA.
@@ -229,17 +258,15 @@ mod tests {
 
         let status = ca_status(&paths).unwrap();
         assert!(status.initialized);
-        assert!(status
-            .subject
-            .unwrap()
-            .contains("Oasys Local Development Root CA"));
+        assert!(
+            status
+                .subject
+                .unwrap()
+                .contains("Oasys Local Development Root CA")
+        );
 
-        let issued = issue_domain_cert(
-            &paths,
-            "disblock.oasys",
-            &["api.disblock.oasys".into()],
-        )
-        .unwrap();
+        let issued =
+            issue_domain_cert(&paths, "disblock.oasys", &["api.disblock.oasys".into()]).unwrap();
         let leaf_pem = fs::read_to_string(&issued.cert_pem).unwrap();
         let parsed = pem::parse(&leaf_pem).unwrap();
         let (_, x509) = x509_parser::parse_x509_certificate(parsed.contents()).unwrap();

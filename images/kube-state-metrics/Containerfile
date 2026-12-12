@@ -1,0 +1,34 @@
+# Oasys kube-state-metrics — Build from official source (https://github.com/kubernetes/kube-state-metrics)
+FROM golang:1.27-alpine AS builder
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk bash make git ca-certificates
+
+WORKDIR /src/kube-state-metrics
+
+COPY go.mod go.sum ./
+ARG GOPROXY=https://proxy.golang.org,direct
+ARG GOSUMDB=sum.golang.org
+ENV GOPROXY=${GOPROXY} GOSUMDB=${GOSUMDB}
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    go mod download
+
+COPY . .
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    --mount=type=cache,id=oasys-gobuild,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath -o /usr/bin/kube-state-metrics .
+
+FROM alpine:3.24.4 AS final
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk ca-certificates tzdata
+
+COPY --from=builder /usr/bin/kube-state-metrics /kube-state-metrics
+
+USER 65534:65534
+EXPOSE 8080 8081
+ENTRYPOINT ["/kube-state-metrics", "--port=8080", "--telemetry-port=8081"]
+
+LABEL org.opencontainers.image.title="Oasys kube-state-metrics" \
+      org.opencontainers.image.source="https://github.com/kubernetes/kube-state-metrics" \
+      org.oasys.dev/managed="true"

@@ -1,0 +1,32 @@
+# Stockage APFS d'oasys-csi (PR 26, 27).
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: oasys.dev
+spec:
+  attachRequired: false
+  podInfoOnMount: false
+  volumeLifecycleModes:
+    - Persistent
+  # Le kubelet ne suit pas le lien symbolique posé par NodePublish ; volumes en 0777 (ADR-007).
+  fsGroupPolicy: None
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: oasys-apfs
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: oasys.dev
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+allowVolumeExpansion: true
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: oasys-apfs
+  annotations:
+    snapshot.storage.kubernetes.io/is-default-class: "true"
+driver: oasys.dev
+deletionPolicy: Delete

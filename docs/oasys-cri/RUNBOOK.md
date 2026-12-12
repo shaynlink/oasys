@@ -1,0 +1,226 @@
+# oasys-cri — Runbook
+
+## Prérequis
+- Mac Apple Silicon, macOS 26 ou plus récent, ≥ 16 GiB de RAM.
+- Xcode (Swift 6.2+), Rust (voir `rust-version` du workspace), `protoc`, l'outil `container`
+  d'Apple (≥ 0.5) pour construire les images invitées, `kubectl`.
+- Un registre local sur `127.0.0.1:5050` (le zot d'`oasys` convient) pour les images invitées.
+
+## Lancer
+1. Binaires hôtes :
+   ```bash
+   swift/oasys-vmd/build.sh                       # signé avec com.apple.security.virtualization
+   cargo install --path crates/oasys-cri --root ~/.oasys
+   cargo install --path crates/oasys-csi --root ~/.oasys
+   cargo install --path .
+   ```
+2. Artefacts invités (une fois par version) :
+   ```bash
+   guest/kernel/build.sh                          # ~/.oasys/cri/guest/vmlinux
+   guest/initfs/build.sh                          # ~/.oasys/cri/guest/initfs.ext4
+   guest/build-images.sh                          # tools, cp-vm, node-vm → 127.0.0.1:5050/oasys
+   ```
+3. Cluster :
+   ```bash
+   oasys cri up
+   export KUBECONFIG=~/.oasys/cri/kubeconfig
+   kubectl get nodes                              # oasys-node Ready
+   ```
+4. Premier pod :
+   ```bash
+   kubectl run nginx --image=nginx:1.27 --overrides='{"spec":{"runtimeClassName":"oasys"}}'
+   kubectl get pod nginx -o wide                  # IP 10.244.x.y
+   curl http://$(kubectl get pod nginx -o jsonpath='{.status.podIP}')
+   ```
+   L'IP du pod est routée depuis le Mac (passerelle 10.244.0.1 du réseau vmnet partagé).
+5. Arrêt : `oasys cri down` (VM et démons) ; `oasys cri down --purge` efface aussi PKI, base kine,
+   volumes et images (le noyau et l'initfs sont conservés).
+
+## Déboguer
+| Quoi | Où |
+|---|---|
+| Démons hôtes | `~/.oasys/cri/logs/{oasys-vmd,oasys-cri,oasys-csi}.log` |
+| Control plane, kubelet | `~/.oasys/cri/logs/{oasys-cp,oasys-node}.log` |
+| Conteneurs | `~/.oasys/cri/pod-logs/<ns>_<pod>_<uid>/` (format CRI) |
+| Boot des VM | `~/.oasys/cri/vmd/` (un dossier par VM) |
+| État | `oasys cri status` (démons, VM, nœud, pods) |
+| CRI direct | `crictl -r unix://$HOME/.oasys/cri/run/cri.sock pods` |
+| Métriques | `curl 127.0.0.1:9465/metrics` |
+| eBPF d'un pod | annotation `oasys.dev/ebpf: gadget`, puis `ig` contre `tcp://<ip-du-pod>:7474` |
+
+Pannes courantes :
+- **`oasys-vmd` quitte au démarrage** : binaire non signé avec l'entitlement de virtualisation
+  (`codesign -d --entitlements - ~/.oasys/bin/oasys-vmd`).
+- **Pod bloqué en `ContainerCreating`** : téléchargement en cours dans `RunPodSandbox`
+  (journal d'oasys-cri) ; conteneur hors plan initial → événement `FailedPrecondition` (ADR-003).
+- **Service injoignable depuis un pod** : vérifier `oasys-cri.log` (« ruleset ») ; le disque
+  d'outils doit exister (`--tools`).
+- **Volume vide côté pod** : le lien `…/volumes/kubernetes.io~csi/<pv>/mount` doit pointer vers
+  `/var/lib/oasys/volumes/<pv>` (ADR-007).
+- **`vmnet_network_create: … 1001`** dans `oasys-vmd.log` : macOS n'a pas encore libéré le
+  réseau 10.244.0.0/16 de l'oasys-vmd précédent. D'ordinaire c'est l'affaire de quelques
+  secondes, et `oasys cri run` réessaie toutes les 30 s. Si l'erreur dure plus de quelques
+  minutes, relever l'état puis relancer le service réseau de macOS (le cluster repart seul) :
+  ```bash
+  ifconfig -a > ~/vmnet-ifconfig.txt; netstat -rn -f inet > ~/vmnet-routes.txt
+  sudo killall InternetSharing
+  ```
+
+## Infra permanente (launchd)
+Registre, cluster et gateway tournent en agents launchd de ta session : relancés s'ils tombent,
+redémarrés à l'ouverture de session. Avec FileVault, rien ne tourne avant le déverrouillage.
+Une hibernation du Mac (batterie vide) arrête les VM : oasys-vmd les voit arrêtées et
+`oasys cri run` redémarre tout le cluster (journal : « VM d'infrastructure arrêtée »). Les pods
+de Job (`restartPolicy: Never`) dont la VM a disparu restent bloqués : les supprimer, le Job les
+recrée.
+
+1. Mac toujours éveillé, relancé après une coupure de courant :
+   ```bash
+   sudo pmset -a sleep 0 autorestart 1 womp 1
+   ```
+2. Première version (compile depuis git, ~15 min ; `--repo` accepte un chemin local) :
+   ```bash
+   cargo run --release -- upgrade --ref main
+   export PATH="$HOME/.oasys/bin:$PATH"            # à mettre dans ~/.zshrc
+   ```
+   Noyau et initfs sont construits ici ; les images invitées attendent le registre.
+3. Agents (télécharge zot v2.1.24, vérifié par SHA-256, puis construit les images invitées) :
+   ```bash
+   oasys service install [--enable-darwin-runtime]
+   oasys service status
+   ```
+   | Agent | Rôle | Journal |
+   |---|---|---|
+   | `dev.oasys.registry` | zot natif `127.0.0.1:5050` (images invitées, cache pull-through) | `~/.oasys/logs/registry.log` |
+   | `dev.oasys.cluster` | `oasys cri run` : démarre le cluster, le relance, l'arrête sur SIGTERM | `~/.oasys/logs/cluster.log` |
+   | `dev.oasys.gateway` | `oasys gateway serve` : HTTPS et DNS des UI | `~/.oasys/logs/gateway.log` |
+4. Plateforme : `oasys platform install --profile core …` (avec `KUBECONFIG=~/.oasys/cri/kubeconfig`).
+
+### Mettre à jour
+```bash
+oasys upgrade                 # dernière version de main ; --ref <tag|branche|commit>
+oasys upgrade --rollback      # version précédente
+```
+`upgrade` compile la version dans `~/.oasys/releases/<commit>`, reconstruit seulement les
+artefacts invités dont les sources ont changé, la copie dans `~/.oasys/bin`, recharge les agents (le
+cluster redémarre : **tous les pods redémarrent**), puis `oasys platform upgrade` réapplique les
+modules installés. Trois versions anciennes sont gardées.
+
+### Autorisation « Réseau local » (signature stable)
+oasys-cri, oasys-csi et la gateway joignent l'API et les pods sur 10.244.0.0/16 : macOS demande
+l'autorisation « Réseau local » (fenêtre système). Signés ad hoc, les binaires changent
+d'identité à chaque compilation, et chaque `oasys upgrade` la redemande. Tant qu'elle n'est pas
+accordée, oasys-cri ne lit plus l'API (`client error (Connect)` dans `oasys-cri.log`) et les
+nouveaux pods restent en `ContainerCreating` (le kubelet réessaie).
+Une fois pour toutes :
+1. Trousseau d'accès → Assistant de certification → Créer un certificat… : nom `oasys local`,
+   type d'identité « Racine auto-signée », type de certificat « Signature de code ».
+2. `oasys upgrade --codesign-identity "oasys local" …` (identité mémorisée pour les suivantes ;
+   au premier `codesign`, répondre « Toujours autoriser » à l'accès à la clé).
+3. Accepter « Réseau local » pour `oasys` (le programme lancé par launchd ; ses démons en
+   héritent).
+
+macOS enregistre aussi l'autorisation par chemin réel du programme : `~/.oasys/bin` est donc un
+vrai dossier, dont `upgrade` remplace les fichiers, et non un lien vers `releases/<commit>`.
+Si l'autorisation manque : Réglages Système → Confidentialité et sécurité → Réseau local.
+
+oasys-vmd reste signé ad hoc : InternetSharing refuse de créer le réseau `oasys-pods` à un
+binaire signé par un certificat auto-signé non approuvé (`vmnet_network_create` → 1001,
+« audit token not properly signed » dans `log show --predicate 'process == "InternetSharing"'`).
+Il n'a pas besoin de « Réseau local » : il joint les VM par vsock.
+
+## Connexion (SSO)
+Dex (`https://dex.oasys/dex`) authentifie les sites, la CLI et kubectl, de trois façons :
+- **passkey / Touch ID** (Pocket ID) : `oasys platform install dex`, puis créer son compte et sa
+  passkey sur `https://id.oasys` ;
+- **« Cet appareil »** (certificat client) : `oasys device enroll --email <adresse>`, puis lancer
+  les commandes `security` affichées et redémarrer le navigateur (⌘Q). `oasys device list` et `oasys device revoke <nom>` ;
+- **compte local** de secours de Dex.
+
+Sites : `oasys platform install oauth2-proxy`. Le gateway protège les Ingress annotés
+`oasys.dev/auth: sso` ; sans oauth2-proxy ils répondent 503. OTLP et Faro restent ouverts.
+Une connexion vaut pour tous les sites : Dex garde une session de 24 h au plus (8 h sans usage).
+Révoquer un appareil empêche ses nouvelles connexions, pas les sessions déjà ouvertes.
+
+CLI et kubectl (device code) :
+```bash
+oasys login                                   # code à confirmer dans le navigateur
+oasys auth grant <adresse>                    # une fois : ClusterRole (défaut cluster-admin)
+export KUBECONFIG=~/.oasys/auth/kubeconfig    # jetons fournis par `oasys auth token`
+```
+Le jeton dure 24 h. Dex ne le renouvelle pas pour « Cet appareil » : un nouveau code est alors demandé
+(dans un script, la commande échoue et il faut relancer `oasys login`).
+`oasys auth whoami` affiche l'identité, `oasys auth logout` supprime la session. Le kubeconfig
+admin (`~/.oasys/cri/kubeconfig`, certificat client) reste valable si Dex est en panne.
+
+L'apiserver lit l'issuer dans `~/.oasys/cri/cp/authentication-config.yaml`, rechargé à chaud, et
+joint Dex par le gateway, qui écoute aussi sur 10.244.0.1:8443 pour la seule VM du control plane.
+
+## Docker-in-Docker
+Un conteneur privilégié l'est dans sa pod-VM seulement (ADR-008) :
+```yaml
+spec:
+  runtimeClassName: oasys
+  containers:
+    - name: dind
+      image: docker:dind
+      securityContext: { privileged: true }
+      volumeMounts: [{ name: docker, mountPath: /var/lib/docker }]
+  volumes: [{ name: docker, emptyDir: {} }]   # disque ext4 local de la VM (ADR-009)
+```
+Taille du disque des emptyDir : annotation de pod `oasys.dev/scratch-size: 40Gi` (20 Gio par
+défaut, fichier creux).
+
+## Runners GitHub Actions (ARC)
+1. Crée le Secret toi-même dans le namespace du projet (`<project>-<environment>`) : GitHub App
+   (recommandé : `github_app_id`, `github_app_installation_id`, `github_app_private_key`) ou
+   PAT (`github_token`). Oasys ne saisit jamais ce secret, il le référence.
+2. Déclare les runners dans `oasys.yaml` (voir `examples/oasys.yaml`, section `ci.runners`) ;
+   modes `linux-dind`, `linux-kubernetes`, `macos`, `windows`, `darwin`.
+3. `oasys env apply -f oasys.yaml` installe le contrôleur ARC (namespace `arc-systems`) puis
+   une scale set par runner (`runs-on: <name>`).
+- **Dépôt public** : exige l'approbation des workflows des forks (Settings → Actions →
+  « Require approval for all outside collaborators ») ; un fork pourrait sinon exécuter du
+  code sur ton Mac.
+- Les runners doivent joindre `github.com` : la politique d'egress du projet doit l'autoriser.
+
+## Pods macOS
+1. Image « oasys-ready » (une fois ; `sudo` demandé pour poser l'agent en root:wheel) :
+   ```bash
+   cargo build --release -p oasys-guest-agent
+   oasys vm image build macos --from ghcr.io/cirruslabs/macos-tahoe-base:latest
+   ```
+2. Pod : `runtimeClassName: oasys-macos`, image `127.0.0.1:5050/oasys/macos-tahoe:oasys`,
+   `resources.limits: {oasys.dev/macos-vm: 1}`. Deux pods macOS au plus (licence).
+- Pas de volumes du kubelet ni de conteneur d'init (ADR-010). Journal de l'agent dans la VM :
+  `/var/log/oasys-guest-agent.log`.
+
+## Pods Windows
+1. Prérequis : `brew install qemu swtpm` (vérifier avec `oasys doctor`), une ISO Windows 11
+   ARM64 et l'ISO virtio-win, fournies par toi.
+2. Agent Windows : `cargo xwin build --release -p oasys-guest-agent --target
+   aarch64-pc-windows-msvc` (cargo-xwin télécharge le CRT et le SDK Microsoft : leur licence
+   est à accepter par toi).
+3. Image dorée (≈ 30–60 min, sans écran ; journal série dans `~/.oasys/vm/images/windows-*/`) :
+   ```bash
+   oasys vm image build windows --iso ~/Downloads/Win11_ARM64.iso --drivers ~/Downloads/virtio-win.iso
+   ```
+4. Pod : `runtimeClassName: oasys-windows`, image `127.0.0.1:5050/oasys/windows-11:arm64`,
+   `resources.limits: {oasys.dev/windows-vm: 1}` (`oasys-cri --windows-vms N`, 2 par défaut).
+- Services TCP joignables par leur ClusterIP, DNS du cluster ; NetworkPolicy non appliquées.
+
+## Runtime Darwin (sans VM)
+1. `oasys cri up --enable-darwin-runtime` (RuntimeClass `oasys-darwin`).
+2. Recommandé : un utilisateur dédié, puis `--darwin-run-as _oasysdarwin` :
+   ```bash
+   sudo dscl . -create /Users/_oasysdarwin
+   sudo dscl . -create /Users/_oasysdarwin UniqueID 450
+   sudo dscl . -create /Users/_oasysdarwin PrimaryGroupID 20
+   sudo dscl . -create /Users/_oasysdarwin UserShell /usr/bin/false
+   sudo dscl . -create /Users/_oasysdarwin NFSHomeDirectory /var/empty
+   sudo dscl . -create /Users/_oasysdarwin IsHidden 1
+   echo "$USER ALL=(_oasysdarwin) NOPASSWD: ALL" | sudo tee /etc/sudoers.d/oasys-darwin
+   sudo chmod 440 /etc/sudoers.d/oasys-darwin
+   ```
+- Réseau de l'hôte : l'IP du pod est la passerelle, les ports ne sont pas isolés. Réservé à du
+  code de confiance (ADR-012).

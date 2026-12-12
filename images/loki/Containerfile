@@ -1,0 +1,32 @@
+# Oasys Loki — Build from official source (https://github.com/grafana/loki)
+FROM golang:1.27-alpine AS builder
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk bash make git ca-certificates
+
+WORKDIR /src/loki
+
+COPY . .
+RUN --mount=type=cache,id=oasys-gobuild,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -mod=vendor -trimpath -o /usr/bin/loki ./cmd/loki
+
+FROM alpine:3.24.4 AS final
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk ca-certificates tzdata
+
+RUN addgroup -S -g 10001 loki && \
+    adduser -S -u 10001 -G loki loki && \
+    mkdir -p /etc/loki /loki/rules /loki/rules-temp && \
+    chown -R 10001:10001 /etc/loki /loki
+
+COPY --from=builder /usr/bin/loki /usr/bin/loki
+
+USER 10001:10001
+EXPOSE 3100 9095
+ENTRYPOINT ["/usr/bin/loki"]
+CMD ["-config.file=/etc/loki/local-config.yaml"]
+
+LABEL org.opencontainers.image.title="Oasys Grafana Loki" \
+      org.opencontainers.image.source="https://github.com/grafana/loki" \
+      org.oasys.dev/managed="true"

@@ -121,6 +121,44 @@
             "read_only": { "type": "boolean", "default": false },
             "allow_keys_command": { "type": "boolean", "default": false }
           }
+        },
+        "nats": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "subject_prefix": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,99}$",
+              "description": "Préfixe des sujets NATS (défaut: <project>.<environment>)"
+            }
+          }
+        },
+        "kafka": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "topic_prefix": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,99}$",
+              "description": "Préfixe des topics Kafka (défaut: <project>.<environment>)"
+            }
+          }
+        },
+        "dapr": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false }
+          }
+        },
+        "openfeature": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false }
+          }
         }
       }
     },
@@ -152,6 +190,45 @@
           "routes": {
             "type": "array",
             "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "ci": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Runners GitHub Actions auto-scalés par ARC (Actions Runner Controller).",
+      "properties": {
+        "runners": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "github_url", "secret", "mode"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]*[a-z0-9]$",
+                "maxLength": 40,
+                "description": "Nom de la scale set, utilisé dans `runs-on:`."
+              },
+              "github_url": { "type": "string", "pattern": "^https://github\\.com/[^/]+(/[^/]+){0,2}/?$" },
+              "secret": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]*[a-z0-9]$",
+                "maxLength": 62,
+                "description": "Secret existant du namespace du projet (GitHub App ou PAT) ; jamais créé par Oasys."
+              },
+              "mode": { "type": "string", "enum": ["linux-dind", "linux-kubernetes", "macos", "windows", "darwin"] },
+              "image": { "type": "string", "description": "Obligatoire hors Linux : image de VM (format Tart) ou image darwin/arm64." },
+              "min": { "type": "integer", "minimum": 0, "default": 0 },
+              "max": { "type": "integer", "minimum": 1, "default": 2 },
+              "work_volume": { "type": "string", "default": "10Gi", "description": "Volume de travail (mode linux-kubernetes)." }
+            },
+            "allOf": [
+              { "if": { "properties": { "mode": { "enum": ["macos", "windows", "darwin"] } } }, "then": { "required": ["image"] } },
+              { "if": { "properties": { "mode": { "const": "macos" } } }, "then": { "properties": { "max": { "maximum": 2 } } } }
+            ]
           }
         }
       }

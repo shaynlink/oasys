@@ -1,0 +1,42 @@
+# KubeletConfiguration du nœud oasys-cri (gabarit : {{CLUSTER_DNS}} remplacé par `oasys cri up`).
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+authentication:
+  anonymous:
+    enabled: false
+  webhook:
+    enabled: true
+  x509:
+    clientCAFile: /etc/kubernetes/pki/ca.crt
+authorization:
+  mode: Webhook
+containerRuntimeEndpoint: unix:///run/oasys/cri.sock
+imageServiceEndpoint: unix:///run/oasys/cri.sock
+# Chaque pod est une VM : les cgroups de pod créés dans la node-vm ne limitent rien. Ils
+# restent nécessaires : sans eux (cgroupsPerQOS: false), le kubelet 1.36 panique dans
+# doPodResizeAction au premier démarrage d'un conteneur après un init container
+# (InPlacePodVerticalScaling, verrouillé à true).
+cgroupDriver: cgroupfs
+cgroupsPerQOS: true
+enforceNodeAllocatable: []
+failSwapOn: false
+# cAdvisor ne voit que la node-vm, pas les pod-VM : CPU, mémoire et réseau des pods viennent
+# d'oasys-cri (ListPodSandboxStats pour stats/summary, ListPodSandboxMetrics pour
+# /metrics/cadvisor). Porte alpha depuis 1.23, sans autre effet.
+featureGates:
+  PodAndContainerStatsFromCRI: true
+# Active aussi les mesures disque de cAdvisor : sans elles, pas de rootFs, et `stats/summary`
+# (kubectl top, metrics-server, évictions) échoue. Les couches inscriptibles sont comptées par
+# oasys-cri au-delà des blocs de l'image ; les emptyDir vivent dans la pod-VM (ADR-009).
+localStorageCapacityIsolation: true
+maxPods: 110
+podPidsLimit: 4096
+# RunPodSandbox télécharge les images et prépare les disques (ADR-003).
+runtimeRequestTimeout: 10m
+serializeImagePulls: false
+clusterDomain: cluster.local
+clusterDNS:
+  - "{{CLUSTER_DNS}}"
+tlsCertFile: /etc/kubernetes/pki/kubelet-server.crt
+tlsPrivateKeyFile: /etc/kubernetes/pki/kubelet-server.key
+rotateCertificates: false

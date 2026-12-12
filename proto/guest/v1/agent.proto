@@ -1,0 +1,108 @@
+// Agent des invités non Linux (macOS, Windows) piloté par oasys-vmd.
+// Transport : vsock port 0x4f47 (macOS, Virtualization.framework) ou TCP 7447 en mTLS sur
+// l'IP de la VM (Windows, QEMU). Les invités Linux utilisent vminitd (Containerization).
+syntax = "proto3";
+
+package oasys.guest.v1;
+
+service GuestAgent {
+  rpc Info(Empty) returns (AgentInfo);
+  // Adresse, passerelle et DNS de l'interface du pod.
+  rpc ConfigureNetwork(NetworkConfig) returns (Empty);
+  // Règles Services/NetworkPolicy dans le format natif de l'invité (pf, portproxy).
+  rpc ApplyFirewall(FirewallRules) returns (Empty);
+  rpc Mkdir(MkdirRequest) returns (Empty);
+  // Lance un processus ; le flux porte Started, puis la sortie, puis Exited.
+  rpc Run(RunRequest) returns (stream ProcessEvent);
+  rpc Signal(SignalRequest) returns (Empty);
+  // Processus interactif : premier message = Start, puis stdin/resize/close_stdin.
+  rpc Exec(stream ExecInput) returns (stream ProcessEvent);
+  rpc Stats(Empty) returns (GuestStats);
+}
+
+message Empty {}
+
+message AgentInfo {
+  string os = 1;
+  string os_version = 2;
+  string agent_version = 3;
+  string hostname = 4;
+}
+
+message NetworkConfig {
+  string address_cidr = 1;
+  string gateway = 2;
+  repeated string dns_servers = 3;
+  repeated string dns_search = 4;
+  string hostname = 5;
+}
+
+message PortProxy {
+  string listen_address = 1;
+  uint32 listen_port = 2;
+  string connect_address = 3;
+  uint32 connect_port = 4;
+}
+
+message FirewallRules {
+  // Ruleset pf complet de l'ancre oasys (macOS).
+  string pf_ruleset = 1;
+  // Redirections TCP des ClusterIP (Windows : netsh interface portproxy).
+  repeated PortProxy port_proxies = 2;
+}
+
+message MkdirRequest {
+  string path = 1;
+}
+
+message User {
+  // Nom d'utilisateur de l'invité ; vide = compte de l'agent.
+  string username = 1;
+}
+
+message ProcessSpec {
+  string process_id = 1;
+  repeated string args = 2;
+  repeated string env = 3;
+  string cwd = 4;
+  User user = 5;
+  bool terminal = 6;
+}
+
+message RunRequest {
+  ProcessSpec spec = 1;
+}
+
+message ProcessEvent {
+  oneof kind {
+    uint32 started_pid = 1;
+    bytes stdout = 2;
+    bytes stderr = 3;
+    int32 exit_code = 4;
+  }
+}
+
+message SignalRequest {
+  string process_id = 1;
+  int32 signal = 2;
+}
+
+message Resize {
+  uint32 width = 1;
+  uint32 height = 2;
+}
+
+message ExecInput {
+  oneof kind {
+    ProcessSpec start = 1;
+    bytes stdin = 2;
+    Resize resize = 3;
+    bool close_stdin = 4;
+  }
+}
+
+message GuestStats {
+  uint64 cpu_ns = 1;
+  uint64 memory_used_bytes = 2;
+  uint64 memory_total_bytes = 3;
+}

@@ -1,0 +1,40 @@
+# Oasys Mimir — Build from official source (https://github.com/grafana/mimir)
+FROM golang:1.27-alpine AS builder
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk bash make git ca-certificates
+
+WORKDIR /src/mimir
+
+COPY go.mod go.sum ./
+ARG GOPROXY=https://proxy.golang.org,direct
+ARG GOSUMDB=sum.golang.org
+ENV GOPROXY=${GOPROXY} GOSUMDB=${GOSUMDB}
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    go mod download
+
+COPY . .
+RUN --mount=type=cache,id=oasys-gomod,target=/go/pkg/mod \
+    --mount=type=cache,id=oasys-gobuild,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath -o /usr/bin/mimir ./cmd/mimir
+
+FROM alpine:3.24.4 AS final
+
+RUN --mount=type=cache,id=oasys-apk,sharing=locked,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk ca-certificates tzdata
+
+RUN addgroup -S -g 10001 mimir && \
+    adduser -S -u 10001 -G mimir mimir && \
+    mkdir -p /etc/mimir /data && \
+    chown -R 10001:10001 /etc/mimir /data
+
+COPY --from=builder /usr/bin/mimir /bin/mimir
+
+USER 10001:10001
+EXPOSE 8080 9095
+ENTRYPOINT ["/bin/mimir"]
+CMD ["-target=all", "-config.file=/etc/mimir/mimir.yaml"]
+
+LABEL org.opencontainers.image.title="Oasys Grafana Mimir" \
+      org.opencontainers.image.source="https://github.com/grafana/mimir" \
+      org.oasys.dev/managed="true"

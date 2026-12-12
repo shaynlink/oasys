@@ -1,0 +1,19 @@
+[package]
+name = "oasys-vmd-client"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Client Rust typé de l'API gRPC oasys-vmd"
+
+[dependencies]
+hyper-util.workspace = true
+oasys-cri-proto = { path = "../oasys-cri-proto" }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tower.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

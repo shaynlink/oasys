@@ -70,6 +70,8 @@ pub fn run_doctor(paths: &OasysPaths) -> DoctorReport {
         }
     });
 
+    checks.push(check_qemu());
+    checks.push(check_binary("hdiutil", &["help"], CheckStatus::Warn));
     checks.push(check_container_daemon());
     checks.push(check_resolvers());
     checks.push(check_pki(paths));
@@ -82,6 +84,32 @@ pub fn run_doctor(paths: &OasysPaths) -> DoctorReport {
         cores,
         memory_gb,
         checks,
+    }
+}
+
+/// QEMU + firmware EDK2 (VM Windows ARM, ADR-012) et swtpm (TPM émulé, facultatif).
+fn check_qemu() -> DiagnosticItem {
+    match crate::vm_images::locate_qemu() {
+        Some(tools) => DiagnosticItem {
+            name: "qemu (pods Windows)".into(),
+            status: CheckStatus::Ok,
+            detail: format!(
+                "{} ; firmware {} ; swtpm {}",
+                tools.binary.display(),
+                tools.firmware.display(),
+                tools.swtpm.map_or_else(
+                    || "absent (contrôle TPM levé)".into(),
+                    |p| p.display().to_string()
+                )
+            ),
+        },
+        None => DiagnosticItem {
+            name: "qemu (pods Windows)".into(),
+            status: CheckStatus::Warn,
+            detail:
+                "qemu-system-aarch64 ou edk2-aarch64-code.fd absent : `brew install qemu swtpm`"
+                    .into(),
+        },
     }
 }
 
@@ -112,7 +140,10 @@ fn check_binary(bin: &str, args: &[&str], missing_severity: CheckStatus) -> Diag
 }
 
 fn check_container_daemon() -> DiagnosticItem {
-    match Command::new("container").args(["system", "status"]).output() {
+    match Command::new("container")
+        .args(["system", "status"])
+        .output()
+    {
         Ok(out) if out.status.success() => DiagnosticItem {
             name: "container apiserver".into(),
             status: CheckStatus::Ok,
@@ -124,12 +155,8 @@ fn check_container_daemon() -> DiagnosticItem {
                 .to_string(),
         },
         Ok(out) => {
-            let msg = String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .to_string();
-            let err = String::from_utf8_lossy(&out.stderr)
-                .trim()
-                .to_string();
+            let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let detail = if !msg.is_empty() { msg } else { err };
             DiagnosticItem {
                 name: "container apiserver".into(),
@@ -173,7 +200,10 @@ fn check_resolvers() -> DiagnosticItem {
         return DiagnosticItem {
             name: "/etc/resolver".into(),
             status: CheckStatus::Warn,
-            detail: format!("TLDs trouvés: {:?} (attention: 'local' entre en conflit avec mDNS)", entries),
+            detail: format!(
+                "TLDs trouvés: {:?} (attention: 'local' entre en conflit avec mDNS)",
+                entries
+            ),
         };
     }
 
@@ -252,7 +282,10 @@ pub fn print_report(report: &DoctorReport) {
     println!("Oasys Doctor — Diagnostic système");
     println!("  OS      : {}", report.host_os);
     println!("  Arch    : {} ({})", report.arch, report.cpu);
-    println!("  Ressources: {} cœurs, {} RAM", report.cores, report.memory_gb);
+    println!(
+        "  Ressources: {} cœurs, {} RAM",
+        report.cores, report.memory_gb
+    );
     println!();
     for item in &report.checks {
         let badge = match item.status {
