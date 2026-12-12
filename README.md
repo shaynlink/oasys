@@ -1,29 +1,28 @@
 # Oasys
 
-Oasys est un environnement de développement local **sans Docker** pour macOS
-Apple Silicon. Il crée une plateforme Kubernetes, les services de développement
-et les routes HTTPS locales en s'appuyant sur `apple/container`,
-`Virtualization.framework` et APFS.
+Oasys is a **Docker-free** local development environment for Apple Silicon
+macOS. It creates a Kubernetes platform, development services, and local HTTPS
+routes using `apple/container`, `Virtualization.framework`, and APFS.
 
-Il propose deux chemins d'exécution complémentaires :
+It provides two complementary execution paths:
 
-- **Kubernetes `apple/container` + Cilium** pour un cluster de développement
-  classique, des namespaces de projet isolés et la plateforme partagée ;
-- **Oasys CRI** pour un cluster local où chaque `PodSandbox` est une micro-VM
-  Apple. Ce runtime permet notamment les pods Linux, macOS, Windows et, de
-  manière explicitement opt-in, Darwin natif.
+- **`apple/container` Kubernetes + Cilium** for a conventional development
+  cluster, isolated project namespaces, and the shared platform;
+- **Oasys CRI** for a local cluster in which every `PodSandbox` is an Apple
+  micro-VM. This runtime supports Linux, macOS, Windows, and explicitly opt-in
+  native Darwin pods.
 
-Ce dépôt est aujourd'hui destiné à un usage local sur macOS ; il ne remplace ni
-un cluster de production ni une image de build Linux générique.
+This repository is intended for local macOS use. It is neither a production
+cluster nor a generic Linux build image.
 
-## Prérequis
+## Prerequisites
 
-- Mac Apple Silicon, macOS 26 ou ultérieur ;
-- Rust `1.100.0` (sélectionné par `rust-toolchain.toml`) ;
-- `apple/container`, `kubectl`, `helm` et `protoc` ; Xcode et Swift 6.2+ sont
-  nécessaires pour compiler le runtime CRI ;
-- un checkout frère de [LiliaDB](https://github.com/shaynlink/liliadb), utilisé
-  seulement par le control plane interne :
+- An Apple Silicon Mac running macOS 26 or later.
+- Rust `1.100.0` (selected by `rust-toolchain.toml`).
+- `apple/container`, `kubectl`, `helm`, and `protoc`. Xcode and Swift 6.2+ are
+  required to build the CRI runtime.
+- A sibling checkout of [LiliaDB](https://github.com/shaynlink/liliadb), used
+  only by the internal control plane:
 
   ```text
   development/
@@ -31,48 +30,47 @@ un cluster de production ni une image de build Linux générique.
   └── oasys/
   ```
 
-Commencez toujours par vérifier la machine :
+Always start by checking the machine:
 
 ```bash
 cargo run -- doctor
 ```
 
-`doctor --json` produit la même vérification sous une forme exploitable par un
-script. Aucune commande ne doit utiliser le TLD `.local`, réservé à mDNS/Bonjour.
+`doctor --json` emits the same report in a script-friendly format. No command
+may use the `.local` TLD: it is reserved for mDNS/Bonjour.
 
-## Démarrage rapide : environnement de projet
+## Quick start: a project environment
 
-Les commandes ci-dessous préparent la configuration et les manifestes sans
-supposer qu'un cluster soit déjà démarré :
+These commands prepare configuration and manifests without requiring a running
+cluster:
 
 ```bash
-# Créer et valider un manifeste. L'exemple couvre réseau, services et workloads.
+# Create and validate a manifest. The example covers networking, services, and workloads.
 cargo run -- init --project disblock --tld oasys
 cargo run -- validate --file examples/oasys.yaml
 
-# Préparer le HTTPS et le DNS local. "trust" demande sudo hors --dry-run.
+# Prepare local HTTPS and DNS. "trust" needs sudo unless --dry-run is used.
 cargo run -- ca init
 cargo run -- ca issue disblock.oasys --san api.disblock.oasys
 cargo run -- ca trust --dry-run
 cargo run -- dns setup oasys --dry-run
 
-# Générer les manifestes et les variables de services pour le développement natif.
+# Render manifests and service variables for native development.
 cargo run -- env render --file examples/oasys.yaml
 cargo run -- env plan-services --file examples/oasys.yaml --write-env .env.oasys
 ```
 
-`oasys.yaml` isole par défaut le namespace, le rôle PostgreSQL et les clés
-Valkey du projet/environnement. `env apply` applique ensuite l'environnement,
-met à jour ses routes DNS et provisionne les accès aux backends partagés.
+By default, `oasys.yaml` isolates the namespace, PostgreSQL role, and Valkey
+keys for each project/environment. `env apply` then applies the environment,
+updates its DNS routes, and provisions access to shared backends.
 
-## Choisir et démarrer un runtime
+## Choose and start a runtime
 
-### Kubernetes `apple/container`
+### `apple/container` Kubernetes
 
-Ce chemin convient au cluster de développement Kubernetes standard. Il installe
-Cilium et, sauf option contraire, la pile interne et le profil de plateforme
-`core` : stockage local, cert-manager, PostgreSQL, Valkey, NATS, Dapr et
-OpenFeature.
+This path is for a conventional development Kubernetes cluster. It installs
+Cilium and, unless disabled, the internal stack and the `core` platform profile:
+local storage, cert-manager, PostgreSQL, Valkey, NATS, Dapr, and OpenFeature.
 
 ```bash
 cargo run -- cluster plan --name oasys-dev --cpus 6 --memory 12G
@@ -80,15 +78,14 @@ cargo run -- cluster up --name oasys-dev --tld oasys
 cargo run -- platform status
 ```
 
-Pour examiner ce qui serait fait sans rien créer, ajoutez `--dry-run` à `cluster
-up`, `env apply`, `platform install` ou `gateway pf-setup`.
+To inspect changes without creating anything, add `--dry-run` to `cluster up`,
+`env apply`, `platform install`, or `gateway pf-setup`.
 
-### Oasys CRI : un pod, une micro-VM
+### Oasys CRI: one pod, one micro-VM
 
-Le runtime CRI est le chemin approprié lorsque la frontière d'isolation doit
-être la VM du pod ou pour les runners multi-OS. Sa préparation construit des
-binaires hôtes et des artefacts invités ; elle est volontairement distincte du
-démarrage rapide ci-dessus.
+Use the CRI runtime when the pod VM must be the isolation boundary or when
+running multi-OS runners. Its setup builds host binaries and guest artifacts, so
+it is deliberately separate from the quick start above.
 
 ```bash
 swift/oasys-vmd/build.sh
@@ -102,34 +99,33 @@ export KUBECONFIG=~/.oasys/cri/kubeconfig
 kubectl get nodes
 ```
 
-Le [runbook CRI](docs/oasys-cri/RUNBOOK.md) décrit les prérequis complets, le
-diagnostic, les limites des pods macOS/Windows/Darwin et la procédure de
-réinitialisation. Ne lancez le runtime Darwin sans VM que pour du code de
-confiance : il partage le réseau de l'hôte.
+The [CRI runbook](docs/oasys-cri/RUNBOOK.md) covers full prerequisites,
+debugging, macOS/Windows/Darwin pod limitations, and reset procedures. Only run
+the VM-less Darwin runtime with trusted code: it shares the host network.
 
-## Plateforme, routes et services locaux
+## Platform, routes, and local services
 
-Les modules de la plateforme sont dédupliqués : un backend est installé une
-seule fois, puis chaque projet reçoit ses propres identifiants et permissions.
+Platform modules are deduplicated: a backend is installed once, and every
+project receives its own credentials and permissions.
 
 ```bash
-# Découvrir les composants et planifier sans installation.
+# Discover components and plan without installing.
 oasys platform list
 oasys platform plan --profile auth --profile gitops
 
-# Installer des composants et publier leurs Ingress locales.
+# Install components and publish their local Ingress routes.
 oasys platform install headlamp perses --tld oasys
 oasys gateway routes
 oasys gateway serve
 ```
 
-`gateway serve` publie les routes en HTTPS sur son port configuré (8443 par
-défaut). `gateway pf-setup` peut rediriger les ports 80/443 vers la gateway afin
-d'utiliser des URLs sans numéro de port ; cette opération touche `pfctl` et doit
-être examinée avec `--dry-run` au préalable.
+`gateway serve` exposes routes over HTTPS on its configured port (8443 by
+default). `gateway pf-setup` can redirect ports 80/443 to the gateway to use
+URLs without a port number; it changes `pfctl` and should first be reviewed with
+`--dry-run`.
 
-Pour le développement natif, les services NATS, Kafka et OpenFeature restent
-accessibles par des tunnels `kubectl` :
+For native development, NATS, Kafka, and OpenFeature remain available through
+`kubectl` tunnels:
 
 ```bash
 kubectl -n oasys-platform port-forward svc/oasys-nats 4222:4222 8222:8222
@@ -137,11 +133,10 @@ kubectl -n oasys-platform port-forward svc/oasys-kafka-kafka-bootstrap 9092:9092
 kubectl -n oasys-platform port-forward svc/oasys-flagd 8013:8013
 ```
 
-## Installer une infrastructure locale persistante
+## Install persistent local infrastructure
 
-Pour une installation locale qui relance le registre, le cluster CRI et la
-gateway à l'ouverture de session, installez une version puis les agents
-`launchd` :
+To have the registry, CRI cluster, and gateway restarted at sign-in, install a
+release and then the `launchd` agents:
 
 ```bash
 cargo run --release -- upgrade --ref main
@@ -150,16 +145,16 @@ oasys service install
 oasys service status
 ```
 
-`oasys upgrade` conserve les trois versions précédentes et `oasys upgrade
---rollback` revient à la version antérieure. Une mise à jour redémarre le
-cluster et donc ses pods. Le [runbook](docs/oasys-cri/RUNBOOK.md#infra-permanente-launchd)
-explique aussi la signature stable recommandée pour éviter de redemander
-l'autorisation macOS « Réseau local » après chaque mise à jour.
+`oasys upgrade` keeps the previous three releases, while `oasys upgrade
+--rollback` returns to the preceding release. An upgrade restarts the cluster,
+and therefore all of its pods. The [runbook](docs/oasys-cri/RUNBOOK.md#infra-permanente-launchd)
+also explains the recommended stable signing setup that prevents macOS from
+asking for the Local Network permission after every upgrade.
 
-## Connexion SSO
+## SSO sign-in
 
-Dex, Pocket ID et oauth2-proxy permettent une même session pour les sites
-Oasys, la CLI et `kubectl`. Après l'installation des modules d'authentification :
+Dex, Pocket ID, and oauth2-proxy provide one session for Oasys sites, the CLI,
+and `kubectl`. After installing the authentication modules:
 
 ```bash
 oasys login
@@ -167,22 +162,22 @@ oasys auth whoami
 export KUBECONFIG=~/.oasys/auth/kubeconfig
 ```
 
-L'accès « Cet appareil » repose sur un certificat client : `oasys device enroll
---email <adresse>`. L'administrateur associe ensuite l'identité à un rôle avec
-`oasys auth grant <adresse>`. Les flux, la durée de session et les implications
-de révocation sont détaillés dans la [section SSO du runbook](docs/oasys-cri/RUNBOOK.md#connexion-sso).
+The “This device” flow uses a client certificate: `oasys device enroll --email
+<address>`. An administrator then associates the identity with a role using
+`oasys auth grant <address>`. The flow, session duration, and revocation
+semantics are described in the [SSO section of the runbook](docs/oasys-cri/RUNBOOK.md#connexion-sso).
 
-## Repères dans la documentation
+## Documentation map
 
-| Document | Contenu |
+| Document | Contents |
 | --- | --- |
-| [Architecture](ARCHITECTURE.md) | composants, isolation réseau, plateforme, CA et deux runtimes |
-| [Runbook CRI](docs/oasys-cri/RUNBOOK.md) | installation, exploitation, SSO, runners et pods multi-OS |
-| [Décisions CRI](docs/oasys-cri/DECISIONS.md) | invariants et compromis d'architecture |
-| [Blueprint CRI](docs/oasys-cri/BLUEPRINT.md) | plan de mise en œuvre et critères de validation historiques |
-| [Exemple de manifeste](examples/oasys.yaml) | configuration complète d'un projet |
+| [Architecture](ARCHITECTURE.md) | components, network isolation, platform, CA, and the two runtimes |
+| [CRI runbook](docs/oasys-cri/RUNBOOK.md) | installation, operations, SSO, runners, and multi-OS pods |
+| [CRI decisions](docs/oasys-cri/DECISIONS.md) | architectural invariants and trade-offs |
+| [CRI blueprint](docs/oasys-cri/BLUEPRINT.md) | historical implementation plan and acceptance criteria |
+| [Example manifest](examples/oasys.yaml) | complete project configuration |
 
-L'état de contrôle interne est stocké dans `~/.oasys/state/oasys.lilia`. Il ne
-contient pas les données applicatives : celles-ci restent dans les backends
-provisionnés pour le projet. Utilisez `oasys state status`, `oasys state audit`
-et `oasys state backup <destination>` pour l'inspecter et le sauvegarder.
+The internal control-plane state is stored in `~/.oasys/state/oasys.lilia`. It
+does not contain application data; that data remains in the backends provisioned
+for the project. Use `oasys state status`, `oasys state audit`, and `oasys state
+backup <destination>` to inspect and back it up.
