@@ -7,7 +7,7 @@
 //! - `dev.oasys.cluster` : `oasys cri run`, cluster supervisé ;
 //! - `dev.oasys.gateway` : `oasys gateway serve`, HTTPS et DNS des UI de la plateforme.
 //!
-//! Les agents lancent `~/.oasys/bin/oasys`, lien vers la version courante d'`oasys upgrade`.
+//! Les agents lancent `~/.oasys/bin/oasys`, copie de la version courante d'`oasys upgrade`.
 
 use crate::platform_shared::{REGISTRY_PORT, render_zot_config};
 use crate::state::{OasysPaths, write_file_ensuring_parent};

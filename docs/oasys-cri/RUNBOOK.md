@@ -102,7 +102,7 @@ oasys upgrade                 # dernière version de main ; --ref <tag|branche|c
 oasys upgrade --rollback      # version précédente
 ```
 `upgrade` compile la version dans `~/.oasys/releases/<commit>`, reconstruit seulement les
-artefacts invités dont les sources ont changé, bascule `~/.oasys/bin`, recharge les agents (le
+artefacts invités dont les sources ont changé, la copie dans `~/.oasys/bin`, recharge les agents (le
 cluster redémarre : **tous les pods redémarrent**), puis `oasys platform upgrade` réapplique les
 modules installés. Trois versions anciennes sont gardées.
 
@@ -117,12 +117,40 @@ Une fois pour toutes :
    type d'identité « Racine auto-signée », type de certificat « Signature de code ».
 2. `oasys upgrade --codesign-identity "oasys local" …` (identité mémorisée pour les suivantes ;
    au premier `codesign`, répondre « Toujours autoriser » à l'accès à la clé).
-3. Accepter une dernière fois « Réseau local » : l'identité ne change plus ensuite.
+3. Accepter « Réseau local » pour `oasys` (le programme lancé par launchd ; ses démons en
+   héritent).
+
+macOS enregistre aussi l'autorisation par chemin réel du programme : `~/.oasys/bin` est donc un
+vrai dossier, dont `upgrade` remplace les fichiers, et non un lien vers `releases/<commit>`.
+Si l'autorisation manque : Réglages Système → Confidentialité et sécurité → Réseau local.
 
 oasys-vmd reste signé ad hoc : InternetSharing refuse de créer le réseau `oasys-pods` à un
 binaire signé par un certificat auto-signé non approuvé (`vmnet_network_create` → 1001,
 « audit token not properly signed » dans `log show --predicate 'process == "InternetSharing"'`).
 Il n'a pas besoin de « Réseau local » : il joint les VM par vsock.
+
+## Connexion (SSO)
+Dex (`https://dex.oasys/dex`) authentifie les sites, la CLI et kubectl, de trois façons :
+- **passkey / Touch ID** (Pocket ID) : `oasys platform install dex`, puis créer son compte et sa
+  passkey sur `https://id.oasys` ;
+- **« Cet appareil »** (certificat client) : `oasys device enroll --email <adresse>`, puis lancer
+  les commandes `security` affichées. `oasys device list` et `oasys device revoke <nom>` ;
+- **compte local** de secours de Dex.
+
+Sites : `oasys platform install oauth2-proxy`. Le gateway protège les Ingress annotés
+`oasys.dev/auth: sso` ; sans oauth2-proxy ils répondent 503. OTLP et Faro restent ouverts.
+
+CLI et kubectl (device code) :
+```bash
+oasys login                                   # code à confirmer dans le navigateur
+oasys auth grant <adresse>                    # une fois : ClusterRole (défaut cluster-admin)
+export KUBECONFIG=~/.oasys/auth/kubeconfig    # jetons fournis et renouvelés par `oasys auth token`
+```
+`oasys auth whoami` affiche l'identité, `oasys auth logout` supprime la session. Le kubeconfig
+admin (`~/.oasys/cri/kubeconfig`, certificat client) reste valable si Dex est en panne.
+
+L'apiserver lit l'issuer dans `~/.oasys/cri/cp/authentication-config.yaml`, rechargé à chaud, et
+joint Dex par le gateway, qui écoute aussi sur 10.244.0.1:8443 pour la seule VM du control plane.
 
 ## Docker-in-Docker
 Un conteneur privilégié l'est dans sa pod-VM seulement (ADR-008) :

@@ -2,14 +2,17 @@
 //!
 //! - Sources : `~/.oasys/src/oasys` (dépôt SHA-256) et `~/.oasys/src/liliadb`, au commit de
 //!   `lilia.ref` (dépendances `path = "../liliadb/…"`).
-//! - Versions : `~/.oasys/releases/<commit>/bin` ; `~/.oasys/bin` est un lien vers la courante,
-//!   remplacé atomiquement. `~/.oasys/releases/previous` désigne celle de `--rollback`.
+//! - Versions : `~/.oasys/releases/<commit>/bin`. `~/.oasys/bin` contient une copie (clone APFS)
+//!   de la courante, chaque fichier étant remplacé atomiquement : macOS enregistre
+//!   l'autorisation « Réseau local » par chemin réel, un lien vers la version la perdrait à
+//!   chaque mise à jour. `releases/current` et `releases/previous` désignent la version
+//!   installée et celle de `--rollback`.
 //! - Artefacts invités (noyau, initfs, images tools/cp-vm/node-vm) reconstruits seulement si
 //!   leurs sources ont changé (`~/.oasys/cri/guest/versions.json`).
 //! - Signature : ad hoc par défaut. Avec `--codesign-identity` (mémorisée dans
 //!   `~/.oasys/codesign-identity`), les binaires Rust sont signés par cette identité : macOS
-//!   garde alors l'autorisation « Réseau local » d'une version à l'autre (une signature ad hoc
-//!   change à chaque compilation, et chaque version la redemande). oasys-vmd reste ad hoc :
+//!   reconnaît alors le même programme d'une version à l'autre (une signature ad hoc change à
+//!   chaque compilation, et chaque version redemande l'autorisation). oasys-vmd reste ad hoc :
 //!   InternetSharing refuse `vmnet_network_create` à un processus dont la chaîne de signature
 //!   n'est pas approuvée (« audit token not properly signed »), cas d'un certificat auto-signé.
 //! - Ensuite : agents launchd rechargés (le cluster redémarre sur les nouveaux binaires, ce qui
@@ -65,6 +68,10 @@ impl Layout {
 
     fn release(&self, id: &str) -> PathBuf {
         self.releases.join(id)
+    }
+
+    fn current_file(&self) -> PathBuf {
+        self.releases.join("current")
     }
 
     fn previous_file(&self) -> PathBuf {
@@ -405,19 +412,24 @@ pub fn build_pending_images(paths: &OasysPaths) -> Result<()> {
     write_guest_versions(&layout.guest_versions, &current)
 }
 
-/// Version désignée par `~/.oasys/bin`.
+/// Version installée dans `~/.oasys/bin` : `releases/current`, ou la cible du lien laissé par
+/// une version d'oasys antérieure à ce fichier.
 fn current_release(layout: &Layout) -> Option<String> {
-    let target = std::fs::read_link(&layout.bin).ok()?;
-    target
-        .parent()?
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+    if let Ok(target) = std::fs::read_link(&layout.bin) {
+        let release = target.parent()?.file_name()?;
+        return Some(release.to_string_lossy().into_owned());
+    }
+    let id = std::fs::read_to_string(layout.current_file()).ok()?;
+    Some(id.trim().to_string()).filter(|id| !id.is_empty())
 }
 
-/// Fait pointer `~/.oasys/bin` vers `release/bin` (lien remplacé par renommage atomique). Un
-/// `~/.oasys/bin` réel (installation manuelle) est d'abord rangé en version `manual`.
+/// Installe `release/bin` dans `~/.oasys/bin`, fichier par fichier (copie puis renommage
+/// atomique) : les chemins ne changent pas et les processus en cours gardent leur binaire. Un
+/// `~/.oasys/bin` d'installation manuelle est d'abord rangé en version `manual`.
 fn switch_to(layout: &Layout, id: &str) -> Result<()> {
-    if layout.bin.is_dir() && !layout.bin.is_symlink() {
+    if layout.bin.is_symlink() {
+        std::fs::remove_file(&layout.bin)?;
+    } else if layout.bin.is_dir() && current_release(layout).is_none() {
         let manual = layout.release("manual");
         if manual.exists() {
             std::fs::remove_dir_all(&manual)?;
@@ -426,10 +438,16 @@ fn switch_to(layout: &Layout, id: &str) -> Result<()> {
         std::fs::rename(&layout.bin, manual.join("bin"))?;
         std::fs::write(layout.previous_file(), "manual")?;
     }
-    let staging = layout.bin.with_extension("next");
-    let _ = std::fs::remove_file(&staging);
-    std::os::unix::fs::symlink(layout.release(id).join("bin"), &staging)?;
-    std::fs::rename(&staging, &layout.bin)?;
+    std::fs::create_dir_all(&layout.bin)?;
+    for entry in std::fs::read_dir(layout.release(id).join("bin"))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let staging = layout.bin.join(format!(".{}.next", name.to_string_lossy()));
+        std::fs::copy(entry.path(), &staging)
+            .with_context(|| format!("copie de {}", entry.path().display()))?;
+        std::fs::rename(&staging, layout.bin.join(&name))?;
+    }
+    std::fs::write(layout.current_file(), id)?;
     Ok(())
 }
 
@@ -502,7 +520,7 @@ pub fn upgrade(paths: &OasysPaths, options: &UpgradeOptions) -> Result<()> {
         if let Some(previous) = &previous {
             std::fs::write(layout.previous_file(), previous)?;
         }
-        println!("✔ ~/.oasys/bin → version {id}");
+        println!("✔ ~/.oasys/bin : version {id}");
     }
     apply(paths, &layout)?;
     let previous = std::fs::read_to_string(layout.previous_file()).ok();
@@ -524,7 +542,7 @@ pub fn rollback(paths: &OasysPaths) -> Result<()> {
     if let Some(current) = current {
         std::fs::write(layout.previous_file(), current)?;
     }
-    println!("✔ ~/.oasys/bin → version {previous}");
+    println!("✔ ~/.oasys/bin : version {previous}");
     apply(paths, &layout)
 }
 
@@ -590,6 +608,7 @@ mod tests {
         std::fs::write(layout.bin.join("oasys-vmd"), "manuel").unwrap();
         for id in ["aaa", "bbb"] {
             std::fs::create_dir_all(layout.release(id).join("bin")).unwrap();
+            std::fs::write(layout.release(id).join("bin/oasys"), id).unwrap();
         }
         switch_to(&layout, "aaa").unwrap();
         assert_eq!(current_release(&layout).as_deref(), Some("aaa"));
@@ -603,6 +622,39 @@ mod tests {
         );
         switch_to(&layout, "bbb").unwrap();
         assert_eq!(current_release(&layout).as_deref(), Some("bbb"));
+        assert_eq!(
+            std::fs::read_to_string(layout.previous_file()).unwrap(),
+            "manual"
+        );
+    }
+
+    #[test]
+    fn binaries_keep_their_real_path_across_releases() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = OasysPaths {
+            root: root.path().canonicalize().unwrap(),
+        };
+        let layout = Layout::new(&paths);
+        for id in ["aaa", "bbb"] {
+            std::fs::create_dir_all(layout.release(id).join("bin")).unwrap();
+            std::fs::write(layout.release(id).join("bin/oasys"), id).unwrap();
+        }
+        // Lien laissé par une version antérieure.
+        std::os::unix::fs::symlink(layout.release("aaa").join("bin"), &layout.bin).unwrap();
+        assert_eq!(current_release(&layout).as_deref(), Some("aaa"));
+        for id in ["bbb", "aaa"] {
+            switch_to(&layout, id).unwrap();
+            let oasys = layout.bin.join("oasys");
+            assert_eq!(oasys.canonicalize().unwrap(), oasys);
+            assert_eq!(std::fs::read_to_string(&oasys).unwrap(), id);
+            assert_eq!(current_release(&layout).as_deref(), Some(id));
+        }
+        // La version d'origine n'est pas modifiée par l'installation de la suivante.
+        assert_eq!(
+            std::fs::read_to_string(layout.release("bbb").join("bin/oasys")).unwrap(),
+            "bbb"
+        );
+        assert!(!layout.release("manual").exists());
     }
 
     #[test]
