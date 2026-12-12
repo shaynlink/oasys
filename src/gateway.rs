@@ -11,7 +11,7 @@ use rustls_pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
@@ -393,7 +393,10 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
         let routes: RouteMap = Arc::new(RwLock::new(HashMap::new()));
         let forwards: ForwardMap = Arc::new(Mutex::new(HashMap::new()));
 
-        sync_routes_once(paths, &routes, &forwards);
+        // Hôtes déjà inscrits au DNS : chaque inscription ouvre la base LiliaDB, trop coûteux
+        // pour être refait à chaque tour du réconciliateur.
+        let mut registered = HashSet::new();
+        sync_routes_once(paths, &routes, &forwards, &mut registered);
 
         // Background route + port-forward reconciler
         let sync_paths = paths.clone();
@@ -403,7 +406,7 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
             let mut ticker = tokio::time::interval(Duration::from_secs(5));
             loop {
                 ticker.tick().await;
-                sync_routes_once(&sync_paths, &sync_routes, &sync_forwards);
+                sync_routes_once(&sync_paths, &sync_routes, &sync_forwards, &mut registered);
             }
         });
 
@@ -488,7 +491,12 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
     })
 }
 
-fn sync_routes_once(paths: &OasysPaths, routes: &RouteMap, forwards: &ForwardMap) {
+fn sync_routes_once(
+    paths: &OasysPaths,
+    routes: &RouteMap,
+    forwards: &ForwardMap,
+    registered: &mut HashSet<String>,
+) {
     let Ok(discovered) = discover_ingress_routes() else {
         return;
     };
@@ -499,7 +507,11 @@ fn sync_routes_once(paths: &OasysPaths, routes: &RouteMap, forwards: &ForwardMap
     };
 
     for route in discovered {
-        let _ = DnsStore::upsert_to_db(paths, &route.host, "127.0.0.1");
+        if !registered.contains(&route.host)
+            && DnsStore::upsert_to_db(paths, &route.host, "127.0.0.1").is_ok()
+        {
+            registered.insert(route.host.clone());
+        }
         let key = (route.namespace.clone(), route.service.clone(), route.port);
 
         // Restart port-forward if not yet started or if previous child exited
