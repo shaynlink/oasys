@@ -441,7 +441,7 @@ impl RuntimeService for CriService {
         _: Request<cri::ListMetricDescriptorsRequest>,
     ) -> Reply<cri::ListMetricDescriptorsResponse> {
         ok(cri::ListMetricDescriptorsResponse {
-            descriptors: vec![],
+            descriptors: crate::stats::metric_descriptors(),
         })
     }
 
@@ -450,7 +450,7 @@ impl RuntimeService for CriService {
         _: Request<cri::ListPodSandboxMetricsRequest>,
     ) -> Reply<cri::ListPodSandboxMetricsResponse> {
         ok(cri::ListPodSandboxMetricsResponse {
-            pod_metrics: vec![],
+            pod_metrics: self.runtime.list_pod_sandbox_metrics().await?,
         })
     }
 
@@ -461,7 +461,7 @@ impl RuntimeService for CriService {
         _: Request<cri::StreamPodSandboxMetricsRequest>,
     ) -> Reply<Self::StreamPodSandboxMetricsStream> {
         once(cri::StreamPodSandboxMetricsResponse {
-            pod_sandbox_metrics: vec![],
+            pod_sandbox_metrics: self.runtime.list_pod_sandbox_metrics().await?,
         })
     }
 

@@ -69,61 +69,7 @@ pub fn reconcile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
-
-    fn sandbox(id: &str, state: SandboxState) -> SandboxRecord {
-        SandboxRecord {
-            id: id.into(),
-            name: id.into(),
-            namespace: "default".into(),
-            uid: "u".into(),
-            attempt: 0,
-            labels: BTreeMap::new(),
-            annotations: BTreeMap::new(),
-            runtime_handler: String::new(),
-            log_directory: String::new(),
-            hostname: id.into(),
-            ip: "10.244.0.2".into(),
-            state,
-            created_at_ns: 0,
-            disks: BTreeMap::new(),
-            planned_images: BTreeMap::new(),
-            booted: true,
-            rosetta: false,
-            cpus: 1,
-            memory_mib: 176,
-            guest: crate::guest::GuestKind::Linux,
-        }
-    }
-
-    fn container(id: &str, sandbox: &str, state: ContainerState) -> ContainerRecord {
-        ContainerRecord {
-            id: id.into(),
-            sandbox_id: sandbox.into(),
-            name: id.into(),
-            attempt: 0,
-            image: String::new(),
-            image_ref: String::new(),
-            image_id: String::new(),
-            labels: BTreeMap::new(),
-            annotations: BTreeMap::new(),
-            log_path: String::new(),
-            mounts: vec![],
-            state,
-            created_at_ns: 0,
-            started_at_ns: 0,
-            finished_at_ns: 0,
-            exit_code: 0,
-            reason: String::new(),
-            message: String::new(),
-            stop_signal: 15,
-            memory_limit_bytes: 0,
-            cpu_quota: 0,
-            cpu_period: 0,
-            cpu_shares: 0,
-            process: String::new(),
-        }
-    }
+    use crate::state::fixtures::{container, sandbox};
 
     #[test]
     fn orphans_missing_vms_and_live_containers_are_classified() {

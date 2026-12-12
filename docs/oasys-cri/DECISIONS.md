@@ -286,3 +286,23 @@ fichier vide qui lui sert de point de montage (configurations de Mimir, Tempo, k
 ### Conséquences
 Comme dans Kubernetes, un fichier configMap monté en `subPath` n'est pas mis à jour : la
 source est le lien du volume résolu au montage.
+
+## ADR-017 — Statistiques et métriques des pods servies par oasys-cri
+### Contexte
+cAdvisor tourne dans la node-vm : il ne voit que les cgroups de pod vides de la node-vm, pas les
+pod-VM. `/metrics/cadvisor` n'exposait donc aucune série par conteneur (tableaux de bord CPU et
+mémoire vides), et `stats/summary` prenait CPU et mémoire chez cAdvisor (zéro).
+### Décision
+- Le kubelet active la porte `PodAndContainerStatsFromCRI` (alpha depuis 1.23) : `stats/summary`
+  vient de `ListPodSandboxStats`/`ListContainerStats`, `/metrics/cadvisor` de
+  `ListMetricDescriptors`/`ListPodSandboxMetrics`.
+- oasys-cri publie, à partir de `VmStats` (vmd) : `container_cpu_usage_seconds_total`,
+  `container_memory_usage_bytes`, `container_memory_working_set_bytes`,
+  `container_spec_memory_limit_bytes` (libellés `container`, `id`, `image`, `namespace`, `pod`),
+  et le réseau du pod (`container_network_{receive,transmit}_bytes_total`, `interface=eth0`).
+- La VM entière porte `container=""`, comme le cgroup de pod chez cAdvisor : les requêtes
+  usuelles `container!=""` ne comptent que les conteneurs.
+### Conséquences
+L'API CRI ne transporte que des entiers : le temps CPU est en secondes entières (comme chez
+containerd), `rate()` est grossier pour un conteneur presque inactif. Les descripteurs sont lus
+une fois au démarrage du kubelet.

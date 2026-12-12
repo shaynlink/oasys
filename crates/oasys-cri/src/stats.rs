@@ -10,6 +10,139 @@ fn value(v: u64) -> Option<cri::UInt64Value> {
     Some(cri::UInt64Value { value: v })
 }
 
+/// Libellés des métriques de conteneur, ceux de cAdvisor (sans `name`, propre à Docker).
+const CONTAINER_LABELS: [&str; 5] = ["container", "id", "image", "namespace", "pod"];
+/// Libellés des métriques réseau d'un pod.
+const NETWORK_LABELS: [&str; 6] = ["container", "id", "image", "interface", "namespace", "pod"];
+
+const CPU_USAGE: &str = "container_cpu_usage_seconds_total";
+const MEMORY_USAGE: &str = "container_memory_usage_bytes";
+const MEMORY_WORKING_SET: &str = "container_memory_working_set_bytes";
+const MEMORY_LIMIT: &str = "container_spec_memory_limit_bytes";
+const NETWORK_RX: &str = "container_network_receive_bytes_total";
+const NETWORK_TX: &str = "container_network_transmit_bytes_total";
+
+/// Métriques servies par `ListPodSandboxMetrics`. Avec `PodAndContainerStatsFromCRI`, le kubelet
+/// les publie sur `/metrics/cadvisor` à la place de cAdvisor, qui ne voit pas les pod-VM.
+pub fn metric_descriptors() -> Vec<cri::MetricDescriptor> {
+    let container = |name: &str, help: &str| cri::MetricDescriptor {
+        name: name.into(),
+        help: help.into(),
+        label_keys: CONTAINER_LABELS.map(String::from).to_vec(),
+    };
+    let network = |name: &str, help: &str| cri::MetricDescriptor {
+        name: name.into(),
+        help: help.into(),
+        label_keys: NETWORK_LABELS.map(String::from).to_vec(),
+    };
+    vec![
+        container(CPU_USAGE, "Cumulative cpu time consumed in seconds."),
+        container(
+            MEMORY_USAGE,
+            "Current memory usage in bytes, including all memory regardless of when it was accessed.",
+        ),
+        container(MEMORY_WORKING_SET, "Current working set in bytes."),
+        container(MEMORY_LIMIT, "Memory limit for the container."),
+        network(NETWORK_RX, "Cumulative count of bytes received."),
+        network(NETWORK_TX, "Cumulative count of bytes transmitted."),
+    ]
+}
+
+fn metric(
+    name: &str,
+    kind: cri::MetricType,
+    timestamp: i64,
+    labels: &[&str],
+    v: u64,
+) -> cri::Metric {
+    cri::Metric {
+        name: name.into(),
+        timestamp,
+        metric_type: kind as i32,
+        label_values: labels.iter().map(|l| (*l).to_string()).collect(),
+        value: value(v),
+    }
+}
+
+/// Métriques d'une pod-VM : la VM entière (`container=""`, comme le cgroup de pod chez cAdvisor),
+/// puis chacun de ses conteneurs. L'API CRI ne transporte que des entiers : le temps CPU est en
+/// secondes entières, comme chez containerd.
+fn sandbox_metrics(
+    sandbox: &SandboxRecord,
+    containers: &[&ContainerRecord],
+    vm: &proto::VmStats,
+) -> cri::PodSandboxMetrics {
+    use cri::MetricType::{Counter, Gauge};
+    let ts = vm.timestamp_ns;
+    let (namespace, pod) = (sandbox.namespace.as_str(), sandbox.name.as_str());
+    let pod_labels = ["", sandbox.id.as_str(), "", namespace, pod];
+    let net_labels = ["", sandbox.id.as_str(), "", "eth0", namespace, pod];
+    let vm_limit = sandbox.memory_mib * 1024 * 1024;
+    let metrics = vec![
+        metric(
+            CPU_USAGE,
+            Counter,
+            ts,
+            &pod_labels,
+            vm.cpu_ns / 1_000_000_000,
+        ),
+        metric(MEMORY_USAGE, Gauge, ts, &pod_labels, vm.mem_used_bytes),
+        metric(
+            MEMORY_WORKING_SET,
+            Gauge,
+            ts,
+            &pod_labels,
+            vm.mem_used_bytes,
+        ),
+        metric(MEMORY_LIMIT, Gauge, ts, &pod_labels, vm_limit),
+        metric(NETWORK_RX, Counter, ts, &net_labels, vm.net_rx_bytes),
+        metric(NETWORK_TX, Counter, ts, &net_labels, vm.net_tx_bytes),
+    ];
+    let container_metrics = containers
+        .iter()
+        .filter_map(|record| {
+            let usage = vm.containers.iter().find(|u| u.container_id == record.id)?;
+            let labels = [
+                record.name.as_str(),
+                record.id.as_str(),
+                record.image.as_str(),
+                namespace,
+                pod,
+            ];
+            let limit = u64::try_from(record.memory_limit_bytes)
+                .ok()
+                .filter(|l| *l > 0)
+                .unwrap_or(vm_limit);
+            Some(cri::ContainerMetrics {
+                container_id: record.id.clone(),
+                metrics: vec![
+                    metric(
+                        CPU_USAGE,
+                        Counter,
+                        ts,
+                        &labels,
+                        usage.cpu_ns / 1_000_000_000,
+                    ),
+                    metric(MEMORY_USAGE, Gauge, ts, &labels, usage.mem_used_bytes),
+                    metric(
+                        MEMORY_WORKING_SET,
+                        Gauge,
+                        ts,
+                        &labels,
+                        usage.mem_working_set_bytes,
+                    ),
+                    metric(MEMORY_LIMIT, Gauge, ts, &labels, limit),
+                ],
+            })
+        })
+        .collect();
+    cri::PodSandboxMetrics {
+        pod_sandbox_id: sandbox.id.clone(),
+        metrics,
+        container_metrics,
+    }
+}
+
 /// Octets alloués à un fichier (blocs APFS, partagés ou non avec un clone).
 fn allocated_bytes(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |m| std::os::unix::fs::MetadataExt::blocks(&m) * 512)
@@ -213,6 +346,28 @@ impl Runtime {
         })
     }
 
+    /// Métriques de toutes les pod-VM démarrées (une VM injoignable est omise, sans erreur).
+    pub async fn list_pod_sandbox_metrics(&self) -> Result<Vec<cri::PodSandboxMetrics>> {
+        let containers: Vec<ContainerRecord> = self
+            .state
+            .containers()?
+            .into_iter()
+            .filter(|c| c.state == ContainerState::Running)
+            .collect();
+        let mut out = Vec::new();
+        for sandbox in self.state.sandboxes()? {
+            let Some(vm) = self.vm_stats(&sandbox).await else {
+                continue;
+            };
+            let own: Vec<&ContainerRecord> = containers
+                .iter()
+                .filter(|c| c.sandbox_id == sandbox.id)
+                .collect();
+            out.push(sandbox_metrics(&sandbox, &own, &vm));
+        }
+        Ok(out)
+    }
+
     pub async fn pod_sandbox_stats(&self, id: &str) -> Result<cri::PodSandboxStats> {
         let sandbox = self.sandbox(id)?;
         self.sandbox_stats_of(&sandbox).await
@@ -242,8 +397,61 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
-    use super::written_bytes;
+    use super::{
+        CPU_USAGE, MEMORY_WORKING_SET, metric_descriptors, sandbox_metrics, written_bytes,
+    };
+    use crate::state::fixtures::{container, sandbox};
+    use crate::state::{ContainerState, SandboxState};
+    use oasys_vmd_client::proto;
     use std::io::Write;
+
+    #[test]
+    fn sandbox_metrics_match_their_descriptors() {
+        let mut sandbox = sandbox("sb1", SandboxState::Ready);
+        sandbox.name = "web-0".into();
+        sandbox.namespace = "apps".into();
+        sandbox.memory_mib = 256;
+        let mut container = container("c1", "sb1", ContainerState::Running);
+        container.name = "web".into();
+        container.image = "nginx:1.27".into();
+        container.memory_limit_bytes = 128 << 20;
+        let vm = proto::VmStats {
+            cpu_ns: 7_500_000_000,
+            mem_used_bytes: 200 << 20,
+            timestamp_ns: 42,
+            containers: vec![proto::ContainerUsage {
+                container_id: "c1".into(),
+                cpu_ns: 3_200_000_000,
+                mem_used_bytes: 90 << 20,
+                mem_working_set_bytes: 80 << 20,
+            }],
+            ..Default::default()
+        };
+        let metrics = sandbox_metrics(&sandbox, &[&container], &vm);
+        let descriptors = metric_descriptors();
+        let all = metrics
+            .metrics
+            .iter()
+            .chain(metrics.container_metrics.iter().flat_map(|c| &c.metrics));
+        for m in all {
+            let d = descriptors
+                .iter()
+                .find(|d| d.name == m.name)
+                .expect("descripteur");
+            assert_eq!(d.label_keys.len(), m.label_values.len(), "{}", m.name);
+        }
+        let pod_cpu = &metrics.metrics[0];
+        assert_eq!(pod_cpu.name, CPU_USAGE);
+        assert_eq!(pod_cpu.value.as_ref().unwrap().value, 7);
+        assert_eq!(pod_cpu.label_values, ["", "sb1", "", "apps", "web-0"]);
+        let ctr = &metrics.container_metrics[0].metrics;
+        let ws = ctr.iter().find(|m| m.name == MEMORY_WORKING_SET).unwrap();
+        assert_eq!(ws.value.as_ref().unwrap().value, 80 << 20);
+        assert_eq!(
+            ws.label_values,
+            ["web", "c1", "nginx:1.27", "apps", "web-0"]
+        );
+    }
 
     #[test]
     fn writable_layer_counts_only_blocks_beyond_the_image() {

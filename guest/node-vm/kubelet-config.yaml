@@ -20,6 +20,11 @@ cgroupDriver: cgroupfs
 cgroupsPerQOS: true
 enforceNodeAllocatable: []
 failSwapOn: false
+# cAdvisor ne voit que la node-vm, pas les pod-VM : CPU, mémoire et réseau des pods viennent
+# d'oasys-cri (ListPodSandboxStats pour stats/summary, ListPodSandboxMetrics pour
+# /metrics/cadvisor). Porte alpha depuis 1.23, sans autre effet.
+featureGates:
+  PodAndContainerStatsFromCRI: true
 # Active aussi les mesures disque de cAdvisor : sans elles, pas de rootFs, et `stats/summary`
 # (kubectl top, metrics-server, évictions) échoue. Les couches inscriptibles sont comptées par
 # oasys-cri au-delà des blocs de l'image ; les emptyDir vivent dans la pod-VM (ADR-009).

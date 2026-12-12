@@ -791,6 +791,7 @@ mod tests {
             .expect("kubelet");
         assert!(kubelet.contains("- \"10.96.0.10\""));
         assert!(kubelet.contains("containerRuntimeEndpoint: unix:///run/oasys/cri.sock"));
+        assert!(kubelet.contains("PodAndContainerStatsFromCRI: true"));
         assert!(layout.dir("cp").join("pki/sa.key").is_file());
         assert!(
             !layout.dir("node").join("pki/ca.key").exists(),
