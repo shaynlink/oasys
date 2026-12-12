@@ -6,6 +6,7 @@
 //! kubectl). L'apiserver vérifie ces jetons auprès de Dex (`AuthenticationConfiguration`).
 
 use std::fs;
+use std::io::IsTerminal;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -291,6 +292,10 @@ pub fn exec_credential(paths: &OasysPaths, tld: &str) -> Result<String> {
                 .and_then(|token| rt.block_on(refresh(&client, tld, &token)).ok());
             let session = match refreshed {
                 Some(session) => session,
+                // Dans un script, personne ne peut confirmer le code : échouer sans attendre.
+                None if !std::io::stderr().is_terminal() => {
+                    bail!("session Oasys expirée : lance `oasys login`")
+                }
                 None => rt.block_on(device_login(&client, tld, true))?,
             };
             save_session(paths, tld, &session)?;

@@ -146,8 +146,10 @@ CLI et kubectl (device code) :
 ```bash
 oasys login                                   # code à confirmer dans le navigateur
 oasys auth grant <adresse>                    # une fois : ClusterRole (défaut cluster-admin)
-export KUBECONFIG=~/.oasys/auth/kubeconfig    # jetons fournis et renouvelés par `oasys auth token`
+export KUBECONFIG=~/.oasys/auth/kubeconfig    # jetons fournis par `oasys auth token`
 ```
+Le jeton dure 24 h. Dex ne le renouvelle pas pour « Cet appareil » : un nouveau code est alors demandé
+(dans un script, la commande échoue et il faut relancer `oasys login`).
 `oasys auth whoami` affiche l'identité, `oasys auth logout` supprime la session. Le kubeconfig
 admin (`~/.oasys/cri/kubeconfig`, certificat client) reste valable si Dex est en panne.
 
