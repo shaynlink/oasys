@@ -9,6 +9,7 @@ mod cri_pki;
 mod dns;
 mod doctor;
 mod gateway;
+mod gateway_http;
 mod grafana;
 mod internal_db;
 mod kube_client;

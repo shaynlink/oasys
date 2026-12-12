@@ -35,6 +35,12 @@ impl OasysPaths {
         self.pki_dir().join("root-ca.key")
     }
 
+    /// CA « Appareils » : signe les certificats clients des appareils (`oasys device enroll`),
+    /// distincte de la Root CA pour qu'un certificat de serveur ne vaille jamais identité.
+    pub fn device_ca_cert(&self) -> PathBuf {
+        self.pki_dir().join("device-ca.crt")
+    }
+
     pub fn domain_cert_dir(&self, domain: &str) -> PathBuf {
         self.pki_dir().join("certs").join(domain)
     }

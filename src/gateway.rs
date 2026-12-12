@@ -1,25 +1,40 @@
 use crate::config::validate_dns_name;
 use crate::dns::{DnsStore, serve_dns};
+use crate::gateway_http::{
+    AuthMode, ConnInfo, DeviceIdentity, Proxy, Route, RouteTable, SsoEndpoint,
+};
 use crate::pki::{init_root_ca, issue_domain_cert};
 use crate::state::OasysPaths;
 use anyhow::{Context, Result};
-use rustls::ServerConfig;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::crypto::ring;
-use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
+use rustls::{RootCertStore, ServerConfig};
 use rustls_pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::convert::Infallible;
 use std::fs;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::LazyConfigAcceptor;
+
+/// Annotation d'Ingress : `sso` place l'application derrière oauth2-proxy (forward-auth).
+pub const AUTH_ANNOTATION: &str = "oasys.dev/auth";
+/// Annotation d'Ingress : l'application reçoit l'identité du certificat d'appareil (Dex).
+pub const DEVICE_IDENTITY_ANNOTATION: &str = "oasys.dev/device-identity";
+/// Annotation d'Ingress : cette route est oauth2-proxy, juge du forward-auth.
+pub const AUTH_ENDPOINT_ANNOTATION: &str = "oasys.dev/auth-endpoint";
+/// Annotation d'Ingress : `https` si l'application sert elle-même du TLS (Root CA Oasys).
+pub const BACKEND_PROTOCOL_ANNOTATION: &str = "oasys.dev/backend-protocol";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngressRoute {
@@ -27,6 +42,10 @@ pub struct IngressRoute {
     pub namespace: String,
     pub service: String,
     pub port: u16,
+    pub auth: AuthMode,
+    pub device_identity: bool,
+    pub auth_endpoint: bool,
+    pub tls_upstream: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -44,7 +63,6 @@ struct ManagedForward {
     child: Child,
 }
 
-type RouteMap = Arc<RwLock<HashMap<String, SocketAddr>>>;
 type ForwardMap = Arc<Mutex<HashMap<(String, String, u16), ManagedForward>>>;
 
 #[derive(Debug)]
@@ -129,6 +147,138 @@ fn load_certified_key(
         .map_err(|e| anyhow::anyhow!("Chargement CertifiedKey impossible: {e}"))
 }
 
+/// Configurations TLS du gateway. Le certificat d'appareil (CA « Appareils », facultatif) n'est
+/// demandé qu'aux hôtes qui en consomment l'identité : ailleurs, le navigateur ne propose rien.
+struct GatewayTls {
+    plain: Arc<ServerConfig>,
+    device: RwLock<Option<Arc<ServerConfig>>>,
+    resolver: Arc<OasysCertResolver>,
+    device_ca: PathBuf,
+}
+
+impl GatewayTls {
+    fn new(paths: &OasysPaths) -> Result<Self> {
+        let resolver = Arc::new(OasysCertResolver::new(paths.clone()));
+        Ok(Self {
+            plain: Arc::new(Self::config(&resolver, None)?),
+            device: RwLock::new(None),
+            resolver,
+            device_ca: paths.device_ca_cert(),
+        })
+    }
+
+    fn config(
+        resolver: &Arc<OasysCertResolver>,
+        device_roots: Option<RootCertStore>,
+    ) -> Result<ServerConfig> {
+        let provider = Arc::new(ring::default_provider());
+        let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()?;
+        let mut config = match device_roots {
+            Some(roots) => builder.with_client_cert_verifier(
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                    .allow_unauthenticated()
+                    .build()
+                    .context("vérificateur des certificats d'appareil")?,
+            ),
+            None => builder.with_no_client_auth(),
+        }
+        .with_cert_resolver(Arc::clone(resolver) as Arc<dyn ResolvesServerCert>);
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(config)
+    }
+
+    /// Configuration avec certificat d'appareil, construite dès que la CA existe
+    /// (`oasys device enroll` peut la créer après le démarrage du gateway).
+    fn device(&self) -> Option<Arc<ServerConfig>> {
+        if let Some(found) = self.device.read().ok()?.as_ref() {
+            return Some(Arc::clone(found));
+        }
+        let pem_raw = fs::read_to_string(&self.device_ca).ok()?;
+        let mut roots = RootCertStore::empty();
+        for block in pem::parse_many(&pem_raw).ok()? {
+            if block.tag() == "CERTIFICATE" {
+                roots
+                    .add(CertificateDer::from(block.into_contents()))
+                    .ok()?;
+            }
+        }
+        let config = Arc::new(Self::config(&self.resolver, Some(roots)).ok()?);
+        if let Ok(mut slot) = self.device.write() {
+            *slot = Some(Arc::clone(&config));
+        }
+        Some(config)
+    }
+}
+
+/// Identité d'un certificat d'appareil (déjà vérifié par rustls) : e-mail du SAN, sinon CN.
+fn device_identity(der: &[u8]) -> Option<DeviceIdentity> {
+    let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
+    let name = cert
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|cn| cn.as_str().ok())
+        .map(str::to_string)?;
+    let email = cert
+        .subject_alternative_name()
+        .ok()
+        .flatten()
+        .and_then(|san| {
+            san.value.general_names.iter().find_map(|n| match n {
+                x509_parser::extensions::GeneralName::RFC822Name(email) => {
+                    Some((*email).to_string())
+                }
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| name.clone());
+    Some(DeviceIdentity { email, name })
+}
+
+async fn serve_http_conn<I>(io: I, proxy: Proxy, conn: ConnInfo)
+where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let service = service_fn(move |req| {
+        let proxy = proxy.clone();
+        let conn = conn.clone();
+        async move { Ok::<_, Infallible>(proxy.handle(req, conn).await) }
+    });
+    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+        .serve_connection_with_upgrades(io, service)
+        .await;
+}
+
+async fn serve_tls_conn(tcp: TcpStream, peer: SocketAddr, tls: Arc<GatewayTls>, proxy: Proxy) {
+    let Ok(start) = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp).await else {
+        return;
+    };
+    let wants_device = start
+        .client_hello()
+        .server_name()
+        .is_some_and(|sni| proxy.wants_device_identity(&sni.to_ascii_lowercase()));
+    let config = wants_device
+        .then(|| tls.device())
+        .flatten()
+        .unwrap_or_else(|| Arc::clone(&tls.plain));
+    let Ok(stream) = start.into_stream(config).await else {
+        return;
+    };
+    let device = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .and_then(|cert| device_identity(cert.as_ref()));
+    let conn = ConnInfo {
+        tls: true,
+        peer,
+        device,
+    };
+    serve_http_conn(TokioIo::new(stream), proxy, conn).await;
+}
+
 /// Discovers Ingress routes across all Kubernetes namespaces via `kubectl`.
 pub fn discover_ingress_routes() -> Result<Vec<IngressRoute>> {
     let ing_out = Command::new("kubectl")
@@ -202,6 +352,19 @@ pub fn parse_ingress_list(
         let Some(ns) = ing.pointer("/metadata/namespace").and_then(Value::as_str) else {
             continue;
         };
+        let annotation = |key: &str| {
+            ing.pointer("/metadata/annotations")
+                .and_then(|a| a.get(key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+        };
+        let auth = match annotation(AUTH_ANNOTATION) {
+            Some("sso") => AuthMode::Sso,
+            _ => AuthMode::Open,
+        };
+        let device_identity = annotation(DEVICE_IDENTITY_ANNOTATION) == Some("true");
+        let auth_endpoint = annotation(AUTH_ENDPOINT_ANNOTATION) == Some("true");
+        let tls_upstream = annotation(BACKEND_PROTOCOL_ANNOTATION) == Some("https");
         let Some(rules) = ing.pointer("/spec/rules").and_then(Value::as_array) else {
             continue;
         };
@@ -246,6 +409,10 @@ pub fn parse_ingress_list(
                         namespace: ns.to_string(),
                         service: svc_name.to_string(),
                         port,
+                        auth,
+                        device_identity,
+                        auth_endpoint,
+                        tls_upstream,
                     });
                 }
             }
@@ -390,32 +557,42 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
         .build()?;
 
     runtime.block_on(async move {
-        let routes: RouteMap = Arc::new(RwLock::new(HashMap::new()));
+        let routes: RouteTable = Arc::new(RwLock::new(HashMap::new()));
+        let sso: SsoEndpoint = Arc::new(RwLock::new(None));
         let forwards: ForwardMap = Arc::new(Mutex::new(HashMap::new()));
 
         // Hôtes déjà inscrits au DNS : chaque inscription ouvre la base LiliaDB, trop coûteux
         // pour être refait à chaque tour du réconciliateur.
         let mut registered = HashSet::new();
-        sync_routes_once(paths, &routes, &forwards, &mut registered);
+        sync_routes_once(paths, &routes, &sso, &forwards, &mut registered);
 
         // Background route + port-forward reconciler
         let sync_paths = paths.clone();
         let sync_routes = Arc::clone(&routes);
+        let sync_sso = Arc::clone(&sso);
         let sync_forwards = Arc::clone(&forwards);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(5));
             loop {
                 ticker.tick().await;
-                sync_routes_once(&sync_paths, &sync_routes, &sync_forwards, &mut registered);
+                sync_routes_once(
+                    &sync_paths,
+                    &sync_routes,
+                    &sync_sso,
+                    &sync_forwards,
+                    &mut registered,
+                );
             }
         });
 
-        let resolver = Arc::new(OasysCertResolver::new(paths.clone()));
-        let tls_cfg = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_cert_resolver(resolver);
-        let tls_acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+        let tls = Arc::new(GatewayTls::new(paths)?);
+        let root_ca = fs::read_to_string(paths.root_ca_cert()).ok();
+        let proxy = Proxy::new(
+            Arc::clone(&routes),
+            Arc::clone(&sso),
+            opts.https_port,
+            root_ca.as_deref(),
+        );
 
         let https_addr = format!("{}:{}", opts.bind, opts.https_port);
         let http_addr = format!("{}:{}", opts.bind, opts.http_port);
@@ -431,51 +608,43 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
             "  HTTPS : https://<host>:{}/ (SNI TLS via Root CA Oasys)",
             opts.https_port
         );
-        println!("  HTTP  : http://<host>:{}/", opts.http_port);
+        println!(
+            "  HTTP  : http://<host>:{}/ (redirection HTTPS)",
+            opts.http_port
+        );
         if let Ok(guard) = routes.read() {
             for host in guard.keys() {
                 println!("  -> https://{host}:{}", opts.https_port);
             }
         }
 
-        let https_routes = Arc::clone(&routes);
+        let https_proxy = proxy.clone();
         let https_task = tokio::spawn(async move {
             loop {
-                let Ok((tcp, _)) = https_listener.accept().await else {
+                let Ok((tcp, peer)) = https_listener.accept().await else {
                     continue;
                 };
-                let acceptor = tls_acceptor.clone();
-                let route_tbl = Arc::clone(&https_routes);
-                tokio::spawn(async move {
-                    if let Ok(mut tls_stream) = acceptor.accept(tcp).await {
-                        let sni_host = tls_stream
-                            .get_ref()
-                            .1
-                            .server_name()
-                            .map(|s| s.to_ascii_lowercase());
-                        let mut first_buf = [0u8; 4096];
-                        let n = tls_stream.read(&mut first_buf).await.unwrap_or(0);
-                        let host = sni_host.or_else(|| extract_http_host(&first_buf[..n]));
-                        proxy_to_upstream(tls_stream, &first_buf[..n], host.as_deref(), &route_tbl)
-                            .await;
-                    }
-                });
+                let _ = tcp.set_nodelay(true);
+                tokio::spawn(serve_tls_conn(
+                    tcp,
+                    peer,
+                    Arc::clone(&tls),
+                    https_proxy.clone(),
+                ));
             }
         });
 
-        let http_routes = Arc::clone(&routes);
         let http_task = tokio::spawn(async move {
             loop {
-                let Ok((mut tcp, _)) = http_listener.accept().await else {
+                let Ok((tcp, peer)) = http_listener.accept().await else {
                     continue;
                 };
-                let route_tbl = Arc::clone(&http_routes);
-                tokio::spawn(async move {
-                    let mut first_buf = [0u8; 4096];
-                    let n = tcp.read(&mut first_buf).await.unwrap_or(0);
-                    let host = extract_http_host(&first_buf[..n]);
-                    proxy_to_upstream(tcp, &first_buf[..n], host.as_deref(), &route_tbl).await;
-                });
+                let conn = ConnInfo {
+                    tls: false,
+                    peer,
+                    device: None,
+                };
+                tokio::spawn(serve_http_conn(TokioIo::new(tcp), proxy.clone(), conn));
             }
         });
 
@@ -493,7 +662,8 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
 
 fn sync_routes_once(
     paths: &OasysPaths,
-    routes: &RouteMap,
+    routes: &RouteTable,
+    sso: &SsoEndpoint,
     forwards: &ForwardMap,
     registered: &mut HashSet<String>,
 ) {
@@ -502,6 +672,7 @@ fn sync_routes_once(
     };
 
     let mut new_routes = HashMap::new();
+    let mut sso_host = None;
     let Ok(mut fwd_guard) = forwards.lock() else {
         return;
     };
@@ -529,12 +700,26 @@ fn sync_routes_once(
         if let Some(fwd) = fwd_guard.get(&key)
             && let Ok(addr) = format!("127.0.0.1:{}", fwd.local_port).parse()
         {
-            new_routes.insert(route.host, addr);
+            if route.auth_endpoint {
+                sso_host.get_or_insert_with(|| route.host.clone());
+            }
+            new_routes.insert(
+                route.host,
+                Route {
+                    addr,
+                    auth: route.auth,
+                    device_identity: route.device_identity,
+                    tls_upstream: route.tls_upstream,
+                },
+            );
         }
     }
 
     if let Ok(mut route_guard) = routes.write() {
         *route_guard = new_routes;
+    }
+    if let Ok(mut sso_guard) = sso.write() {
+        *sso_guard = sso_host;
     }
 }
 
@@ -559,72 +744,6 @@ fn spawn_port_forward(ns: &str, service: &str, target_port: u16) -> Option<Manag
         .ok()?;
 
     Some(ManagedForward { local_port, child })
-}
-
-async fn proxy_to_upstream<S>(
-    mut client: S,
-    initial_bytes: &[u8],
-    host: Option<&str>,
-    route_tbl: &RouteMap,
-) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let target_addr = host.and_then(|h| {
-        let clean = h.split(':').next().unwrap_or(h).trim().to_ascii_lowercase();
-        route_tbl.read().ok().and_then(|m| m.get(&clean).copied())
-    });
-
-    let Some(upstream_addr) = target_addr else {
-        let known = route_tbl
-            .read()
-            .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
-            .unwrap_or_default();
-        let body = format!(
-            "Oasys Gateway: route inconnue ({}).\nRoutes actives: {known}\n",
-            host.unwrap_or("<sans Host>")
-        );
-        let resp = format!(
-            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = client.write_all(resp.as_bytes()).await;
-        return;
-    };
-
-    let Ok(mut upstream) = TcpStream::connect(upstream_addr).await else {
-        let body = "Oasys Gateway: upstream en cours de démarrage (port-forward non prêt).\n";
-        let resp = format!(
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = client.write_all(resp.as_bytes()).await;
-        return;
-    };
-
-    if !initial_bytes.is_empty() && upstream.write_all(initial_bytes).await.is_err() {
-        return;
-    }
-
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-}
-
-/// Extracts the normalized hostname (without port) from an HTTP/1.x request buffer.
-pub fn extract_http_host(buf: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(buf).ok()?;
-    for line in text.lines() {
-        if line.is_empty() || line == "\r" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("host")
-        {
-            let host = v.trim().split(':').next()?.trim().to_ascii_lowercase();
-            return (!host.is_empty()).then_some(host);
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -672,10 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_host_header_and_loads_generated_tls_cert() {
-        let req = b"GET /api/health HTTP/1.1\r\nHost: Grafana.Oasys:8443\r\n\r\n";
-        assert_eq!(extract_http_host(req).as_deref(), Some("grafana.oasys"));
-
+    fn loads_generated_tls_cert() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

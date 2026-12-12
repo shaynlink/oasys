@@ -33,10 +33,14 @@ tower = { version = "0.5", features = ["util"] }
 anyhow = "1.0"
 base64 = "0.22"
 bcrypt = "0.19.3"
+bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
 http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["client-legacy", "server-auto", "http1", "http2"] }
 ipnet = "2.12"
 k8s-openapi.workspace = true
 kube.workspace = true
