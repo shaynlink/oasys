@@ -13,6 +13,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const GRAFANA_NAMESPACE: &str = "oasys-observability";
+/// Mémoire du conteneur Grafana (requests = limits) ; sous oasys cri elle dimensionne la pod-VM.
+pub const GRAFANA_MEMORY: &str = "512Mi";
 const GRAFANA_UPSTREAM_REPO: &str = "https://github.com/grafana/grafana.git";
 const EMBEDDED_CONTAINERFILE: &str = include_str!("../images/grafana/Containerfile");
 
@@ -765,7 +767,13 @@ spec:
           env:
             - name: GF_PATHS_CONFIG
               value: /etc/grafana/grafana.ini
-{ca_env}          # Le premier démarrage migre la base SQLite (plusieurs minutes sur une machine chargée) :
+{ca_env}          # Sous oasys cri, la limite dimensionne la pod-VM (128 Mio par défaut : trop peu).
+          resources:
+            requests:
+              memory: {GRAFANA_MEMORY}
+            limits:
+              memory: {GRAFANA_MEMORY}
+          # Le premier démarrage migre la base SQLite (plusieurs minutes sur une machine chargée) :
           # la liveness n'agit qu'après la startupProbe, sinon elle tue Grafana en pleine migration.
           startupProbe:
             httpGet:
@@ -941,6 +949,7 @@ mod tests {
         assert!(dep_yaml.contains("imagePullPolicy: IfNotPresent"));
         assert!(dep_yaml.contains("runAsUser: 472"));
         assert!(dep_yaml.contains("startupProbe:") && dep_yaml.contains("failureThreshold: 60"));
+        assert!(dep_yaml.contains(&format!("limits:\n              memory: {GRAFANA_MEMORY}")));
         assert!(dep_yaml.contains("grafana.oasys"));
 
         let cfg_yaml = fs::read_to_string(out_dir.join("02-config.yaml")).unwrap();

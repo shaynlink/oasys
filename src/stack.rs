@@ -2,7 +2,7 @@ use crate::cache::{CachedBuildRequest, CachedBuildState, run_cached_build_pipeli
 use crate::config::{ConfigError, normalize_tld, validate_dns_name};
 use crate::dns::DnsStore;
 use crate::grafana::{
-    GRAFANA_NAMESPACE, GrafanaBuildSpec, GrafanaDeploySpec, apply_grafana,
+    GRAFANA_MEMORY, GRAFANA_NAMESPACE, GrafanaBuildSpec, GrafanaDeploySpec, apply_grafana,
     build_commands as grafana_build_commands, build_grafana, render_grafana_manifests,
 };
 use crate::internal_db::{InternalDb, SPACE_ENVIRONMENTS, SPACE_PLATFORM_META};
@@ -1660,6 +1660,20 @@ fn render_configmap_yaml(name: &str, entries: &[ConfigEntry]) -> String {
     )
 }
 
+/// Mémoire du conteneur d'un composant (requests = limits). Sous oasys cri elle dimensionne la
+/// pod-VM : sans elle, le conteneur reçoit la valeur par défaut (128 Mio), trop peu pour ces
+/// serveurs Go ; le noyau invité évince alors en boucle les pages de l'exécutable.
+fn component_memory(id: &str) -> &'static str {
+    match id {
+        "grafana" => GRAFANA_MEMORY,
+        "mimir" => "768Mi",
+        "prometheus" | "loki" | "pyroscope" => "512Mi",
+        "tempo" | "alloy" => "384Mi",
+        "opentelemetry" | "k6" | "beyla" => "256Mi",
+        _ => "128Mi",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_component_workload(
     spec: &ComponentSpec,
@@ -1700,6 +1714,11 @@ fn render_component_workload(
     } else {
         ""
     };
+
+    let memory = component_memory(spec.id);
+    let resources_yaml = format!(
+        "          resources:\n            requests:\n              memory: {memory}\n            limits:\n              memory: {memory}\n"
+    );
 
     let probes_yaml = match (spec.health_path, spec.health_port) {
         (Some(path), Some(port)) => format!(
@@ -1781,7 +1800,7 @@ fn render_component_workload(
     };
 
     let pod_spec = format!(
-        "    spec:\n{pod_security}        - name: {id}\n          image: {image}\n          imagePullPolicy: IfNotPresent\n{args_yaml}{container_security}          ports:\n{ports_yaml}\n{env_yaml}{probes_yaml}{vm_block}{vol_block}",
+        "    spec:\n{pod_security}        - name: {id}\n          image: {image}\n          imagePullPolicy: IfNotPresent\n{args_yaml}{container_security}          ports:\n{ports_yaml}\n{env_yaml}{resources_yaml}{probes_yaml}{vm_block}{vol_block}",
         id = spec.id
     );
 
@@ -2012,6 +2031,10 @@ mod tests {
                             )
                         });
                         assert!(val.is_mapping());
+                    }
+                    if raw.contains("kind: Deployment") || raw.contains("kind: DaemonSet") {
+                        let memory = component_memory(component_spec(component).id);
+                        assert!(raw.contains(&format!("limits:\n              memory: {memory}")));
                     }
                 }
             }
