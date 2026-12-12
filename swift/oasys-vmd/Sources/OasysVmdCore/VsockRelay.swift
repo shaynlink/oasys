@@ -41,20 +41,20 @@ public final class VsockRelays: Sendable {
 
     /// Relie deux descripteurs jusqu'à fermeture de l'un d'eux.
     static func splice(_ a: FileHandle, _ b: FileHandle) {
-        let closed = Mutex(false)
+        let first = StreamConnection(a)
+        let second = StreamConnection(b)
         let closeBoth: @Sendable () -> Void = {
-            let first = closed.withLock { done -> Bool in
-                defer { done = true }
-                return !done
-            }
-            guard first else { return }
-            a.readabilityHandler = nil
-            b.readabilityHandler = nil
-            try? a.close()
-            try? b.close()
+            first.close()
+            second.close()
         }
-        pump(a, onData: { try? b.write(contentsOf: $0) }, onEnd: closeBoth)
-        pump(b, onData: { try? a.write(contentsOf: $0) }, onEnd: closeBoth)
+        for (source, destination) in [(first, second), (second, first)] {
+            source.pump(
+                onData: { data in
+                    do { try destination.write(data) } catch { closeBoth() }
+                },
+                onEnd: closeBoth
+            )
+        }
     }
 
     public func start(_ request: Oasys_Vmd_V1_RelayVsockRequest, machine: any Machine) async throws {

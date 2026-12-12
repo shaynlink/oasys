@@ -12,20 +12,6 @@ public enum StdioPorts {
     }
 }
 
-/// Relie un flux stdio (connexion vsock ouverte par la VM) à un consommateur d'octets.
-/// `onData` reçoit chaque bloc ; `onEnd` est appelé une seule fois à la fin du flux.
-func pump(_ handle: FileHandle, onData: @escaping @Sendable (Data) -> Void, onEnd: @escaping @Sendable () -> Void) {
-    handle.readabilityHandler = { handle in
-        let data = handle.availableData
-        if data.isEmpty {
-            handle.readabilityHandler = nil
-            onEnd()
-        } else {
-            onData(data)
-        }
-    }
-}
-
 /// Accepte la première connexion de la VM sur `listener` (avec délai maximal).
 func acceptFirst(_ listener: VsockListener, timeoutSeconds: UInt64 = 30) async throws -> FileHandle {
     try await withThrowingTaskGroup(of: FileHandle?.self) { group in
@@ -87,17 +73,17 @@ final class ManagedProcess: Sendable {
         var exit: Oasys_Vmd_V1_WaitEvent?
         var waiters: [CheckedContinuation<Oasys_Vmd_V1_WaitEvent, Never>] = []
         var openStreams: Int
-        var handles: [FileHandle] = []
+        var connections: [StreamConnection] = []
     }
 
     let pid: Int32
     let log: CriLogWriter?
     let state: Mutex<State>
 
-    init(pid: Int32, log: CriLogWriter?, openStreams: Int, handles: [FileHandle]) {
+    init(pid: Int32, log: CriLogWriter?, openStreams: Int, connections: [StreamConnection]) {
         self.pid = pid
         self.log = log
-        self.state = Mutex(State(openStreams: openStreams, handles: handles))
+        self.state = Mutex(State(openStreams: openStreams, connections: connections))
     }
 
     func streamEnded() {
@@ -105,16 +91,15 @@ final class ManagedProcess: Sendable {
     }
 
     func complete(_ event: Oasys_Vmd_V1_WaitEvent) {
-        let waiters = state.withLock { state -> [CheckedContinuation<Oasys_Vmd_V1_WaitEvent, Never>] in
+        let (waiters, connections) = state.withLock { state in
             state.exit = event
-            for handle in state.handles {
-                handle.readabilityHandler = nil
-                try? handle.close()
+            defer {
+                state.waiters = []
+                state.connections = []
             }
-            state.handles = []
-            defer { state.waiters = [] }
-            return state.waiters
+            return (state.waiters, state.connections)
         }
+        for connection in connections { connection.close() }
         log?.finish(stream: .stdout)
         log?.finish(stream: .stderr)
         log?.close()
@@ -177,7 +162,7 @@ public actor ProcessTable {
 
         let agent = try await machine.dialAgent()
         let pid: Int32
-        let handles: [FileHandle]
+        let connections: [StreamConnection]
         do {
             // emptyDir sur le disque scratch : le dossier source est créé à la demande (ADR-009).
             for mount in spec.mounts where mount.ensureSource {
@@ -195,7 +180,8 @@ public actor ProcessTable {
                 configuration: oci,
                 options: nil
             )
-            handles = [try await stdoutHandle] + [try await stderrHandle].compactMap { $0 }
+            connections = ([try await stdoutHandle] + [try await stderrHandle].compactMap { $0 })
+                .map(StreamConnection.init)
             pid = try await agent.startProcess(id: spec.processID, containerID: role.containerID)
         } catch {
             try? stdoutListener.finish()
@@ -205,11 +191,10 @@ public actor ProcessTable {
             throw error
         }
 
-        let managed = ManagedProcess(pid: pid, log: log, openStreams: handles.count, handles: handles)
+        let managed = ManagedProcess(pid: pid, log: log, openStreams: connections.count, connections: connections)
         let streams: [CriStream] = spec.terminal ? [.stdout] : [.stdout, .stderr]
-        for (handle, stream) in zip(handles, streams) {
-            pump(
-                handle,
+        for (connection, stream) in zip(connections, streams) {
+            connection.pump(
                 onData: { data in log?.write(data, stream: stream) },
                 onEnd: { managed.streamEnded() }
             )

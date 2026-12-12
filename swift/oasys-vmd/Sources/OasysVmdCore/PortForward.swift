@@ -44,9 +44,10 @@ public enum PortForwardSession {
         guard let nic = spec.nics.first, let address = nic.addressCidr.split(separator: "/").first else {
             throw VmdError.failedPrecondition("vm \(spec.id) sans adresse réseau")
         }
-        let connection = try connect(host: String(address), port: UInt16(open.port))
+        let connection = StreamConnection(try connect(host: String(address), port: UInt16(open.port)))
+        defer { connection.close() }
         let (incoming, continuation) = AsyncStream<Data>.makeStream()
-        pump(connection, onData: { continuation.yield($0) }, onEnd: { continuation.finish() })
+        connection.pump(onData: { continuation.yield($0) }, onEnd: { continuation.finish() })
         let downstream = Task {
             for await data in incoming {
                 try await response.write(.with { $0.kind = .data(data) })
@@ -57,15 +58,13 @@ public enum PortForwardSession {
                 guard case .data(let data) = chunk.kind else {
                     throw VmdError.invalidArgument("port-forward : message client inattendu")
                 }
-                try connection.write(contentsOf: data)
+                try connection.write(data)
             }
-            shutdown(connection.fileDescriptor, SHUT_WR)
+            connection.finishWriting()
             try await downstream.value
         } catch {
             downstream.cancel()
-            try? connection.close()
             throw error
         }
-        try? connection.close()
     }
 }

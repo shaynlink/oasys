@@ -48,23 +48,23 @@ public enum ExecSession {
             configuration: oci,
             options: nil
         )
-        let stdin = try await stdinHandle
-        defer { try? stdin?.close() }
-        let outputs: [(FileHandle, Bool)] =
-            [(try await stdoutHandle, false)] + [try await stderrHandle].compactMap { $0.map { ($0, true) } }
+        let stdin = try await stdinHandle.map(StreamConnection.init)
+        defer { stdin?.close() }
+        let outputs: [(StreamConnection, Bool)] =
+            [(StreamConnection(try await stdoutHandle), false)]
+            + [try await stderrHandle].compactMap { $0.map { (StreamConnection($0), true) } }
         _ = try await agent.startProcess(id: spec.processID, containerID: role.containerID)
 
         let (chunks, continuation) = AsyncStream<Oasys_Vmd_V1_ExecChunk>.makeStream()
         let remaining = Mutex(outputs.count)
-        for (handle, isStderr) in outputs {
-            pump(
-                handle,
+        for (connection, isStderr) in outputs {
+            connection.pump(
                 onData: { data in
                     continuation.yield(.with { $0.kind = isStderr ? .stderr(data) : .stdout(data) })
                 },
                 onEnd: {
                     // Les connexions vsock du `VsockListener` ne se ferment pas seules.
-                    try? handle.close()
+                    connection.close()
                     let done = remaining.withLock { count -> Bool in
                         count -= 1
                         return count == 0
@@ -85,12 +85,12 @@ public enum ExecSession {
             while let chunk = try await requests.next() {
                 switch chunk.kind {
                 case .stdin(let data):
-                    try stdin?.write(contentsOf: data)
+                    try stdin?.write(data)
                 case .resize(let size):
                     try await agent.resizeProcess(
                         id: processID, containerID: containerID, columns: size.width, rows: size.height)
                 case .closeStdin:
-                    try stdin?.close()
+                    stdin?.close()
                     try await agent.closeProcessStdin(id: processID, containerID: containerID)
                 default:
                     throw VmdError.invalidArgument("exec : message client inattendu")

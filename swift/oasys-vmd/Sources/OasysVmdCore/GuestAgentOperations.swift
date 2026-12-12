@@ -53,7 +53,7 @@ enum GuestAgentOperations {
             trackedContinuation.finish()
             throw VmdError.backend("agent invité : processus \(spec.processID) terminé sans démarrer")
         }
-        let process = ManagedProcess(pid: pid, log: log, openStreams: 0, handles: [])
+        let process = ManagedProcess(pid: pid, log: log, openStreams: 0, connections: [])
         trackedContinuation.yield(process)
         trackedContinuation.finish()
         return (pid, process)
