@@ -104,9 +104,9 @@ public struct VmdService: Oasys_Vmd_V1_Vmd.SimpleServiceProtocol {
                     try await agent.mount(mount)
                 }
                 if !spec.dnsServers.isEmpty, !GuestPaths.isDataDisk(containerID: request.containerID) {
-                    try await agent.configureDNS(
-                        config: DNS(nameservers: spec.dnsServers, searchDomains: spec.dnsSearch),
-                        location: request.target)
+                    try await ContainerDns.configure(
+                        DNS(nameservers: spec.dnsServers, searchDomains: spec.dnsSearch),
+                        containerID: request.containerID, rootfs: request.target, agent: agent)
                 }
             }
             return Oasys_Vmd_V1_Empty()
