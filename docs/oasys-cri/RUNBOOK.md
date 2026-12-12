@@ -139,6 +139,8 @@ Dex (`https://dex.oasys/dex`) authentifie les sites, la CLI et kubectl, de trois
 
 Sites : `oasys platform install oauth2-proxy`. Le gateway protège les Ingress annotés
 `oasys.dev/auth: sso` ; sans oauth2-proxy ils répondent 503. OTLP et Faro restent ouverts.
+Une connexion vaut pour tous les sites : Dex garde une session de 24 h au plus (8 h sans usage).
+Révoquer un appareil empêche ses nouvelles connexions, pas les sessions déjà ouvertes.
 
 CLI et kubectl (device code) :
 ```bash

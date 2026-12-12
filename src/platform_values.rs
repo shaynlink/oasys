@@ -195,6 +195,8 @@ pub fn helm_values(
                     "reverse-proxy": true,
                     "set-xauthrequest": true,
                     "skip-provider-button": true,
+                    // Défaut « force » : Dex redemanderait l'approbation à chaque site.
+                    "approval-prompt": "auto",
                     "code-challenge-method": "S256"
                 },
                 "sessionStorage": {
@@ -329,11 +331,13 @@ fn dex_values(ctx: &PlatformContext<'_>) -> Result<Value> {
         })
         .collect::<Result<Vec<_>>>()?
         .into_iter()
-        // Client public de la CLI (`oasys login`, kubectl) : flux device code, sans secret.
+        // Client public de la CLI (`oasys login`, kubectl) : flux device code seulement, sans
+        // secret. Dex y revient par le chemin de son issuer, à déclarer dès qu'il n'est pas `/`.
         .chain([json!({
             "id": crate::login::CLI_CLIENT_ID,
             "name": "Oasys CLI",
-            "public": true
+            "public": true,
+            "redirectURIs": ["/dex/device/callback"]
         })])
         .collect::<Vec<_>>();
     let (ca_volume, ca_mount, ca_env) = oasys_ca_trust();
@@ -349,7 +353,7 @@ fn dex_values(ctx: &PlatformContext<'_>) -> Result<Value> {
             {"name": "tls", "mountPath": "/etc/dex-tls", "readOnly": true},
             ca_mount
         ],
-        "envVars": [ca_env],
+        "envVars": [ca_env, {"name": "DEX_SESSIONS_ENABLED", "value": "true"}],
         "podAnnotations": scrape(5558, "/metrics"),
         "resources": resources(24, 96),
         "config": {
@@ -373,6 +377,13 @@ fn dex_values(ctx: &PlatformContext<'_>) -> Result<Value> {
             },
             "telemetry": {"http": "0.0.0.0:5558"},
             "oauth2": {"skipApprovalScreen": true},
+            // Une seule connexion pour tous les sites : le cookie de session de dex.<tld> évite de
+            // repasser par la passkey ou le certificat à chaque nouvel hôte.
+            "sessions": {
+                "absoluteLifetime": "24h",
+                "validIfNotUsedFor": "8h",
+                "ssoSharedWithDefault": "all"
+            },
             "connectors": [
                 crate::pocket_id::dex_connector(secrets, ctx.tld)?,
                 crate::device::dex_connector(ctx.paths)?
@@ -1231,6 +1242,17 @@ mod tests {
                 .iter()
                 .find(|c| c["id"] == "oauth2-proxy")
                 .unwrap();
+            let cli_client = dex["config"]["staticClients"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == crate::login::CLI_CLIENT_ID)
+                .unwrap();
+            assert_eq!(cli_client["public"], true);
+            assert!(
+                format!("{}/device/callback", oidc_issuer("oasys"))
+                    .ends_with(cli_client["redirectURIs"][0].as_str().unwrap())
+            );
             let redirects = proxy_client["redirectURIs"].to_string();
             for host in ["auth", "grafana", "prometheus", "loki", "perses"] {
                 assert!(
@@ -1244,6 +1266,15 @@ mod tests {
                 .unwrap();
             assert!(oauth2["extraArgs"].get("cookie-domain").is_none());
             assert!(oauth2["extraArgs"].get("redirect-url").is_none());
+            // Une connexion pour tous les sites, sans écran d'approbation.
+            assert_eq!(oauth2["extraArgs"]["approval-prompt"], "auto");
+            assert_eq!(dex["config"]["sessions"]["ssoSharedWithDefault"], "all");
+            assert!(
+                dex["envVars"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!({"name": "DEX_SESSIONS_ENABLED", "value": "true"}))
+            );
             assert_eq!(dex["config"]["connectors"][0]["id"], "passkey");
             let device = &dex["config"]["connectors"][1];
             assert_eq!(device["type"], "authproxy");
