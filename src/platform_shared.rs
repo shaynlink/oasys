@@ -8,7 +8,7 @@
 use crate::internal_db::{InternalDb, SPACE_PLATFORM_META};
 use crate::kube_client::OasysKubeClient;
 use crate::pki::init_root_ca;
-use crate::platform::{PLATFORM_NAMESPACE, PlatformComponent};
+use crate::platform::{PLATFORM_NAMESPACE, PlatformComponent, UiRoute};
 use crate::render::indent_block;
 use crate::services::random_secret;
 use crate::state::OasysPaths;
@@ -52,6 +52,15 @@ pub const CA_SECRET: &str = "oasys-root-ca";
 
 pub const DEX_HOST: &str = "dex";
 pub const DEX_SERVICE: &str = "dex";
+/// Port https du Service Dex : l'issuer `https://dex.<tld>/dex` se joint tel quel depuis les pods
+/// (réécriture CoreDNS) comme depuis le Mac (gateway).
+pub const DEX_HTTPS_PORT: u16 = 443;
+/// Secret TLS de Dex, émis par la Root CA Oasys pour `dex.<tld>`.
+pub const DEX_TLS_SECRET: &str = "dex-tls";
+/// ConfigMap portant la Root CA Oasys dans le namespace d'un module.
+pub const CA_BUNDLE_CONFIGMAP: &str = "oasys-ca-bundle";
+/// Répertoire où la Root CA est montée ; ajouté aux racines des programmes Go par `SSL_CERT_DIR`.
+pub const CA_BUNDLE_DIR: &str = "/etc/oasys/ca";
 pub const DEX_ADMIN_EMAIL: &str = "admin@oasys.local";
 pub const OAUTH2_PROXY_COOKIE: &str = "_oasys_auth";
 
@@ -91,7 +100,7 @@ impl SharedBackend {
             SharedBackend::Loki => LOKI_URL,
             SharedBackend::Otlp => OTLP_GRPC_ENDPOINT,
             SharedBackend::Oidc => {
-                "http://dex.<tld>/dex (in-cluster: dex.oasys-auth.svc.cluster.local)"
+                "https://dex.<tld>/dex (in-cluster: dex.oasys-auth.svc.cluster.local:443)"
             }
             SharedBackend::Registry => REGISTRY_ENDPOINT,
         }
@@ -205,8 +214,18 @@ pub fn oidc_client(component: PlatformComponent) -> Option<&'static OidcClient> 
 
 /// OIDC issuer advertised by Dex: reachable from the browser through the Oasys host gateway
 /// (`oasys gateway serve` + `pf-setup`) and from pods through the CoreDNS rewrite installed with Dex.
+/// Dex sert lui-même le TLS (Root CA Oasys), si bien que l'URL est identique partout.
 pub fn oidc_issuer(tld: &str) -> String {
-    format!("http://{DEX_HOST}.{tld}/dex")
+    format!("https://{DEX_HOST}.{tld}/dex")
+}
+
+/// Le module joint Dex (ou un autre service Oasys en https) et doit donc faire confiance à la
+/// Root CA Oasys. Argo CD la reçoit dans sa configuration OIDC (`rootCA`).
+pub fn trusts_oasys_ca(component: PlatformComponent) -> bool {
+    matches!(
+        component,
+        PlatformComponent::Dex | PlatformComponent::OAuth2Proxy | PlatformComponent::Headlamp
+    )
 }
 
 pub fn public_url(host: &str, tld: &str) -> String {
@@ -853,14 +872,22 @@ spec:
 }
 
 /// Renders an Ingress discovered by the Oasys host gateway (`oasys gateway serve`) for a module UI.
-pub fn render_ui_ingress(
-    namespace: &str,
-    name: &str,
-    host: &str,
-    tld: &str,
-    service: &str,
-    port: u16,
-) -> String {
+pub fn render_ui_ingress(namespace: &str, name: &str, ui: &UiRoute, tld: &str) -> String {
+    let UiRoute {
+        host,
+        service,
+        port,
+        annotations,
+    } = *ui;
+    let annotations = if annotations.is_empty() {
+        String::new()
+    } else {
+        let lines: String = annotations
+            .iter()
+            .map(|(key, value)| format!("    {key}: \"{value}\"\n"))
+            .collect();
+        format!("  annotations:\n{lines}")
+    };
     format!(
         r#"apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -869,7 +896,7 @@ metadata:
   namespace: {namespace}
   labels:
     oasys.dev/managed: "true"
-spec:
+{annotations}spec:
   rules:
     - host: {host}.{tld}
       http:
@@ -1077,6 +1104,26 @@ mod tests {
     }
 
     #[test]
+    fn ui_ingress_carries_gateway_annotations() {
+        let ui = UiRoute {
+            host: "dex",
+            service: "dex",
+            port: 443,
+            annotations: &[("oasys.dev/backend-protocol", "https")],
+        };
+        let yaml = render_ui_ingress("oasys-auth", "oasys-dex", &ui, "oasys");
+        assert!(yaml.contains("  annotations:\n    oasys.dev/backend-protocol: \"https\"\nspec:"));
+        assert!(yaml.contains("host: dex.oasys") && yaml.contains("number: 443"));
+        let plain = UiRoute {
+            annotations: &[],
+            ..ui
+        };
+        assert!(
+            !render_ui_ingress("oasys-auth", "oasys-dex", &plain, "oasys").contains("annotations")
+        );
+    }
+
+    #[test]
     fn every_backend_provider_is_a_known_component_or_the_stack() {
         assert_eq!(
             SharedBackend::Postgres.provider(),
@@ -1084,6 +1131,6 @@ mod tests {
         );
         assert_eq!(SharedBackend::Oidc.provider(), Some(PlatformComponent::Dex));
         assert!(SharedBackend::Prometheus.provider().is_none());
-        assert_eq!(oidc_issuer("oasys"), "http://dex.oasys/dex");
+        assert_eq!(oidc_issuer("oasys"), "https://dex.oasys/dex");
     }
 }

@@ -1,13 +1,14 @@
 //! Static catalogue of the Oasys platform modules: open-source only, single replica, lightest
 //! upstream variant (native images, no bundled databases/caches), wired to the shared backends.
 
+use crate::gateway::{AUTH_ENDPOINT_ANNOTATION, BACKEND_PROTOCOL_ANNOTATION};
 use crate::platform::{
     HelmChartSpec, InstallProbe, PLATFORM_NAMESPACE, PlatformComponent, PlatformComponentSpec,
     PlatformPort, UiRoute,
 };
 use crate::platform_shared::{
-    AUTH_NAMESPACE, OBSERVABILITY_NAMESPACE, REGISTRY_NAMESPACE, REGISTRY_PORT, REGISTRY_SERVICE,
-    SharedBackend,
+    AUTH_NAMESPACE, DEX_HTTPS_PORT, OBSERVABILITY_NAMESPACE, REGISTRY_NAMESPACE, REGISTRY_PORT,
+    REGISTRY_SERVICE, SharedBackend,
 };
 use clap::ValueEnum;
 
@@ -257,8 +258,8 @@ const ENVOY_GATEWAY_PORTS: &[PlatformPort] = &[PlatformPort {
 }];
 
 const DEX_PORTS: &[PlatformPort] = &[PlatformPort {
-    name: "http",
-    port: 80,
+    name: "https",
+    port: DEX_HTTPS_PORT,
     protocol: "TCP",
 }];
 
@@ -562,6 +563,7 @@ pub fn platform_spec(component: PlatformComponent) -> PlatformComponentSpec {
                 host: "registry",
                 service: REGISTRY_SERVICE,
                 port: REGISTRY_PORT,
+                annotations: &[],
             }),
             probe: Some(InstallProbe {
                 api_version: "apps/v1",
@@ -741,7 +743,7 @@ pub fn platform_spec(component: PlatformComponent) -> PlatformComponentSpec {
             id: "dex",
             display_name: "Dex OIDC",
             profile: PlatformProfile::Auth,
-            description: "Issuer OIDC unique (http://dex.<tld>/dex), clients Argo CD / Headlamp / OAuth2 Proxy, stockage Postgres",
+            description: "Issuer OIDC unique (https://dex.<tld>/dex), clients Argo CD / Headlamp / OAuth2 Proxy, stockage Postgres",
             default_version: "0.26.0",
             instance_namespace: AUTH_NAMESPACE,
             docs_url: "https://dexidp.io",
@@ -761,7 +763,8 @@ pub fn platform_spec(component: PlatformComponent) -> PlatformComponentSpec {
             ui: Some(UiRoute {
                 host: "dex",
                 service: "dex",
-                port: 80,
+                port: DEX_HTTPS_PORT,
+                annotations: &[(BACKEND_PROTOCOL_ANNOTATION, "https")],
             }),
             probe: None,
         },
@@ -794,6 +797,7 @@ pub fn platform_spec(component: PlatformComponent) -> PlatformComponentSpec {
                 host: "auth",
                 service: "oauth2-proxy",
                 port: 80,
+                annotations: &[(AUTH_ENDPOINT_ANNOTATION, "true")],
             }),
             probe: None,
         },
@@ -846,6 +850,7 @@ pub fn platform_spec(component: PlatformComponent) -> PlatformComponentSpec {
                 host: "headlamp",
                 service: "headlamp",
                 port: 80,
+                annotations: &[],
             }),
             probe: None,
         },
@@ -874,6 +879,7 @@ pub fn platform_spec(component: PlatformComponent) -> PlatformComponentSpec {
                 host: "perses",
                 service: "perses",
                 port: 8080,
+                annotations: &[],
             }),
             probe: None,
         },
@@ -926,6 +932,7 @@ pub fn platform_spec(component: PlatformComponent) -> PlatformComponentSpec {
                 host: "opencost",
                 service: "opencost",
                 port: 9090,
+                annotations: &[],
             }),
             probe: None,
         },
@@ -954,6 +961,7 @@ pub fn platform_spec(component: PlatformComponent) -> PlatformComponentSpec {
                 host: "argocd",
                 service: "argocd-server",
                 port: 80,
+                annotations: &[],
             }),
             probe: None,
         },
@@ -1020,6 +1028,7 @@ pub fn platform_spec(component: PlatformComponent) -> PlatformComponentSpec {
                 host: "microcks",
                 service: "microcks",
                 port: 8080,
+                annotations: &[],
             }),
             probe: Some(InstallProbe {
                 api_version: "apps/v1",

@@ -114,6 +114,8 @@ pub struct UiRoute {
     pub host: &'static str,
     pub service: &'static str,
     pub port: u16,
+    /// Annotations lues par le gateway (`oasys.dev/auth`, `oasys.dev/backend-protocol`…).
+    pub annotations: &'static [(&'static str, &'static str)],
 }
 
 /// Object (in the module's instance namespace) whose presence proves the module is installed,
@@ -567,10 +569,8 @@ pub fn render_platform_component(
             yaml: render_ui_ingress(
                 spec.instance_namespace,
                 &format!("oasys-{}", spec.id),
-                ui.host,
+                &ui,
                 &options.tld,
-                ui.service,
-                ui.port,
             ),
             sensitive: false,
             phase: ApplyPhase::AfterChart,

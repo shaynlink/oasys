@@ -146,6 +146,36 @@ pub fn issue_domain_cert(
     })
 }
 
+/// Certificat de `domain` émis par la Root CA : réutilisé tant qu'il couvre encore 30 jours,
+/// réémis sinon. Renvoie `(fullchain, clé)` en PEM.
+pub fn ensure_domain_cert(paths: &OasysPaths, domain: &str) -> Result<(String, String)> {
+    if !paths.root_ca_cert().exists() || !paths.root_ca_key().exists() {
+        init_root_ca(paths, false)?;
+    }
+    let primary = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let dir = paths.domain_cert_dir(&primary);
+    let (fullchain, key) = (dir.join("fullchain.pem"), dir.join("key.pem"));
+    let fresh = fs::read_to_string(&fullchain).ok().is_some_and(|pem| {
+        ::pem::parse(pem).ok().is_some_and(|block| {
+            x509_parser::parse_x509_certificate(block.contents())
+                .ok()
+                .is_some_and(|(_, cert)| {
+                    let not_after = cert.validity().not_after.timestamp();
+                    not_after - OffsetDateTime::now_utc().unix_timestamp() > 30 * 86_400
+                })
+        })
+    });
+    if !fresh || !key.exists() {
+        issue_domain_cert(paths, &primary, &[])?;
+    }
+    Ok((
+        fs::read_to_string(&fullchain)
+            .with_context(|| format!("Lecture {} impossible", fullchain.display()))?,
+        fs::read_to_string(&key)
+            .with_context(|| format!("Lecture {} impossible", key.display()))?,
+    ))
+}
+
 /// Returns parsed status details for the Root CA.
 pub fn ca_status(paths: &OasysPaths) -> Result<CaStatus> {
     let cert_path = paths.root_ca_cert();

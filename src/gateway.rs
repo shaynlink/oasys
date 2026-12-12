@@ -3,7 +3,7 @@ use crate::dns::{DnsStore, serve_dns};
 use crate::gateway_http::{
     AuthMode, ConnInfo, DeviceIdentity, Proxy, Route, RouteTable, SsoEndpoint,
 };
-use crate::pki::{init_root_ca, issue_domain_cert};
+use crate::pki::{ensure_domain_cert, init_root_ca};
 use crate::state::OasysPaths;
 use anyhow::{Context, Result};
 use hyper::service::service_fn;
@@ -91,20 +91,10 @@ impl OasysCertResolver {
             return Some(Arc::clone(found));
         }
 
+        ensure_domain_cert(&self.paths, &clean).ok()?;
         let cert_dir = self.paths.domain_cert_dir(&clean);
-        let fullchain_path = cert_dir.join("fullchain.pem");
-        let key_path = cert_dir.join("key.pem");
-
-        if !fullchain_path.exists() || !key_path.exists() {
-            if !self.paths.root_ca_cert().exists() || !self.paths.root_ca_key().exists() {
-                let _ = init_root_ca(&self.paths, false);
-            }
-            if issue_domain_cert(&self.paths, &clean, &[]).is_err() {
-                return None;
-            }
-        }
-
-        let certified = load_certified_key(&fullchain_path, &key_path).ok()?;
+        let certified =
+            load_certified_key(&cert_dir.join("fullchain.pem"), &cert_dir.join("key.pem")).ok()?;
         let arc = Arc::new(certified);
         if let Ok(mut guard) = self.cache.write() {
             guard.insert(clean, Arc::clone(&arc));

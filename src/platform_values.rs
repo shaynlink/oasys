@@ -1,17 +1,21 @@
 //! Per-module Helm values and Oasys-native manifests, all wired to the shared backends
 //! (`platform_shared`): no module gets its own database, cache, registry, issuer or IdP.
 
+use crate::pki::{ensure_domain_cert, init_root_ca};
 use crate::platform::{PLATFORM_NAMESPACE, PlatformComponent, PlatformContext};
 use crate::platform_shared::{
-    DEX_ADMIN_EMAIL, LOKI_URL, OAUTH2_PROXY_COOKIE, OBSERVABILITY_NAMESPACE, OIDC_CLIENTS,
+    AUTH_NAMESPACE, CA_BUNDLE_CONFIGMAP, CA_BUNDLE_DIR, DEX_ADMIN_EMAIL, DEX_HOST, DEX_HTTPS_PORT,
+    DEX_TLS_SECRET, LOKI_URL, OAUTH2_PROXY_COOKIE, OBSERVABILITY_NAMESPACE, OIDC_CLIENTS,
     OTLP_GRPC_ENDPOINT, POSTGRES_HOST, POSTGRES_PORT, PROMETHEUS_PORT, PROMETHEUS_SERVICE,
     PROMETHEUS_URL, REGISTRY_ENDPOINT, VALKEY_HOST, VALKEY_PORT, oidc_client, oidc_issuer,
     postgres_consumer, postgres_uri, public_url, render_ca_issuer_manifests,
     render_postgres_database, render_postgres_manifests, render_valkey_manifests,
-    render_zot_manifests, valkey_consumer,
+    render_zot_manifests, trusts_oasys_ca, valkey_consumer,
 };
+use crate::render::{indent_block, render_ca_configmap, render_tls_secret};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
+use std::fs;
 
 pub const NATS_IMAGE_TAG: &str = "2.12.12-alpine";
 pub const MICROCKS_IMAGE: &str = "quay.io/microcks/microcks-uber:1.16.0-native";
@@ -38,6 +42,24 @@ fn resources(request_mib: u32, limit_mib: u32) -> Value {
         "requests": {"cpu": "10m", "memory": format!("{request_mib}Mi")},
         "limits": {"memory": format!("{limit_mib}Mi")}
     })
+}
+
+/// Root CA Oasys pour un programme Go : `SSL_CERT_DIR` ajoute le répertoire monté aux racines
+/// système (le bundle par défaut reste chargé). Renvoie (volume, montage, variable).
+fn oasys_ca_trust() -> (Value, Value, Value) {
+    (
+        json!({"name": "oasys-ca", "configMap": {"name": CA_BUNDLE_CONFIGMAP}}),
+        json!({"name": "oasys-ca", "mountPath": CA_BUNDLE_DIR, "readOnly": true}),
+        json!({"name": "SSL_CERT_DIR", "value": format!("/etc/ssl/certs:{CA_BUNDLE_DIR}")}),
+    )
+}
+
+fn root_ca_pem(ctx: &PlatformContext<'_>) -> Result<String> {
+    if !ctx.paths.root_ca_cert().exists() || !ctx.paths.root_ca_key().exists() {
+        init_root_ca(ctx.paths, false)?;
+    }
+    let path = ctx.paths.root_ca_cert();
+    fs::read_to_string(&path).with_context(|| format!("Lecture {} impossible", path.display()))
 }
 
 fn scrape(port: u16, path: &str) -> Value {
@@ -155,6 +177,7 @@ pub fn helm_values(
             let client = oidc_client(component).context("OAuth2 Proxy doit être client OIDC")?;
             let valkey =
                 valkey_consumer(component).context("OAuth2 Proxy doit être client Valkey")?;
+            let (ca_volume, ca_mount, ca_env) = oasys_ca_trust();
             json!({
                 "config": {
                     "clientID": client.id,
@@ -185,6 +208,9 @@ pub fn helm_values(
                     }
                 },
                 "redis": {"enabled": false},
+                "extraVolumes": [ca_volume],
+                "extraVolumeMounts": [ca_mount],
+                "extraEnv": [ca_env],
                 "metrics": {"enabled": true},
                 "podAnnotations": scrape(44180, "/metrics"),
                 "resources": resources(24, 96)
@@ -209,8 +235,12 @@ pub fn helm_values(
         }
         PlatformComponent::Headlamp => {
             let client = oidc_client(component).context("Headlamp doit être client OIDC")?;
+            let (ca_volume, ca_mount, ca_env) = oasys_ca_trust();
             json!({
                 "replicaCount": 1,
+                "volumes": [ca_volume],
+                "volumeMounts": [ca_mount],
+                "env": [ca_env],
                 "config": {
                     "oidc": {
                         "clientID": client.id,
@@ -285,9 +315,20 @@ fn dex_values(ctx: &PlatformContext<'_>) -> Result<Value> {
             }))
         })
         .collect::<Result<Vec<_>>>()?;
+    let (ca_volume, ca_mount, ca_env) = oasys_ca_trust();
     Ok(json!({
         "replicaCount": 1,
-        "service": {"ports": {"http": {"port": 80}}},
+        "https": {"enabled": true},
+        "service": {"ports": {"https": {"port": DEX_HTTPS_PORT}}},
+        "volumes": [
+            {"name": "tls", "secret": {"secretName": DEX_TLS_SECRET}},
+            ca_volume
+        ],
+        "volumeMounts": [
+            {"name": "tls", "mountPath": "/etc/dex-tls", "readOnly": true},
+            ca_mount
+        ],
+        "envVars": [ca_env],
         "podAnnotations": scrape(5558, "/metrics"),
         "resources": resources(24, 96),
         "config": {
@@ -303,7 +344,12 @@ fn dex_values(ctx: &PlatformContext<'_>) -> Result<Value> {
                     "ssl": {"mode": "require"}
                 }
             },
-            "web": {"http": "0.0.0.0:5556"},
+            "web": {
+                "http": "0.0.0.0:5556",
+                "https": "0.0.0.0:5554",
+                "tlsCert": "/etc/dex-tls/tls.crt",
+                "tlsKey": "/etc/dex-tls/tls.key"
+            },
             "telemetry": {"http": "0.0.0.0:5558"},
             "oauth2": {"skipApprovalScreen": true},
             "enablePasswordDB": true,
@@ -324,9 +370,10 @@ fn argocd_values(ctx: &PlatformContext<'_>) -> Result<Value> {
     let valkey =
         valkey_consumer(PlatformComponent::ArgoCd).context("Argo CD doit être client Valkey")?;
     let oidc_config = format!(
-        "name: Oasys\nissuer: {}\nclientID: {}\nclientSecret: $oidc.dex.clientSecret\nrequestedScopes: [\"openid\", \"profile\", \"email\"]\n",
+        "name: Oasys\nissuer: {}\nclientID: {}\nclientSecret: $oidc.dex.clientSecret\nrequestedScopes: [\"openid\", \"profile\", \"email\"]\nrootCA: |\n{}\n",
         oidc_issuer(ctx.tld),
-        client.id
+        client.id,
+        indent_block(root_ca_pem(ctx)?.trim_end(), 2)
     );
     Ok(json!({
         "dex": {"enabled": false},
@@ -376,7 +423,29 @@ pub fn component_manifests(
         });
     }
 
+    if trusts_oasys_ca(component) {
+        docs.push(ManifestDoc {
+            file: "06-oasys-ca.yaml",
+            yaml: render_ca_configmap(
+                crate::platform_catalog::platform_spec(component).instance_namespace,
+                &root_ca_pem(ctx)?,
+            ),
+            sensitive: false,
+            phase: ApplyPhase::BeforeChart,
+        });
+    }
+
     match component {
+        PlatformComponent::Dex => {
+            let (fullchain, key) =
+                ensure_domain_cert(ctx.paths, &format!("{DEX_HOST}.{}", ctx.tld))?;
+            docs.push(ManifestDoc {
+                file: "07-dex-tls.yaml",
+                yaml: render_tls_secret(AUTH_NAMESPACE, DEX_TLS_SECRET, &fullchain, &key),
+                sensitive: true,
+                phase: ApplyPhase::BeforeChart,
+            });
+        }
         PlatformComponent::CertManager => docs.push(ManifestDoc {
             file: "10-ca-issuer.yaml",
             yaml: render_ca_issuer_manifests(ctx.paths)?,
@@ -472,7 +541,6 @@ pub fn component_manifests(
         | PlatformComponent::Falco
         | PlatformComponent::Spire
         | PlatformComponent::InspektorGadget
-        | PlatformComponent::Dex
         | PlatformComponent::OAuth2Proxy
         | PlatformComponent::OpenFga
         | PlatformComponent::Headlamp
@@ -1104,6 +1172,36 @@ mod tests {
     }
 
     #[test]
+    fn dex_serves_tls_and_its_clients_trust_the_oasys_ca() {
+        with_ctx(|ctx| {
+            let dex = helm_values(PlatformComponent::Dex, ctx).unwrap().unwrap();
+            assert_eq!(dex["https"]["enabled"], true);
+            assert_eq!(dex["service"]["ports"]["https"]["port"], 443);
+            assert_eq!(dex["config"]["web"]["tlsCert"], "/etc/dex-tls/tls.crt");
+            let docs = component_manifests(PlatformComponent::Dex, ctx).unwrap();
+            let tls = docs.iter().find(|d| d.file == "07-dex-tls.yaml").unwrap();
+            assert!(tls.sensitive && tls.yaml.contains("name: dex-tls"));
+            assert!(docs.iter().any(|d| d.file == "06-oasys-ca.yaml"));
+
+            for component in [PlatformComponent::OAuth2Proxy, PlatformComponent::Headlamp] {
+                let raw = serde_json::to_string(&helm_values(component, ctx).unwrap()).unwrap();
+                assert!(raw.contains("SSL_CERT_DIR"), "{component:?}");
+                let docs = component_manifests(component, ctx).unwrap();
+                assert!(
+                    docs.iter()
+                        .any(|d| d.yaml.contains("name: oasys-ca-bundle")),
+                    "{component:?}"
+                );
+            }
+            let argocd = helm_values(PlatformComponent::ArgoCd, ctx)
+                .unwrap()
+                .unwrap();
+            let oidc = argocd["configs"]["cm"]["oidc.config"].as_str().unwrap();
+            assert!(oidc.contains("rootCA: |\n  -----BEGIN CERTIFICATE-----"));
+        });
+    }
+
+    #[test]
     fn helm_modules_have_values_and_native_modules_have_manifests() {
         with_ctx(|ctx| {
             for &component in ALL_PLATFORM_COMPONENTS {
@@ -1138,7 +1236,7 @@ mod tests {
             assert_eq!(oauth2["sessionStorage"]["type"], "redis");
             assert_eq!(
                 oauth2["extraArgs"]["oidc-issuer-url"],
-                "http://dex.oasys/dex"
+                "https://dex.oasys/dex"
             );
 
             let openfga = helm_values(PlatformComponent::OpenFga, ctx)
