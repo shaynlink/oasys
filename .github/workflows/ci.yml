@@ -16,6 +16,20 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  arc-smoke:
+    name: ARC runner smoke test
+    # Les forks ne peuvent pas consommer l'infrastructure auto-hébergée de
+    # l'organisation. Ce job ne valide ARC que pour les branches de ce dépôt.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: oasys-ci
+    container: alpine:3.21
+    timeout-minutes: 5
+    steps:
+      - name: Verify the ephemeral ARC runner
+        run: |
+          test -n "$RUNNER_NAME"
+          echo "ARC runner $RUNNER_NAME is ready on $(uname -s)/$(uname -m)"
+
   rust:
     name: Rust (fmt, clippy, tests)
     # oasys-vmd-client et les tests de rootfs supposent macOS (clonefile, sysctl hw.memsize).
