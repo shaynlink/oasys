@@ -173,14 +173,13 @@ fn release_id(commit: &str, identity: Option<&str>) -> String {
     }
 }
 
-/// Identité donnée (alors mémorisée), sinon celle mémorisée par une mise à jour précédente.
+/// Identité donnée, sinon celle mémorisée par une mise à jour précédente.
 fn codesign_identity(layout: &Layout, requested: Option<&str>) -> Result<Option<String>> {
     if let Some(identity) = requested {
         let identity = identity.trim();
         if identity.is_empty() {
             bail!("--codesign-identity vide");
         }
-        std::fs::write(&layout.codesign_identity, identity)?;
         return Ok(Some(identity.to_string()));
     }
     match std::fs::read_to_string(&layout.codesign_identity) {
@@ -188,6 +187,22 @@ fn codesign_identity(layout: &Layout, requested: Option<&str>) -> Result<Option<
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// L'identité existe dans le trousseau (certificat et clé de signature de code). Un certificat
+/// auto-signé non approuvé convient : seule la stabilité de l'identité compte.
+fn check_signing_identity(identity: &str) -> Result<()> {
+    let listing = capture(Command::new("security").args(["find-identity", "-p", "codesigning"]))?
+        .unwrap_or_default();
+    if !listing.contains(&format!("\"{identity}\"")) {
+        bail!(
+            "identité de signature « {identity} » introuvable dans le trousseau : la créer \
+             (Trousseau d'accès → Assistant de certification → Créer un certificat…, type \
+             « Signature de code », voir RUNBOOK) ou supprimer ~/.oasys/codesign-identity pour \
+             revenir à la signature ad hoc"
+        );
+    }
+    Ok(())
 }
 
 fn release_complete(bin: &Path) -> bool {
@@ -471,6 +486,10 @@ pub fn upgrade(paths: &OasysPaths, options: &UpgradeOptions) -> Result<()> {
     std::fs::create_dir_all(&layout.releases)?;
     let commit = checkout_source(&layout, options)?;
     let identity = codesign_identity(&layout, options.codesign_identity.as_deref())?;
+    if let Some(identity) = &identity {
+        check_signing_identity(identity)?;
+        std::fs::write(&layout.codesign_identity, identity)?;
+    }
     let id = release_id(&commit, identity.as_deref());
     println!("version cible : {id} ({})", options.reference);
     build_release(&layout, &id, identity.as_deref())?;
@@ -524,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn signing_identity_is_remembered_and_part_of_the_release_id() {
+    fn signing_identity_is_read_back_and_part_of_the_release_id() {
         let root = tempfile::tempdir().unwrap();
         let paths = OasysPaths {
             root: root.path().to_path_buf(),
@@ -534,11 +553,14 @@ mod tests {
         assert_eq!(release_id("0123456789abcdef", None), "0123456789ab");
         let identity = codesign_identity(&layout, Some(" oasys local ")).unwrap();
         assert_eq!(identity.as_deref(), Some("oasys local"));
+        assert_eq!(codesign_identity(&layout, None).unwrap(), None);
+        std::fs::write(&layout.codesign_identity, "oasys local\n").unwrap();
         assert_eq!(
             codesign_identity(&layout, None).unwrap().as_deref(),
             Some("oasys local")
         );
         let signed = release_id("0123456789abcdef", identity.as_deref());
+        assert!(check_signing_identity("oasys identité inexistante").is_err());
         assert!(signed.starts_with("0123456789ab-") && signed.len() == 21);
         assert_ne!(signed, release_id("0123456789abcdef", Some("autre")));
         assert!(codesign_identity(&layout, Some("  ")).is_err());
