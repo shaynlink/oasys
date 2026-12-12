@@ -8,6 +8,7 @@ use crate::services::random_secret;
 use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -322,12 +323,18 @@ pub fn render_grafana_manifests(
 
     // 2. Hardened Grafana config + admin secret + Oasys datasources
     let cfg_path = out_dir.join("02-config.yaml");
-    write_secret_file(&cfg_path, &render_grafana_config_yaml(spec, &fqdn, &admin))?;
+    let config = render_grafana_config_yaml(spec, &fqdn, &admin);
+    write_secret_file(&cfg_path, &config)?;
+    // grafana.ini est monté en subPath, jamais rafraîchi : l'empreinte relance le pod.
+    let config_checksum = hex::encode(Sha256::digest(config.as_bytes()));
     files.push(cfg_path);
 
     // 3. Deployment (non-root UID 472, local image) + Service + Ingress
     let dep_path = out_dir.join("03-grafana.yaml");
-    write_file_ensuring_parent(&dep_path, &render_grafana_workload_yaml(spec, &fqdn))?;
+    write_file_ensuring_parent(
+        &dep_path,
+        &render_grafana_workload_yaml(spec, &fqdn, &config_checksum),
+    )?;
     files.push(dep_path);
 
     // 4. CoreDNS rewrite rule
@@ -712,7 +719,11 @@ data:
     )
 }
 
-fn render_grafana_workload_yaml(spec: &GrafanaDeploySpec, fqdn: &str) -> String {
+fn render_grafana_workload_yaml(
+    spec: &GrafanaDeploySpec,
+    fqdn: &str,
+    config_checksum: &str,
+) -> String {
     let (ca_env, ca_mount, ca_vol, ingress_tls) = if spec.tls {
         (
             "            - name: SSL_CERT_FILE\n              value: /etc/oasys/ca/oasys-root-ca.crt\n",
@@ -744,6 +755,8 @@ spec:
     metadata:
       labels:
         app: oasys-grafana
+      annotations:
+        checksum/config: "{config_checksum}"
     spec:
       securityContext:
         runAsNonRoot: true

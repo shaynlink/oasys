@@ -12,6 +12,7 @@ use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1349,6 +1350,9 @@ storage:
   backend: filesystem
   filesystem:
     dir: /data
+# Défaut relatif (./data-compactor) : hors du volume de données, non inscriptible.
+compactor:
+  data_dir: /data/compactor
 "#
             .into(),
         }],
@@ -1454,29 +1458,38 @@ loki.source.kubernetes_events "cluster_events" {{
   forward_to = [loki.write.default.receiver]
 }}
 
-prometheus.scrape "kube_state_metrics" {{
-  targets = [
-    {{ "__address__" = "oasys-kube-state-metrics.oasys-observability.svc.cluster.local:8080" }},
-  ]
-  forward_to = [prometheus.remote_write.mimir.receiver]
-}}
+// Métriques : scrapées par Prometheus (kube-state-metrics, pods `prometheus.io/scrape`), qui les
+// envoie à Mimir. Alloy ne les scrape pas une seconde fois (séries en double dans Mimir).
 
-discovery.relabel "scrape_pods" {{
+// Profils des seuls pods annotés `profiles.grafana.com/cpu.scrape`, sur le port annoncé.
+discovery.relabel "profile_pods" {{
   targets = discovery.kubernetes.pods.targets
   rule {{
-    source_labels = ["__meta_kubernetes_pod_annotation_prometheus_io_scrape"]
+    source_labels = ["__meta_kubernetes_pod_annotation_profiles_grafana_com_cpu_scrape"]
     regex         = "true"
     action        = "keep"
   }}
-}}
-
-prometheus.scrape "k8s_pods" {{
-  targets    = discovery.relabel.scrape_pods.output
-  forward_to = [prometheus.remote_write.mimir.receiver]
+  rule {{
+    source_labels = ["__meta_kubernetes_pod_container_port_number"]
+    target_label  = "__meta_kubernetes_pod_annotation_profiles_grafana_com_cpu_port"
+    action        = "keepequal"
+  }}
+  rule {{
+    source_labels = ["__meta_kubernetes_namespace"]
+    target_label  = "namespace"
+  }}
+  rule {{
+    source_labels = ["__meta_kubernetes_pod_name"]
+    target_label  = "pod"
+  }}
+  rule {{
+    source_labels = ["__meta_kubernetes_pod_label_app"]
+    target_label  = "service_name"
+  }}
 }}
 
 pyroscope.scrape "k8s_pods" {{
-  targets    = discovery.kubernetes.pods.targets
+  targets    = discovery.relabel.profile_pods.output
   forward_to = [pyroscope.write.default.receiver]
 }}
 
@@ -1660,6 +1673,22 @@ fn render_configmap_yaml(name: &str, entries: &[ConfigEntry]) -> String {
     )
 }
 
+/// Port pprof des composants Go profilés par Alloy (`pyroscope.scrape`), annoncé par
+/// annotations de pod : Alloy ne profile que ces pods, sur ce port, au lieu de demander
+/// `/debug/pprof` en HTTP à tous les ports de tous les pods (webhooks HTTPS, Postgres, Perses…).
+/// Pyroscope n'en est pas : il se profile lui-même, et un second profil CPU échoue
+/// (« cpu profiling already in use »).
+fn profile_port(id: &str) -> Option<u16> {
+    match id {
+        "mimir" => Some(8080),
+        "loki" => Some(3100),
+        "tempo" => Some(3200),
+        "alloy" => Some(12345),
+        "prometheus" => Some(9090),
+        _ => None,
+    }
+}
+
 /// Mémoire du conteneur d'un composant (requests = limits). Sous oasys cri elle dimensionne la
 /// pod-VM : sans elle, le conteneur reçoit la valeur par défaut (128 Mio), trop peu pour ces
 /// serveurs Go ; le noyau invité évince alors en boucle les pages de l'exécutable.
@@ -1713,6 +1742,32 @@ fn render_component_workload(
         "          env:\n            - name: K6_PROMETHEUS_RW_SERVER_URL\n              value: http://oasys-prometheus.oasys-observability.svc.cluster.local:9090/api/v1/write\n            - name: K6_WEB_DASHBOARD\n              value: \"true\"\n"
     } else {
         ""
+    };
+
+    let mut annotations = Vec::new();
+    if !config_entries.is_empty() {
+        // Configuration montée en subPath : jamais rafraîchie dans un pod vivant. Son empreinte
+        // dans le gabarit fait redémarrer le pod à chaque changement (`stack apply`).
+        let mut hasher = Sha256::new();
+        for e in config_entries {
+            hasher.update(e.key.as_bytes());
+            hasher.update([0]);
+            hasher.update(e.body.as_bytes());
+            hasher.update([0]);
+        }
+        annotations.push(format!(
+            "        checksum/config: \"{}\"",
+            hex::encode(hasher.finalize())
+        ));
+    }
+    if let Some(port) = profile_port(spec.id) {
+        annotations.push("        profiles.grafana.com/cpu.scrape: \"true\"".into());
+        annotations.push(format!("        profiles.grafana.com/cpu.port: \"{port}\""));
+    }
+    let annotations_yaml = if annotations.is_empty() {
+        String::new()
+    } else {
+        format!("      annotations:\n{}\n", annotations.join("\n"))
     };
 
     let memory = component_memory(spec.id);
@@ -1810,11 +1865,11 @@ fn render_component_workload(
     }
     match spec.workload_kind {
         WorkloadKind::Deployment => docs.push(format!(
-            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {svc}\n  namespace: {GRAFANA_NAMESPACE}\n  labels:\n    app: {svc}\n    oasys.dev/managed: \"true\"\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: {svc}\n  template:\n    metadata:\n      labels:\n        app: {svc}\n{pod_spec}",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {svc}\n  namespace: {GRAFANA_NAMESPACE}\n  labels:\n    app: {svc}\n    oasys.dev/managed: \"true\"\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: {svc}\n  template:\n    metadata:\n      labels:\n        app: {svc}\n{annotations_yaml}{pod_spec}",
             svc = spec.service_name
         )),
         WorkloadKind::DaemonSet => docs.push(format!(
-            "apiVersion: apps/v1\nkind: DaemonSet\nmetadata:\n  name: {svc}\n  namespace: {GRAFANA_NAMESPACE}\n  labels:\n    app: {svc}\n    oasys.dev/managed: \"true\"\nspec:\n  selector:\n    matchLabels:\n      app: {svc}\n  template:\n    metadata:\n      labels:\n        app: {svc}\n{pod_spec}",
+            "apiVersion: apps/v1\nkind: DaemonSet\nmetadata:\n  name: {svc}\n  namespace: {GRAFANA_NAMESPACE}\n  labels:\n    app: {svc}\n    oasys.dev/managed: \"true\"\nspec:\n  selector:\n    matchLabels:\n      app: {svc}\n  template:\n    metadata:\n      labels:\n        app: {svc}\n{annotations_yaml}{pod_spec}",
             svc = spec.service_name
         )),
         WorkloadKind::Job => docs.push(format!(
@@ -2031,6 +2086,21 @@ mod tests {
                             )
                         });
                         assert!(val.is_mapping());
+                    }
+                    let id = component_spec(component).id;
+                    if let Some(port) = profile_port(id)
+                        && raw.contains("kind: Deployment")
+                    {
+                        assert!(
+                            raw.contains(&format!("profiles.grafana.com/cpu.port: \"{port}\""))
+                        );
+                    }
+                    if raw.contains("kind: Deployment") && raw.contains("subPath:") {
+                        assert!(raw.contains("checksum/config: \""), "{id}");
+                    }
+                    if raw.contains("config.alloy: |") {
+                        assert!(raw.contains("targets    = discovery.relabel.profile_pods.output"));
+                        assert!(!raw.contains("prometheus.scrape"), "Prometheus scrape déjà");
                     }
                     if raw.contains("kind: Deployment") || raw.contains("kind: DaemonSet") {
                         let memory = component_memory(component_spec(component).id);
