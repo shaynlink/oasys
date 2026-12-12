@@ -765,18 +765,25 @@ spec:
           env:
             - name: GF_PATHS_CONFIG
               value: /etc/grafana/grafana.ini
-{ca_env}          readinessProbe:
+{ca_env}          # Le premier démarrage migre la base SQLite (plusieurs minutes sur une machine chargée) :
+          # la liveness n'agit qu'après la startupProbe, sinon elle tue Grafana en pleine migration.
+          startupProbe:
             httpGet:
               path: /api/health
               port: 3000
-            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
             periodSeconds: 10
           livenessProbe:
             httpGet:
               path: /api/health
               port: 3000
-            initialDelaySeconds: 15
             periodSeconds: 20
+            timeoutSeconds: 5
           volumeMounts:
             - name: grafana-config
               mountPath: /etc/grafana/grafana.ini
@@ -933,6 +940,7 @@ mod tests {
         let dep_yaml = fs::read_to_string(out_dir.join("03-grafana.yaml")).unwrap();
         assert!(dep_yaml.contains("imagePullPolicy: IfNotPresent"));
         assert!(dep_yaml.contains("runAsUser: 472"));
+        assert!(dep_yaml.contains("startupProbe:") && dep_yaml.contains("failureThreshold: 60"));
         assert!(dep_yaml.contains("grafana.oasys"));
 
         let cfg_yaml = fs::read_to_string(out_dir.join("02-config.yaml")).unwrap();
