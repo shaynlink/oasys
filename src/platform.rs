@@ -7,7 +7,8 @@ use crate::kube_client::OasysKubeClient;
 use crate::platform_catalog::{ALL_PLATFORM_COMPONENTS, PlatformProfile, platform_spec};
 use crate::platform_shared::{
     AUTH_NAMESPACE, DEX_HOST, DEX_SERVICE, OBSERVABILITY_NAMESPACE, PlatformSecrets, SharedBackend,
-    ensure_coredns_rewrite, ensure_platform_secrets, render_ui_ingress,
+    ensure_coredns_rewrite, ensure_platform_secrets, postgres_consumer, render_ui_ingress,
+    valkey_consumer,
 };
 use crate::platform_values::{ApplyPhase, ManifestDoc, component_manifests, helm_values};
 use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
@@ -61,6 +62,8 @@ pub enum PlatformComponent {
     Spire,
     #[value(name = "inspektor-gadget", alias = "gadget")]
     InspektorGadget,
+    #[value(name = "pocket-id", alias = "passkeys")]
+    PocketId,
     #[value(name = "dex")]
     Dex,
     #[value(name = "oauth2-proxy")]
@@ -886,12 +889,24 @@ pub fn install_platform(
         Some(client) => {
             let mut fresh = Vec::new();
             for component in &plan {
-                let installed = is_installed(client, *component)?;
-                let explicit = requested.contains(component) && options.upgrade_requested;
-                if !installed {
+                if !is_installed(client, *component)? {
                     fresh.push(*component);
                 }
-                if explicit || !installed {
+            }
+            // Un nouveau consommateur fait réappliquer le backend partagé qui déclare son rôle
+            // Postgres ou son utilisateur Valkey.
+            let refreshed: Vec<PlatformComponent> = fresh
+                .iter()
+                .flat_map(|c| {
+                    let postgres = postgres_consumer(*c).map(|_| PlatformComponent::Postgres);
+                    let valkey = valkey_consumer(*c).map(|_| PlatformComponent::Valkey);
+                    postgres.into_iter().chain(valkey)
+                })
+                .collect();
+            for component in &plan {
+                let installed = !fresh.contains(component);
+                let explicit = requested.contains(component) && options.upgrade_requested;
+                if explicit || !installed || refreshed.contains(component) {
                     to_install.push(*component);
                 } else {
                     println!(
@@ -982,9 +997,18 @@ fn install_component(
         apply(file)?;
     }
 
-    if component == PlatformComponent::Dex {
-        let public = format!("{DEX_HOST}.{}", options.tld);
-        let internal = format!("{DEX_SERVICE}.{AUTH_NAMESPACE}.svc.cluster.local");
+    // Issuers servis en TLS par le module : même URL depuis le Mac (gateway) et les pods.
+    let issuer_service = match component {
+        PlatformComponent::Dex => Some((DEX_HOST, DEX_SERVICE)),
+        PlatformComponent::PocketId => Some((
+            crate::pocket_id::POCKET_ID_HOST,
+            crate::pocket_id::POCKET_ID_SERVICE,
+        )),
+        _ => None,
+    };
+    if let Some((host, service)) = issuer_service {
+        let public = format!("{host}.{}", options.tld);
+        let internal = format!("{service}.{AUTH_NAMESPACE}.svc.cluster.local");
         match client {
             Some(client) => {
                 if ensure_coredns_rewrite(client, &public, &internal)? {
@@ -992,6 +1016,22 @@ fn install_component(
                 }
             }
             None => println!("  coredns rewrite name exact {public} {internal} answer auto"),
+        }
+    }
+    if component == PlatformComponent::PocketId {
+        match client {
+            Some(client) if !dry_run => {
+                let secrets = ensure_platform_secrets(paths)?;
+                crate::pocket_id::ensure_dex_client(client, &secrets, &options.tld)?;
+                println!(
+                    "    Pocket ID : ouvre {} pour créer ton compte puis enregistrer ta passkey",
+                    crate::pocket_id::issuer(&options.tld)
+                );
+            }
+            _ => println!(
+                "  # Pocket ID : client OIDC « {} » à inscrire (API /api/admin/clients)",
+                crate::pocket_id::DEX_CLIENT_ID
+            ),
         }
     }
 

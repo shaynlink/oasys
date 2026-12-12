@@ -137,6 +137,10 @@ pub const POSTGRES_CONSUMERS: &[PostgresConsumer] = &[
         name: "openfga",
     },
     PostgresConsumer {
+        component: PlatformComponent::PocketId,
+        name: crate::pocket_id::POCKET_ID_DATABASE,
+    },
+    PostgresConsumer {
         component: PlatformComponent::Spire,
         name: "spire",
     },
@@ -247,6 +251,12 @@ pub struct PlatformSecrets {
     pub dex_admin_password: String,
     pub dex_admin_hash: String,
     pub oauth2_cookie_secret: String,
+    /// Clé de chiffrement des clés de signature et secrets stockés par Pocket ID.
+    #[serde(default)]
+    pub pocket_id_encryption_key: String,
+    /// Clé d'API administrateur de Pocket ID (`STATIC_API_KEY`), pour y inscrire Dex.
+    #[serde(default)]
+    pub pocket_id_api_key: String,
 }
 
 impl PlatformSecrets {
@@ -357,6 +367,25 @@ pub fn ensure_platform_secrets(paths: &OasysPaths) -> Result<PlatformSecrets> {
         secrets.dex_admin_hash = bcrypt::hash(&secrets.dex_admin_password, bcrypt::DEFAULT_COST)
             .context("Hachage bcrypt du mot de passe admin Dex impossible")?;
         changed = true;
+    }
+    if !secrets
+        .oidc_clients
+        .contains_key(crate::pocket_id::DEX_CLIENT_SECRET_KEY)
+    {
+        secrets.oidc_clients.insert(
+            crate::pocket_id::DEX_CLIENT_SECRET_KEY.to_string(),
+            random_secret(32),
+        );
+        changed = true;
+    }
+    for key in [
+        &mut secrets.pocket_id_encryption_key,
+        &mut secrets.pocket_id_api_key,
+    ] {
+        if key.is_empty() {
+            *key = random_secret(32);
+            changed = true;
+        }
     }
     if secrets.oauth2_cookie_secret.len() != 32 {
         secrets.oauth2_cookie_secret = random_secret(32);

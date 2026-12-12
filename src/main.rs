@@ -19,6 +19,7 @@ mod platform;
 mod platform_catalog;
 mod platform_shared;
 mod platform_values;
+mod pocket_id;
 mod render;
 mod service;
 mod services;

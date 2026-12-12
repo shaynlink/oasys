@@ -10,6 +10,9 @@ use crate::platform_shared::{
     AUTH_NAMESPACE, DEX_HTTPS_PORT, OBSERVABILITY_NAMESPACE, REGISTRY_NAMESPACE, REGISTRY_PORT,
     REGISTRY_SERVICE, SharedBackend,
 };
+use crate::pocket_id::{
+    POCKET_ID_HOST, POCKET_ID_HTTPS_PORT, POCKET_ID_SERVICE, POCKET_ID_VERSION,
+};
 use clap::ValueEnum;
 
 /// Curated profiles so a 12 GiB Apple Silicon VM only runs the subsystems it needs.
@@ -90,6 +93,7 @@ pub const ALL_PLATFORM_COMPONENTS: &[PlatformComponent] = &[
     PlatformComponent::Falco,
     PlatformComponent::Spire,
     PlatformComponent::InspektorGadget,
+    PlatformComponent::PocketId,
     PlatformComponent::Dex,
     PlatformComponent::OAuth2Proxy,
     PlatformComponent::OpenFga,
@@ -254,6 +258,12 @@ const ZOT_PORTS: &[PlatformPort] = &[PlatformPort {
 const ENVOY_GATEWAY_PORTS: &[PlatformPort] = &[PlatformPort {
     name: "http",
     port: 80,
+    protocol: "TCP",
+}];
+
+const POCKET_ID_PORTS: &[PlatformPort] = &[PlatformPort {
+    name: "https",
+    port: POCKET_ID_HTTPS_PORT,
     protocol: "TCP",
 }];
 
@@ -739,11 +749,37 @@ pub fn platform_spec(component: PlatformComponent) -> PlatformComponentSpec {
             ui: None,
             probe: None,
         },
+        PlatformComponent::PocketId => PlatformComponentSpec {
+            id: "pocket-id",
+            display_name: "Pocket ID (passkeys)",
+            profile: PlatformProfile::Auth,
+            description: "Connexion par passkey (Touch ID, clé de sécurité) sur https://id.<tld>, en amont de Dex, stockage Postgres",
+            default_version: POCKET_ID_VERSION,
+            instance_namespace: AUTH_NAMESPACE,
+            docs_url: "https://pocket-id.org",
+            ports: POCKET_ID_PORTS,
+            helm: None,
+            manifest_urls: &[],
+            depends_on: &[],
+            backends: &[SharedBackend::Postgres],
+            memory_mib: 64,
+            ui: Some(UiRoute {
+                host: POCKET_ID_HOST,
+                service: POCKET_ID_SERVICE,
+                port: POCKET_ID_HTTPS_PORT,
+                annotations: &[(BACKEND_PROTOCOL_ANNOTATION, "https")],
+            }),
+            probe: Some(InstallProbe {
+                api_version: "apps/v1",
+                kind: "Deployment",
+                name: POCKET_ID_SERVICE,
+            }),
+        },
         PlatformComponent::Dex => PlatformComponentSpec {
             id: "dex",
             display_name: "Dex OIDC",
             profile: PlatformProfile::Auth,
-            description: "Issuer OIDC unique (https://dex.<tld>/dex), clients Argo CD / Headlamp / OAuth2 Proxy, stockage Postgres",
+            description: "Issuer OIDC unique (https://dex.<tld>/dex) : passkeys (Pocket ID), clients Argo CD / Headlamp / OAuth2 Proxy, stockage Postgres",
             default_version: "0.26.0",
             instance_namespace: AUTH_NAMESPACE,
             docs_url: "https://dexidp.io",
@@ -757,7 +793,7 @@ pub fn platform_spec(component: PlatformComponent) -> PlatformComponentSpec {
                 version: "0.26.0",
             }),
             manifest_urls: &[],
-            depends_on: &[],
+            depends_on: &[PlatformComponent::PocketId],
             backends: &[SharedBackend::Postgres, SharedBackend::Prometheus],
             memory_mib: 32,
             ui: Some(UiRoute {

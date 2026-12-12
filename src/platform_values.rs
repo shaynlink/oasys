@@ -292,6 +292,7 @@ pub fn helm_values(
             "flags": {"logLevel": "info", "logFormat": "json"}
         }),
         PlatformComponent::Valkey
+        | PlatformComponent::PocketId
         | PlatformComponent::Nats
         | PlatformComponent::Zot
         | PlatformComponent::Shipwright
@@ -352,6 +353,8 @@ fn dex_values(ctx: &PlatformContext<'_>) -> Result<Value> {
             },
             "telemetry": {"http": "0.0.0.0:5558"},
             "oauth2": {"skipApprovalScreen": true},
+            "connectors": [crate::pocket_id::dex_connector(secrets, ctx.tld)?],
+            // Compte admin de secours (mot de passe), à côté des passkeys.
             "enablePasswordDB": true,
             "staticPasswords": [{
                 "email": DEX_ADMIN_EMAIL,
@@ -446,6 +449,12 @@ pub fn component_manifests(
                 phase: ApplyPhase::BeforeChart,
             });
         }
+        PlatformComponent::PocketId => docs.push(ManifestDoc {
+            file: "10-pocket-id.yaml",
+            yaml: crate::pocket_id::render_manifests(ctx)?,
+            sensitive: true,
+            phase: ApplyPhase::BeforeChart,
+        }),
         PlatformComponent::CertManager => docs.push(ManifestDoc {
             file: "10-ca-issuer.yaml",
             yaml: render_ca_issuer_manifests(ctx.paths)?,
@@ -1193,6 +1202,26 @@ mod tests {
                     "{component:?}"
                 );
             }
+            assert_eq!(dex["config"]["connectors"][0]["id"], "passkey");
+            assert_eq!(
+                platform_spec(PlatformComponent::Dex).depends_on,
+                &[PlatformComponent::PocketId]
+            );
+            let pocket = component_manifests(PlatformComponent::PocketId, ctx).unwrap();
+            let yaml = &pocket
+                .iter()
+                .find(|d| d.file == "10-pocket-id.yaml")
+                .unwrap()
+                .yaml;
+            assert!(yaml.contains("scheme: HTTPS") && yaml.contains("TLS_CERT_FILE"));
+            assert!(yaml.contains("value: \"https://id.oasys\""));
+            assert!(yaml.contains("DB_CONNECTION_STRING: postgres://pocketid:"));
+            assert!(
+                pocket
+                    .iter()
+                    .any(|d| d.yaml.contains("name: oasys-db-pocketid"))
+            );
+
             let argocd = helm_values(PlatformComponent::ArgoCd, ctx)
                 .unwrap()
                 .unwrap();

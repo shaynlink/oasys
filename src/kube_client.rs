@@ -422,6 +422,37 @@ impl OasysKubeClient {
         Ok(())
     }
 
+    /// Requête HTTP vers un Service par le proxy de l'apiserver
+    /// (`/api/v1/namespaces/<ns>/services/<scheme>:<nom>:<port>/proxy<path>`) : pas de
+    /// port-forward, et l'apiserver joint le pod même quand le Mac ne voit pas le réseau des pods.
+    /// Renvoie le code HTTP et le corps, sans traiter un code d'erreur comme un échec.
+    pub fn service_proxy(
+        &self,
+        namespace: &str,
+        service: &str,
+        request: http::Request<Vec<u8>>,
+    ) -> Result<(http::StatusCode, String)> {
+        let (mut parts, body) = request.into_parts();
+        let path = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
+        parts.uri = format!("/api/v1/namespaces/{namespace}/services/{service}/proxy{path}")
+            .parse()
+            .context("URI du proxy de service invalide")?;
+        let request = http::Request::from_parts(parts, kube::client::Body::from(body));
+        self.rt.block_on(async {
+            let response = self
+                .client
+                .send(request)
+                .await
+                .with_context(|| format!("Proxy vers {namespace}/{service} impossible"))?;
+            let status = response.status();
+            let bytes = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .context("Lecture de la réponse du proxy impossible")?
+                .to_bytes();
+            Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+        })
+    }
+
     /// Checks whether a Helm release is deployed (Helm stores releases as labelled Secrets).
     pub fn helm_release_deployed(&self, namespace: &str, release: &str) -> Result<bool> {
         let api: Api<Secret> = Api::namespaced(self.client.clone(), namespace);
