@@ -1,6 +1,14 @@
 # oasys-cri — Kubernetes dont chaque pod est une micro-VM Apple
 
 > Design + blueprint d'exécution PR par PR.
+>
+> **Statut.** Ce document est le plan de réalisation historique du runtime.
+> L'implémentation initiale a été intégrée dans `main`; les procédures
+> d'installation et d'exploitation à jour sont dans le
+> [runbook](RUNBOOK.md), et les décisions effectivement retenues dans
+> [DECISIONS.md]. Les sections de PR restent utiles pour retracer le périmètre
+> et les critères d'acceptation, mais ne constituent pas une liste de travail
+> à reprendre dans l'ordre.
 > Ce document est écrit pour être suivi **par des petits modèles LLM** : chaque PR est
 > autonome, bornée en taille, avec fichiers exacts, étapes ordonnées et critères
 > d'acceptation vérifiables par commande.
