@@ -148,6 +148,13 @@ fn text(status: StatusCode, body: String) -> Response<Body> {
     resp
 }
 
+fn sso_unavailable() -> Response<Body> {
+    text(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Oasys Gateway : SSO indisponible (oauth2-proxy n'est pas déployé ou démarre).\n".into(),
+    )
+}
+
 fn redirect(status: StatusCode, location: &str) -> Response<Body> {
     let mut resp = Response::new(empty());
     *resp.status_mut() = status;
@@ -329,6 +336,13 @@ impl Proxy {
         self.routes.read().ok()?.get(host).cloned()
     }
 
+    /// Hôte et route d'oauth2-proxy (`oasys.dev/auth-endpoint`), s'il est joignable.
+    fn sso_route(&self) -> Option<(String, Route)> {
+        let host = self.sso.read().ok()?.clone()?;
+        let route = self.route(&host)?;
+        Some((host, route))
+    }
+
     /// Hôte demandant un certificat d'appareil (SNI) : seules les routes qui le consomment, pour
     /// que les navigateurs ne proposent pas de certificat ailleurs.
     pub fn wants_device_identity(&self, host: &str) -> bool {
@@ -373,6 +387,14 @@ impl Proxy {
         let mut req = req;
         strip_identity(req.headers_mut());
 
+        // Session oauth2-proxy propre à chaque hôte : un cookie sur `.<tld>` est refusé par les
+        // navigateurs (TLD non public), donc `/oauth2/*` est servi sur l'hôte protégé lui-même.
+        if route.auth == AuthMode::Sso && req.uri().path().starts_with("/oauth2/") {
+            return match self.sso_route() {
+                Some((_, sso_route)) => self.forward(req, &host, &sso_route, conn.peer).await,
+                None => sso_unavailable(),
+            };
+        }
         let mut set_cookies = Vec::new();
         if route.auth == AuthMode::Sso {
             match self.forward_auth(&req, &host, port).await {
@@ -422,26 +444,15 @@ impl Proxy {
         host: &str,
         port: Option<u16>,
     ) -> SsoDecision {
-        let endpoint = self.sso.read().ok().and_then(|s| s.clone());
-        let Some((sso_host, sso_route)) =
-            endpoint.and_then(|h| self.route(&h).map(|route| (h, route)))
-        else {
+        let Some((sso_host, sso_route)) = self.sso_route() else {
             // Fermé par défaut : une application protégée n'est jamais servie sans SSO.
-            return SsoDecision::Deny(text(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Oasys Gateway : SSO indisponible (oauth2-proxy n'est pas déployé ou démarre).\n"
-                    .into(),
-            ));
+            return SsoDecision::Deny(sso_unavailable());
         };
-        let original = format!(
-            "https://{host}{}{}",
-            public_port_suffix(port),
-            path_and_query(req.uri())
-        );
+        // L'hôte d'origine : le cookie de session est propre à cet hôte.
         let mut check = Request::builder()
             .method(Method::GET)
             .uri(format!("http://{}/oauth2/auth", sso_route.addr))
-            .header(header::HOST, sso_host.as_str())
+            .header(header::HOST, host)
             .header("x-forwarded-proto", "https")
             .header("x-forwarded-host", host)
             .header("x-forwarded-uri", path_and_query(req.uri()));
@@ -456,7 +467,7 @@ impl Proxy {
                 "Oasys Gateway : requête invalide.\n".into(),
             ));
         };
-        let resp = match self.send(check, &sso_route, &sso_host).await {
+        let resp = match self.send(check, &sso_route, host).await {
             Ok(resp) => resp,
             Err(_) => {
                 return SsoDecision::Deny(text(
@@ -486,9 +497,9 @@ impl Proxy {
             },
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN if is_navigation(req) => {
                 let start = format!(
-                    "https://{sso_host}{}/oauth2/start?rd={}",
+                    "https://{host}{}/oauth2/start?rd={}",
                     public_port_suffix(port),
-                    url_encode(&original)
+                    url_encode(path_and_query(req.uri()))
                 );
                 let mut deny = redirect(StatusCode::FOUND, &start);
                 for cookie in set_cookies {

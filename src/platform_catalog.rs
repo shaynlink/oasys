@@ -2,7 +2,8 @@
 //! upstream variant (native images, no bundled databases/caches), wired to the shared backends.
 
 use crate::gateway::{
-    AUTH_ENDPOINT_ANNOTATION, BACKEND_PROTOCOL_ANNOTATION, DEVICE_IDENTITY_ANNOTATION,
+    AUTH_ANNOTATION, AUTH_ENDPOINT_ANNOTATION, BACKEND_PROTOCOL_ANNOTATION,
+    DEVICE_IDENTITY_ANNOTATION,
 };
 use crate::platform::{
     HelmChartSpec, InstallProbe, PLATFORM_NAMESPACE, PlatformComponent, PlatformComponentSpec,
@@ -913,14 +914,14 @@ pub fn platform_spec(component: PlatformComponent) -> PlatformComponentSpec {
                 version: "0.24.1",
             }),
             manifest_urls: &[],
-            depends_on: &[],
+            depends_on: &[PlatformComponent::OAuth2Proxy],
             backends: &[SharedBackend::Prometheus],
             memory_mib: 48,
             ui: Some(UiRoute {
                 host: "perses",
                 service: "perses",
                 port: 8080,
-                annotations: &[],
+                annotations: &[(AUTH_ANNOTATION, "sso")],
             }),
             probe: None,
         },
@@ -966,14 +967,14 @@ pub fn platform_spec(component: PlatformComponent) -> PlatformComponentSpec {
                 version: "2.5.35",
             }),
             manifest_urls: &[],
-            depends_on: &[],
+            depends_on: &[PlatformComponent::OAuth2Proxy],
             backends: &[SharedBackend::Prometheus],
             memory_mib: 160,
             ui: Some(UiRoute {
                 host: "opencost",
                 service: "opencost",
                 port: 9090,
-                annotations: &[],
+                annotations: &[(AUTH_ANNOTATION, "sso")],
             }),
             probe: None,
         },
@@ -1062,14 +1063,14 @@ pub fn platform_spec(component: PlatformComponent) -> PlatformComponentSpec {
             ports: MICROCKS_PORTS,
             helm: None,
             manifest_urls: &[],
-            depends_on: &[],
+            depends_on: &[PlatformComponent::OAuth2Proxy],
             backends: &[],
             memory_mib: 128,
             ui: Some(UiRoute {
                 host: "microcks",
                 service: "microcks",
                 port: 8080,
-                annotations: &[],
+                annotations: &[(AUTH_ANNOTATION, "sso")],
             }),
             probe: Some(InstallProbe {
                 api_version: "apps/v1",

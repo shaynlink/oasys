@@ -10,7 +10,7 @@ use crate::platform_shared::{
     PROMETHEUS_URL, REGISTRY_ENDPOINT, VALKEY_HOST, VALKEY_PORT, oidc_client, oidc_issuer,
     postgres_consumer, postgres_uri, public_url, render_ca_issuer_manifests,
     render_postgres_database, render_postgres_manifests, render_valkey_manifests,
-    render_zot_manifests, trusts_oasys_ca, valkey_consumer,
+    render_zot_manifests, sso_protected_hosts, trusts_oasys_ca, valkey_consumer,
 };
 use crate::render::{indent_block, render_ca_configmap, render_tls_secret};
 use anyhow::{Context, Result};
@@ -188,8 +188,8 @@ pub fn helm_values(
                 "extraArgs": {
                     "provider": "oidc",
                     "oidc-issuer-url": oidc_issuer(tld),
-                    "redirect-url": format!("{}{}", public_url(client.host, tld), client.callback_path),
-                    "cookie-domain": format!(".{tld}"),
+                    // Pas de redirect-url ni de cookie-domain : le gateway sert /oauth2/* sur
+                    // chaque hôte protégé et oauth2-proxy en déduit le callback (X-Forwarded-Host).
                     "whitelist-domain": format!(".{tld}"),
                     "email-domain": "*",
                     "reverse-proxy": true,
@@ -211,6 +211,9 @@ pub fn helm_values(
                 "extraVolumes": [ca_volume],
                 "extraVolumeMounts": [ca_mount],
                 "extraEnv": [ca_env],
+                // Utilisateur `nonroot` de l'image distroless, propriétaire de son WORKDIR
+                // (/home/nonroot) : vmexec entre dans le WORKDIR après avoir changé d'utilisateur.
+                "securityContext": {"runAsUser": 65532, "runAsGroup": 65532},
                 "metrics": {"enabled": true},
                 "podAnnotations": scrape(44180, "/metrics"),
                 "resources": resources(24, 96)
@@ -308,11 +311,20 @@ fn dex_values(ctx: &PlatformContext<'_>) -> Result<Value> {
     let clients = OIDC_CLIENTS
         .iter()
         .map(|client| {
+            let mut hosts = vec![client.host];
+            // oauth2-proxy sert sa session sur chaque hôte protégé (cookie propre à l'hôte).
+            if client.component == PlatformComponent::OAuth2Proxy {
+                hosts.extend(sso_protected_hosts());
+            }
+            let redirects: Vec<String> = hosts
+                .iter()
+                .map(|host| format!("{}{}", public_url(host, ctx.tld), client.callback_path))
+                .collect();
             Ok(json!({
                 "id": client.id,
                 "name": client.name,
                 "secret": secrets.oidc_client_secret(client.id)?,
-                "redirectURIs": [format!("{}{}", public_url(client.host, ctx.tld), client.callback_path)]
+                "redirectURIs": redirects
             }))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1205,6 +1217,25 @@ mod tests {
                     "{component:?}"
                 );
             }
+            let proxy_client = dex["config"]["staticClients"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == "oauth2-proxy")
+                .unwrap();
+            let redirects = proxy_client["redirectURIs"].to_string();
+            for host in ["auth", "grafana", "prometheus", "loki", "perses"] {
+                assert!(
+                    redirects.contains(&format!("https://{host}.oasys/oauth2/callback")),
+                    "{host}"
+                );
+            }
+            assert!(!redirects.contains("otel.oasys") && !redirects.contains("faro.oasys"));
+            let oauth2 = helm_values(PlatformComponent::OAuth2Proxy, ctx)
+                .unwrap()
+                .unwrap();
+            assert!(oauth2["extraArgs"].get("cookie-domain").is_none());
+            assert!(oauth2["extraArgs"].get("redirect-url").is_none());
             assert_eq!(dex["config"]["connectors"][0]["id"], "passkey");
             let device = &dex["config"]["connectors"][1];
             assert_eq!(device["type"], "authproxy");

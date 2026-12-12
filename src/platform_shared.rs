@@ -232,6 +232,24 @@ pub fn trusts_oasys_ca(component: PlatformComponent) -> bool {
     )
 }
 
+/// Hôtes servis derrière oauth2-proxy (`oasys.dev/auth: sso`) : la stack observabilité et les
+/// modules plateforme annotés. Chacun reçoit `/oauth2/*` et donc une URI de redirection chez Dex.
+pub fn sso_protected_hosts() -> Vec<&'static str> {
+    let mut hosts = crate::stack::sso_hosts();
+    for component in crate::platform_catalog::ALL_PLATFORM_COMPONENTS {
+        if let Some(ui) = crate::platform_catalog::platform_spec(*component).ui
+            && ui
+                .annotations
+                .contains(&(crate::gateway::AUTH_ANNOTATION, "sso"))
+        {
+            hosts.push(ui.host);
+        }
+    }
+    hosts.sort_unstable();
+    hosts.dedup();
+    hosts
+}
+
 pub fn public_url(host: &str, tld: &str) -> String {
     format!("https://{host}.{tld}")
 }

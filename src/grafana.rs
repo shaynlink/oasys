@@ -588,8 +588,9 @@ fn render_grafana_config_yaml(
     };
     let auth_ini_block = if spec.require_auth {
         "[auth]\ndisable_login_form = false\ndisable_login = false\n\n[auth.anonymous]\nenabled = false"
+            .to_string()
     } else {
-        "[auth]\ndisable_login_form = true\ndisable_login = true\ndisable_signout_menu = true\n\n[auth.anonymous]\nenabled = true\norg_name = Main Org.\norg_role = Admin"
+        sso_auth_ini()
     };
 
     format!(
@@ -719,6 +720,23 @@ data:
     )
 }
 
+/// Connexion par le SSO Oasys : le gateway soumet chaque requête à oauth2-proxy (Dex : passkey,
+/// certificat d'appareil) et transmet l'identité ; Grafana ne croit ces en-têtes que venant du
+/// gateway (port-forward : passerelle du réseau des pods, ou boucle locale sous kind).
+fn sso_auth_ini() -> String {
+    let mut trusted = vec!["127.0.0.1".to_string(), "::1".to_string()];
+    if let Ok(gateway) = crate::cri_cluster::pod_network_gateway() {
+        trusted.push(gateway.to_string());
+    }
+    format!(
+        "[auth]\ndisable_login_form = true\ndisable_signout_menu = true\n\n[auth.anonymous]\nenabled = false\n\n\
+         [auth.proxy]\nenabled = true\nheader_name = X-Forwarded-Email\nheader_property = email\n\
+         auto_sign_up = true\nwhitelist = {}\nheaders = Name:X-Forwarded-Preferred-Username Groups:X-Forwarded-Groups\n\n\
+         [users]\nallow_sign_up = false\nauto_assign_org = true\nauto_assign_org_role = Admin",
+        trusted.join(", ")
+    )
+}
+
 fn render_grafana_workload_yaml(
     spec: &GrafanaDeploySpec,
     fqdn: &str,
@@ -735,6 +753,14 @@ fn render_grafana_workload_yaml(
         )
     } else {
         ("", "", "", String::new())
+    };
+    let ingress_annotations = if spec.require_auth {
+        String::new()
+    } else {
+        format!(
+            "  annotations:\n    {}: \"sso\"\n",
+            crate::gateway::AUTH_ANNOTATION
+        )
     };
 
     format!(
@@ -856,7 +882,7 @@ kind: Ingress
 metadata:
   name: oasys-grafana
   namespace: {GRAFANA_NAMESPACE}
-spec:
+{ingress_annotations}spec:
 {ingress_tls}  rules:
     - host: {fqdn}
       http:
@@ -967,9 +993,13 @@ mod tests {
 
         let cfg_yaml = fs::read_to_string(out_dir.join("02-config.yaml")).unwrap();
         assert!(cfg_yaml.contains("disable_login_form = true"));
-        assert!(cfg_yaml.contains("disable_login = true"));
         assert!(cfg_yaml.contains("disable_signout_menu = true"));
-        assert!(cfg_yaml.contains("org_role = Admin"));
+        // SSO Oasys : plus d'accès anonyme, identité transmise par le gateway seul.
+        assert!(cfg_yaml.contains("[auth.anonymous]\n    enabled = false"));
+        assert!(cfg_yaml.contains("[auth.proxy]\n    enabled = true"));
+        assert!(cfg_yaml.contains("whitelist = 127.0.0.1, ::1, 10.244.0.1"));
+        assert!(cfg_yaml.contains("auto_assign_org_role = Admin"));
+        assert!(dep_yaml.contains("oasys.dev/auth: \"sso\""));
         assert!(cfg_yaml.contains("oasys-k8s-overview.json"));
 
         let admin1 = ensure_grafana_admin(&paths).unwrap();

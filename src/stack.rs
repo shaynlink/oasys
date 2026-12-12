@@ -1896,39 +1896,72 @@ fn render_component_workload(
     ));
 
     if let (Some(host_fqdn), Some(ingress_port)) = (fqdn, spec.ingress_port) {
-        let mut hosts = vec![host_fqdn.to_string()];
-        let mut rules = vec![format!(
-            "    - host: {host_fqdn}\n      http:\n        paths:\n          - path: /\n            pathType: Prefix\n            backend:\n              service:\n                name: {}\n                port:\n                  number: {ingress_port}",
-            spec.service_name
-        )];
-        if spec.id == "alloy" {
-            let faro_collect = format!("faro-collect.{tld}");
-            hosts.push(faro_collect.clone());
-            rules.push(format!(
-                "    - host: {faro_collect}\n      http:\n        paths:\n          - path: /\n            pathType: Prefix\n            backend:\n              service:\n                name: {}\n                port:\n                  number: 12347",
-                spec.service_name
-            ));
-        }
-
-        let tls_block = if tls {
-            let host_lines = hosts
-                .iter()
-                .map(|h| format!("        - {h}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!("  tls:\n    - hosts:\n{host_lines}\n      secretName: {tls_secret_name}\n")
+        let annotations = if requires_sso(spec.id) {
+            format!(
+                "  annotations:\n    {}: \"sso\"\n",
+                crate::gateway::AUTH_ANNOTATION
+            )
         } else {
             String::new()
         };
-
-        docs.push(format!(
-            "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: {svc}\n  namespace: {GRAFANA_NAMESPACE}\nspec:\n{tls_block}  rules:\n{}",
-            rules.join("\n"),
-            svc = spec.service_name
+        docs.push(render_ingress(
+            spec.service_name,
+            host_fqdn,
+            spec.service_name,
+            ingress_port,
+            &annotations,
+            tls.then_some(tls_secret_name),
         ));
+        // Collecteur Faro : les navigateurs y envoient leur télémétrie, il reste ouvert.
+        if spec.id == "alloy" {
+            docs.push(render_ingress(
+                &format!("{}-faro-collect", spec.service_name),
+                &format!("faro-collect.{tld}"),
+                spec.service_name,
+                12347,
+                "",
+                tls.then_some(tls_secret_name),
+            ));
+        }
     }
 
     docs.join("\n---\n") + "\n"
+}
+
+/// Composants dont l'Ingress reçoit des données de clients non connectés (OTLP des
+/// applications, télémétrie des navigateurs) : jamais derrière le SSO.
+const OPEN_INGEST: &[&str] = &["opentelemetry", "faro"];
+
+fn requires_sso(id: &str) -> bool {
+    !OPEN_INGEST.contains(&id)
+}
+
+/// Hôtes de la stack servis derrière oauth2-proxy (`oasys.dev/auth: sso`).
+pub fn sso_hosts() -> Vec<&'static str> {
+    ALL_STACK_COMPONENTS
+        .iter()
+        .map(|c| component_spec(*c))
+        .filter(|spec| spec.ingress_port.is_some() && requires_sso(spec.id))
+        .map(|spec| spec.default_host)
+        .collect()
+}
+
+fn render_ingress(
+    name: &str,
+    host: &str,
+    service: &str,
+    port: u16,
+    annotations: &str,
+    tls_secret: Option<&str>,
+) -> String {
+    let tls_block = tls_secret
+        .map(|secret| {
+            format!("  tls:\n    - hosts:\n        - {host}\n      secretName: {secret}\n")
+        })
+        .unwrap_or_default();
+    format!(
+        "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: {name}\n  namespace: {GRAFANA_NAMESPACE}\n{annotations}spec:\n{tls_block}  rules:\n    - host: {host}\n      http:\n        paths:\n          - path: /\n            pathType: Prefix\n            backend:\n              service:\n                name: {service}\n                port:\n                  number: {port}"
+    )
 }
 
 fn render_cluster_rbac_yaml(spec: &ComponentSpec) -> String {

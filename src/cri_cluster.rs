@@ -61,6 +61,12 @@ struct Network {
     node: Ipv4Addr,
 }
 
+/// Adresse de l'hôte sur le réseau des pods : source des port-forward d'oasys-vmd (et donc du
+/// gateway), seule adresse à qui une application peut confier des en-têtes d'identité.
+pub fn pod_network_gateway() -> Result<Ipv4Addr> {
+    Ok(network()?.gateway)
+}
+
 fn network() -> Result<Network> {
     let subnet: ipnet::Ipv4Net = POD_SUBNET.parse()?;
     let gateway = subnet.hosts().next().context("pod CIDR vide")?;
