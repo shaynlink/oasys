@@ -50,6 +50,11 @@ after the SIGKILL, yet was found blocked a few minutes later.
 leases (all `MAC_USED = false`) while the subnets are blocked: the reservation lives in
 InternetSharing's memory.
 
+## Workaround validation
+On the affected system, after reproducing the failure on `10.251.0.0/16`, running
+`sudo killall InternetSharing` released the subnet: a separate process immediately
+created the same network successfully. A full Mac reboot has not yet been tested.
+
 ## Impact
 A long-running VM host (Kubernetes runtime running one VM per pod) cannot restart after a
 crash without root intervention or a reboot.
