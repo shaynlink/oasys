@@ -53,7 +53,9 @@ InternetSharing's memory.
 ## Workaround validation
 On the affected system, after reproducing the failure on `10.251.0.0/16`, running
 `sudo killall InternetSharing` released the subnet: a separate process immediately
-created the same network successfully. A full Mac reboot has not yet been tested.
+created the same network successfully. A full Mac reboot was then tested from the same
+blocked state; after boot, a separate process immediately created the same network
+successfully. Both reset paths release the reservation.
 
 ## Impact
 A long-running VM host (Kubernetes runtime running one VM per pod) cannot restart after a
