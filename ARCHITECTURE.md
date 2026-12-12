@@ -1,199 +1,157 @@
-# Oasys — Architecture Technique
+# Oasys — Technical Architecture
 
-> Orchestrateur de développement local sans Docker, conçu pour macOS et Apple Silicon (M3 Max), pilotant `apple/container` (`Virtualization.framework`) et Kubernetes + Cilium.
+> A Docker-free local development environment for Apple Silicon macOS.
+> Oasys can operate an `apple/container` + Cilium cluster or its own Kubernetes
+> CRI runtime, where the execution boundary is the pod micro-VM.
 
----
+## 1. Design principles
 
-## 1. Objectifs et contraintes de conception
+1. **No Docker daemon.** Oasys uses `apple/container`,
+   `Virtualization.framework`, APFS, and macOS processes. Images, caches, and
+   root filesystems use `clonefile` to avoid unnecessary physical copies.
+2. **Two explicit Kubernetes paths.** `cluster up` operates the Kubernetes
+   distribution provided by `apple/container` with Cilium. `cri up` starts the
+   Oasys runtime, which serves the CRI v1 API to kubelet and creates a micro-VM
+   for each `PodSandbox`. The two paths must not be conflated in an operations
+   guide.
+3. **Default isolation.** Project environments have separate namespaces,
+   NetworkPolicies, credentials, and messaging prefixes. Openings to another
+   namespace or to the host are declarative, never implicit.
+4. **A local domain, not `.local`.** A dedicated TLD (`.oasys` by default) is
+   served by the macOS resolver, Oasys DNS, and CoreDNS rewrites. `.local` is
+   rejected to avoid interfering with mDNS/Bonjour.
+5. **Local HTTPS and identity.** A local ECDSA CA is trusted by macOS,
+   distributed to workloads, and used by the gateway. Dex, Pocket ID, device
+   certificates, and oauth2-proxy provide optional SSO.
+6. **Single backends, separate consumers.** PostgreSQL, Valkey, the OCI
+   registry, observability, and other platform components are installed once.
+   Each project receives its own role, secret, prefix, and network rules.
+7. **Auditable local state.** LiliaDB is only used for the Oasys control plane
+   (DNS, bindings, audit, and metadata) in `~/.oasys/state/oasys.lilia`.
+   Application data remains in project services.
 
-Oasys remplace Docker Desktop par une pile native macOS / Apple Silicon articulée autour de 6 piliers :
+## 2. The two execution topologies
 
-1. **Zéro Docker :** exécution exclusive sur `/usr/local/bin/container` (`Virtualization.framework`, micro-VMs Linux ARM64 natives) et processus hôtes macOS pour exploiter directement les cœurs CPU, la mémoire unifiée et l'APFS Copy-on-Write (`clonefile`).
-2. **Orchestration Kubernetes + Cilium :** pilotage de `container k8s` avec Cilium (`--cni`) pour disposer d'une vraie API Kubernetes (`Namespace`, `NetworkPolicy` / `CiliumNetworkPolicy`, `Service`, `Secret`, `Gateway`/`Ingress`) et d'une isolation L3/L4/L7 stricte.
-3. **Réseau configurable par projet/environnement (`strict` + `inter-namespaces` + `local`) :**
-   - `strict` (défaut) : `default-deny` ingress/egress au niveau namespace (et réseaux `vmnet --internal` pour les micro-VMs standalone).
-   - `inter-namespaces` : ouverture sélective vers des namespaces autorisés (ex. `oasys-platform` ou un autre service projet).
-   - `local` : pont maîtrisé vers l'hôte macOS (`127.0.0.1` / `vmnet`) pour les applications exécutées en natif sur le Mac.
-4. **DNS interne dédié sans `.local` :** support de TLD dédiés configurables (`.oasys` par défaut, `.test`, etc.) via `/etc/resolver/<tld>` côté macOS (avec directive `port` native vérifiée dans `man 5 resolver`, permettant un daemon DNS non-privilégié) synchronisé avec CoreDNS dans Kubernetes et `container system dns`. Le TLD `.local` est explicitement bloqué pour éviter les collisions avec mDNS/Bonjour (`mDNSResponder`).
-5. **PKI / CA interne & HTTPS automatique :** Root CA locale ECDSA P-256 installée dans le Trousseau macOS (`System.keychain`) et injectée dans le cluster (`cert-manager` / Secrets) et dans les variables d'environnement des runtimes (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`).
-6. **Cache de packages & Services Stateful unifiés :**
-   - Registry OCI pull-through local + proxies-caches polyglottes (`npm`/`bun`, `uv`/`pip`, `GOPROXY`, `cargo`) + store partagé sur APFS.
-   - Instances uniques `oasys-postgres` (CloudNativePG) et `oasys-valkey` partagées par modules et projets, avec création automatique de bases, rôles SQL, `REVOKE ALL ON SCHEMA public FROM PUBLIC`, quotas de connexions et ACL Redis strictes (`~<project>:<env>:*`).
+### 2.1 `apple/container` Kubernetes
 
----
-
-## 2. Topologie globale
+This path supports conventional Kubernetes development and environments rendered
+from `oasys.yaml`.
 
 ```text
-+-----------------------------------------------------------------------+
-| macOS Host (Apple M3 Max, 14 cores, 36 GB RAM, APFS CoW)              |
-|                                                                       |
-|  [oasys CLI / Daemon]                                                 |
-|    |-- Internal Store (LiliaDB embarqué -> ~/.oasys/state/oasys.lilia)|
-|    |-- DNS Server (127.0.0.1:15353) <--- /etc/resolver/{oasys,test}   |
-|    |-- PKI / Root CA (~/.oasys/pki) ---> System.keychain              |
-|    |-- Local Gateway / Port Bridge  ---> Apps natives sur macOS       |
-|    |-- Shared Cache Store (APFS)    ---> Registry OCI + pkg proxies   |
-|                                                                       |
-|  [/usr/local/bin/container -> Virtualization.framework]               |
-|    |-- container k8s (cluster: oasys-dev, CNI: Cilium)                |
-|    |     |-- ns: kube-system      (CoreDNS, Cilium)                   |
-|    |     |-- ns: oasys-platform   (Postgres CNPG, Valkey, NATS JetStream, Kafka KRaft, Dapr components, flagd) |
-|    |     |-- ns: local-path-storage (StorageClass oasys-local-path requise par les PVC) |
-|    |     |-- ns: cert-manager     (certificats TLS requis par OpenFeature) |
-|    |     |-- ns: cnpg-system      (CloudNativePG operator)            |
-|    |     |-- ns: strimzi-system   (Strimzi Kafka operator)            |
-|    |     |-- ns: dapr-system      (Dapr control plane)                |
-|    |     |-- ns: open-feature-operator-system (OpenFeature operator)  |
-|    |     |-- ns: oasys-observability (kube-state-metrics + Grafana + LGTM + Alloy/OTel/Prom/Beyla/Faro/k6) |
-|    |     |-- ns: oasys-cache      (OCI cache, verdaccio, devpi, etc.) |
-|    |     |-- ns: <proj>-<env>     (Workloads + NetworkPolicies)       |
-|    |-- container network (vmnet)  (réseaux isolés / --internal)       |
-+-----------------------------------------------------------------------+
+macOS
+├── oasys CLI: manifests, CA, DNS, gateway, cache, and LiliaDB control plane
+├── apple/container → Virtualization.framework
+│   └── container k8s + Cilium
+│       ├── kube-system
+│       ├── oasys-platform       (shared backends)
+│       ├── oasys-observability  (metrics, logs, traces)
+│       └── <project>-<environment>
+└── gateway: local HTTPS, DNS, and port-forwards to Ingress routes
 ```
 
----
+`cluster up` can install the internal stack and the platform `core` profile.
+`--skip-internal-stack` and `--skip-platform` keep these stages separate when
+they must be operated independently.
 
-## 3. Modèle réseau configurable (`network`)
+### 2.2 Oasys CRI
 
-Chaque projet déclare dans `oasys.yaml` son profil réseau, combinant les trois axes :
+The CRI runtime is another local Kubernetes implementation. Kubelet remains the
+official, unmodified kubelet; Oasys implements the CRI layer.
 
-| Mode / Option | Effet dans Kubernetes (Cilium) | Effet en `apple/container` (`vmnet`) |
-| :--- | :--- | :--- |
-| `mode: strict` | `CiliumNetworkPolicy` / `NetworkPolicy` `default-deny-ingress` + `default-deny-egress` (autorise uniquement DNS `:53` et bindings déclarés) | Réseau `vmnet` dédié `--internal` (host-only, pas d'egress Internet) |
-| `inter_namespaces` | Règles explicites `allow_from` / `allow_to` vers un namespace, labels et ports donnés (plus `oasys-platform` si services activés) | Bridge contrôlé / alias DNS entre réseaux autorisés |
-| `local` | Exposition explicite des ports/routes vers `127.0.0.1` sur macOS + autorisation du trafic hôte -> pod pour le dev natif | Port forwarding explicite `-p 127.0.0.1:<host>:<container>` |
+```text
+macOS
+├── oasys-vmd (Swift)       : owns VMs and vmnet networking
+├── oasys-cri (Rust)        : CRI v1 RuntimeService and ImageService
+├── oasys-csi (Rust)        : APFS volumes, clones, and snapshots
+├── control-plane-vm        : API server, scheduler, controller-manager, kine
+├── node-vm                 : kubelet and relay to the CRI socket
+└── pod-vm × N              : one VM per PodSandbox
+```
 
----
+A Linux pod can contain several containers that share its VM, network, and
+volumes. The macOS and Windows runtimes accept one container per pod and have
+additional restrictions. The Darwin runtime executes on the host, so it is only
+for trusted code. The invariants, CRI limitations, and security decisions are
+in the [CRI documentation](docs/oasys-cri/DECISIONS.md).
 
-## 4. Résolution DNS (`.oasys`, `.test`, zéro `.local`)
+## 3. Network and environment isolation
 
-- **Règle stricte :** `.local` est rejeté à la validation du manifeste (`oasys.yaml`) et lors de `oasys dns setup`.
-- **Côté macOS :** création de `/etc/resolver/<tld>` contenant :
-  ```text
-  nameserver 127.0.0.1
-  port 15353
-  ```
-- **Côté `oasys dns serve` :** serveur UDP léger sans privilèges root résolvant :
-  - `<tld>` et `*.<tld>` depuis le store interne **LiliaDB** (`~/.oasys/state/oasys.lilia`, collection `dns_records`, lecture WAL concurrente sans redémarrage) vers `127.0.0.1` ou l'IP configurée.
-- **Côté Kubernetes :** génération d'un bloc CoreDNS / rewrite synchronisant `<service>.<project>.<tld>` vers `<service>.<namespace>.svc.cluster.local`, permettant exactement les mêmes URLs sur le Mac et dans les pods.
+Every project declares its policy in `oasys.yaml`:
 
----
+| Element | Rule |
+| --- | --- |
+| `network.mode: strict` | deny ingress/egress except DNS and explicitly declared dependencies |
+| `inter_namespaces` | targeted access to a namespace, labels, and specified ports |
+| `local` | explicit exposure to `127.0.0.1` for macOS development |
+| project/environment | separate namespace, PostgreSQL database and role, Valkey user, and NATS/Kafka prefixes |
 
-## 5. PKI interne, CA et HTTPS
+On the `apple/container` path, Cilium applies Kubernetes/Cilium rules. On the
+CRI path, `oasys-net` manages pod-CIDR addresses and nftables rules, which are
+applied to the pod VM. A policy is a boundary between Linux pods; it does not
+turn the Darwin runtime into a sandbox.
 
-1. `oasys ca init` génère une Root CA ECDSA P-256 dans `~/.oasys/pki/root-ca.{crt,key}` (clé `0600`).
-2. `oasys ca trust` installe le certificat racine dans `/Library/Keychains/System.keychain` (ou indique la commande `sudo security add-trusted-cert ...` en mode `--dry-run`).
-3. `oasys ca issue <domain>` émet un certificat feuille SAN signé par la Root CA (`<domain>` + `*.<domain>`) dans `~/.oasys/pki/certs/<domain>/`.
-4. Les manifestes K8s générés incluent :
-   - un `Secret` TLS (`kubernetes.io/tls`) dans le namespace du projet ;
-   - un `ConfigMap` `oasys-ca-bundle` et les variables d'environnement standards (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CARGO_HTTP_CAINFO`).
+## 4. DNS, certificates, and gateway
 
----
+1. `oasys dns setup <tld>` creates `/etc/resolver/<tld>` to direct the TLD to
+   the local resolver, which normally listens on `127.0.0.1:15353`.
+2. `oasys ca init` creates the local ECDSA P-256 CA. `oasys ca trust` installs
+   it in the macOS system keychain and manifests inject it in the form expected
+   by workloads.
+3. `oasys gateway serve` terminates TLS, resolves Ingress routes, and maintains
+   the required port-forwards. HTTPS is served on port 8443 by default;
+   `gateway pf-setup` can configure the local 80/443 redirect.
+4. Dex is exposed at `https://dex.<tld>/dex`. When its module is installed,
+   pods use a CoreDNS rewrite to the Dex service so the issuer remains the same
+   from both the browser and the cluster.
 
-## 6. Backends partagés (`oasys-platform`)
+The resolver and gateway record their operations in the internal store, but a
+private certificate or SSO session must never be copied into a project manifest.
 
-Aucun module ni projet ne démarre sa propre base, son propre cache, registre, IdP ou CA : chaque
-backend existe **une seule fois** et ses consommateurs reçoivent un rôle, un utilisateur ACL ou un
-client OIDC dédié (`src/platform_shared.rs`). Les credentials sont générés une fois et stockés dans
-LiliaDB (`platform_meta/platform_secrets`).
+## 5. Shared platform
 
-- **PostgreSQL (`oasys-postgres`, CloudNativePG) :** un seul `Cluster` CNPG. Un `Service`
-  `oasys-postgres` stable cible l'instance primaire (`cnpg.io/instanceRole: primary`), TLS servi par CNPG.
-  - Modules : rôle géré (`spec.managed.roles`) + `Database` CNPG déclarative par consommateur (`dex`, `openfga`, `spire`).
-  - Projets : base `db_<project>_<env>`, rôle `u_<project>_<env>` avec `CONNECTION LIMIT`, `REVOKE ALL ON SCHEMA public FROM PUBLIC`.
-- **Valkey (`oasys-valkey`) :** une instance, utilisateur `default` désactivé, fichier ACL sur PVC.
-  Les utilisateurs plateforme (`oasys_admin`, `argocd`, `oauth2_proxy`) sont ré-injectés à chaque démarrage par un
-  init container ; les utilisateurs projet (`ACL SETUSER u_<project>_<env> ... ~<project>:<env>:*` + `ACL SAVE`) persistent.
-- **Registre OCI (`oasys-oci-cache`, zot `v2.1.24`) :** même instance pour le cache pull-through
-  (docker.io, ghcr.io, quay.io, registry.k8s.io) et le push local (Shipwright, ko, pack), métriques Prometheus.
-- **OIDC (Dex) :** issuer `http://dex.<tld>/dex`, joignable depuis le navigateur via la gateway hôte et depuis les pods
-  grâce à une règle CoreDNS `rewrite name exact dex.<tld> dex.oasys-auth.svc.cluster.local answer auto`
-  posée par kube-rs à l'installation de Dex.
-- **CA :** `ClusterIssuer oasys-ca-issuer` adossé à la Root CA Oasys (déjà approuvée par macOS).
-- **Observabilité :** Prometheus découvre les pods annotés `prometheus.io/*` (aucun ServiceMonitor),
-  Falcosidekick pousse vers Loki, Envoy Gateway trace vers le collecteur OTLP, Perses et OpenCost lisent le Prometheus partagé.
+The platform resolves component dependencies as a topological graph and avoids
+reinstalling an existing backend. Helm values are generated locally and Oasys
+manifests are applied with Server-Side Apply.
 
----
+| Backend | Consumer isolation |
+| --- | --- |
+| CloudNativePG PostgreSQL | database and role per project/environment; restricted schema rights |
+| Valkey | ACL user and key prefix per project/environment |
+| NATS / Kafka | validated subject or topic prefixes per project/environment |
+| zot | shared OCI registry, pull-through cache, and local push |
+| Dex / oauth2-proxy | SSO clients and sessions; routes protected by annotation |
+| Observability | shared Prometheus, Loki, and OTLP; workloads receive their variables and annotations |
 
-## 6.1 Plateforme modulaire (profils, dépendances, budget mémoire)
+Before installing, `platform install` compares the estimated footprint of new
+modules with available node memory and preserves a 768 MiB margin, unless
+`--ignore-budget` is passed.
 
-`oasys platform install <modules…> [--profile <p>…]` résout un graphe de dépendances dédupliqué
-(`src/platform.rs`) : dépendances explicites + fournisseurs des backends partagés, ordre
-topologique, détection de cycles. Les dépendances déjà installées (release Helm `deployed` ou
-workload natif présent, détectés via kube-rs) sont conservées telles quelles ; seuls les modules
-explicitement demandés sont mis à jour. Les values Helm sont **générées** par module
-(`src/platform_values.rs`, fichier `values.yaml` en 0600), les manifestes Oasys appliqués en
-Server-Side Apply kube-rs (`fieldManager=oasys`) avant ou après le chart selon qu'ils fournissent un
-prérequis (Secret, ConfigMap, `Database`) ou un CR dépendant des CRDs du chart.
+## 6. State, persistence, and operations
 
-Le budget est vérifié avant toute installation : somme des empreintes estimées des nouveaux modules
-+ marge 768 MiB ≤ mémoire disponible des nœuds (kubelet `stats/summary`, working sets réels).
+LiliaDB prevents the circular dependency of having to start PostgreSQL before
+the CLI. It stores the following internal collections:
 
-| Profil | Modules | Variante légère retenue |
-| :--- | :--- | :--- |
-| `core` | storage, cert-manager, postgres, valkey, nats, dapr, openfeature | local-path (pas d'OpenEBS en doublon), placement Dapr servi par le scheduler |
-| `messaging` | strimzi | KRaft mono-nœud, heap 384 MiB, topic operator seul (sorti du `core`) |
-| `networking` | envoy-gateway, keda | 1 proxy Envoy 48–256 MiB |
-| `security` | external-secrets, kyverno, falco, spire, inspektor-gadget | Falco `modern_ebpf` sans UI ni metacollector, Kyverno sans cleanup controller, SPIRE sans OIDC discovery |
-| `auth` | dex, oauth2-proxy, openfga | Dex plutôt que Keycloak, playground OpenFGA désactivé |
-| `observability` | headlamp, perses | Perses provisionné par fichier (pas de sidecar) |
-| `finops` | kepler, opencost | — |
-| `gitops` | argo-cd, flux | Argo CD sans Redis/Dex/notifications embarqués ; Flux sans image automation |
-| `build` | zot, shipwright | stratégies ko & Buildpacks |
-| `testing` | microcks | image `uber` native GraalVM, sans MongoDB ni Keycloak |
-| `wasm` | spinkube | — |
+- `dns_records`: local records;
+- `service_bindings`, `platform_meta`, and `platform_secrets`: generated
+  platform metadata and credentials;
+- `environments`: rendered or applied environments;
+- `audit_log`: control-plane operations.
 
-**Intégration projet (`oasys.yaml`) :**
+`state status`, `state audit`, and `state backup` verify and back up this state.
+A persistent installation runs the registry, CRI cluster, and gateway under
+per-session `launchd` agents. The [runbook](docs/oasys-cri/RUNBOOK.md#infra-permanente-launchd)
+covers hibernation recovery, macOS signing, and upgrades.
 
-- `services.nats.enabled` : expose `NATS_URL`/`NATS_SUBJECT_PREFIX` et ouvre l'egress `oasys-platform:4222`.
-- `services.kafka.enabled` : expose `KAFKA_BOOTSTRAP_SERVERS`/`KAFKA_TOPIC_PREFIX` et ouvre l'egress `:9092`.
-- `services.dapr.enabled` : génère les `Component` `pubsub.jetstream`/`state.jetstream` dans le namespace du projet, ajoute les annotations `dapr.io/*` aux workloads et autorise `dapr-system` (`443`, `50005`) + l'API Kubernetes.
-- `services.openfeature.enabled` : génère un `FeatureFlagSource` projet référençant `oasys-platform/oasys-flags`, ajoute les annotations `openfeature.dev/*` et autorise l'egress `:8013` + l'API Kubernetes.
+## 7. CLI surface
 
-Les préfixes de sujets/topics sont validés (`[a-z0-9][a-z0-9._-]{0,99}`) et par défaut
-`<project>.<environment>`, ce qui isole les flux entre environnements sur un même broker.
+| Area | Main commands |
+| --- | --- |
+| Diagnosis and configuration | `doctor`, `init`, `validate`, `ca`, `dns`, `state` |
+| `apple/container` cluster | `cluster`, `network`, `env`, `cache` |
+| Platform and exposure | `platform`, `stack`, `grafana`, `gateway` |
+| Identity | `login`, `auth`, `device` |
+| Micro-VM runtime | `cri`, `service`, `upgrade`, `vm image` |
 
----
-
-## 7. Cache de packages & Unification APFS
-
-Le namespace `oasys-cache` + le dossier `~/.oasys/cache` centralisent :
-- **OCI Registry pull-through (`zot`)** sur `127.0.0.1:5050` pour éviter de re-télécharger les couches Docker Hub / GHCR et charger les images dans `container k8s load-image`.
-- **Proxies-caches langages :**
-  - Node/Bun/pnpm : `verdaccio` + store partagé
-  - Python : `devpi` + `UV_CACHE_DIR`
-  - Go / Rust : `GOPROXY` + `CARGO_HOME` / `sccache`
-- **Stockage APFS :** utilisation de clones Copy-on-Write (`cp -c` / `clonefile`) pour dupliquer des arbres de dépendances entre environnements à coût disque quasi nul.
-
----
-
-## 8. Control Plane auto-géré via LiliaDB (usage strictement interne)
-
-Pour éviter toute dépendance circulaire (devoir lancer Kubernetes/Postgres/Redis avant de pouvoir démarrer l'orchestrateur), Oasys embarque **LiliaDB** (`lilia-storage-sqlite` + `lilia-core`) directement dans le binaire CLI :
-
-- **Usage strictement interne :** LiliaDB gère uniquement l'état interne d'Oasys dans `~/.oasys/state/oasys.lilia` (mode WAL + Merkle ledger + vérification d'intégrité). Les projets utilisateurs dans Kubernetes continuent d'utiliser PostgreSQL et Valkey via `oasys-platform`.
-- **Collections internes :**
-  - `dns_records` : enregistrements DNS locaux lus directement en WAL par `oasys dns serve` ;
-  - `service_bindings` & `platform_meta` : credentials Postgres/Valkey générés par projet/environnement ;
-  - `environments` : état des environnements rendus/appliqués ;
-  - `audit_log` : journal d'audit horodaté des opérations du control plane.
-
----
-
-## 9. Structure du CLI MVP (Phase 1)
-
-Commandes implémentées dans cette première version Rust :
-- `oasys doctor` : audit complet du Mac (M3 Max, `container`, plugin `k8s`, `kubectl`, `helm`, `pfctl`, `/etc/resolver`, intégrité LiliaDB, état des services `container system`).
-- `oasys init` : initialise `~/.oasys/` et génère un `oasys.yaml` exemple dans le projet courant.
-- `oasys validate` : valide `oasys.yaml` (rejet strict de `.local`, validation des modes réseau et des bindings Postgres/Redis).
-- `oasys ca init | trust | issue | status` : gestion complète de la PKI locale (Root CA + certificats SAN).
-- `oasys dns setup | add | remove | list | serve` : configuration `/etc/resolver/<tld>` (zéro `.local`) + serveur DNS UDP local RFC 1035 adossé à LiliaDB.
-- `oasys cluster plan | up | bootstrap-internal | down | status` : génération et exécution du provisioning `container k8s` + Cilium (`--cni`) et déploiement interne automatique de `oasys-platform`, `oasys-cache` et toute la stack `oasys-observability` (`kube-state-metrics`, stats K8s/cAdvisor/events, LGTM, Alloy, OTel, Beyla, Faro, Prometheus, k6).
-- `oasys env render | apply | plan-services` : compilation d'un `oasys.yaml` en manifestes Kubernetes complets (`Namespace`, `NetworkPolicy` / `CiliumNetworkPolicy` pré-connectées à `oasys-observability`, annotations Prometheus/Pyroscope, variables `OTEL_*`/`PYROSCOPE_*`/`FARO_*`/`LOKI_URL`/`TEMPO_URL`/`MIMIR_URL`, Job `k6-loadtest.yaml`, CA/TLS et SQL/ACL Postgres & Valkey).
-- `oasys cache init | env` : préparation de l'arborescence de cache unifiée APFS et export des variables d'environnement de cache partagé.
-- `oasys state status | audit | backup` : contrôle d'intégrité, lecture de l'audit et sauvegarde à chaud de `~/.oasys/state/oasys.lilia`.
-- `oasys grafana build | render | apply | credentials | status` : compilation ARM64 de Grafana OSS depuis les sources officielles (`https://github.com/grafana/grafana`) via `apple/container build` (`images/grafana/Containerfile`) et déploiement avec des manifestes Kubernetes natifs Oasys (zéro manifeste tiers non officiel, UID `472`, TLS Root CA, `NetworkPolicy` + `CiliumNetworkPolicy`).
-- `oasys stack list | build | build-all | render | render-all | apply | apply-all | status` : build ARM64 depuis les sources officielles et manifestes natifs Oasys pour toute la stack observabilité et load-testing (**kube-state-metrics**, **Grafana**, **Mimir**, **Loki**, **Tempo**, **Pyroscope**, **k6**, **Alloy**, **Beyla**, **Faro**, **OpenTelemetry Collector Contrib**, **Prometheus**), avec RBAC lecture seule K8s, collecte complète des objets/stats/events Kubernetes, datasources & dashboard K8s pré-provisionnés dans Grafana, et métriques `/metrics` + spans OTLP émis par Oasys lui-même (`oasys dns serve --metrics-port 19090`).
-- `oasys platform list | plan | render | install | status | tools` : catalogue modulaire de 28 modules open source répartis en profils (`core`, `messaging`, `networking`, `security`, `auth`, `observability`, `finops`, `gitops`, `build`, `testing`, `wasm`), graphe de dépendances dédupliqué, backends partagés uniques (Postgres CNPG, Valkey, zot, Dex, Root CA, stack observabilité), values Helm générées, Server-Side Apply kube-rs et contrôle du budget mémoire de la VM.
-- `oasys gateway serve | routes | pf-setup` : passerelle HTTPS SNI (via Root CA Oasys) / HTTP + supervision automatique de `kubectl port-forward` + serveur DNS UDP intégré pour exposer directement `https://<service>.<tld>:8443` (ou `:443` via `pf-setup`).
+Run `oasys <command> --help` for the exact contract of a given version. The
+[README](README.md) provides entry paths, while the
+[CRI runbook](docs/oasys-cri/RUNBOOK.md) contains operational procedures.
