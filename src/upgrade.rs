@@ -7,9 +7,11 @@
 //! - Artefacts invités (noyau, initfs, images tools/cp-vm/node-vm) reconstruits seulement si
 //!   leurs sources ont changé (`~/.oasys/cri/guest/versions.json`).
 //! - Signature : ad hoc par défaut. Avec `--codesign-identity` (mémorisée dans
-//!   `~/.oasys/codesign-identity`), tous les binaires sont signés par cette identité : macOS
+//!   `~/.oasys/codesign-identity`), les binaires Rust sont signés par cette identité : macOS
 //!   garde alors l'autorisation « Réseau local » d'une version à l'autre (une signature ad hoc
-//!   change à chaque compilation, et chaque version la redemande).
+//!   change à chaque compilation, et chaque version la redemande). oasys-vmd reste ad hoc :
+//!   InternetSharing refuse `vmnet_network_create` à un processus dont la chaîne de signature
+//!   n'est pas approuvée (« audit token not properly signed »), cas d'un certificat auto-signé.
 //! - Ensuite : agents launchd rechargés (le cluster redémarre sur les nouveaux binaires, ce qui
 //!   relance tous les pods) puis modules plateforme réappliqués (`oasys platform upgrade`).
 
@@ -249,12 +251,8 @@ fn build_release(layout: &Layout, id: &str, identity: Option<&str>) -> Result<Pa
                 .arg(bin.join(name)))?;
         }
     }
-    let mut vmd = Command::new(layout.source.join("swift/oasys-vmd/build.sh"));
-    vmd.env("OASYS_BIN_DIR", &bin);
-    if let Some(identity) = identity {
-        vmd.env("CODESIGN_IDENTITY", identity);
-    }
-    run(&mut vmd)?;
+    // Ad hoc (défaut de build.sh) quelle que soit l'identité : voir l'en-tête du module.
+    run(Command::new(layout.source.join("swift/oasys-vmd/build.sh")).env("OASYS_BIN_DIR", &bin))?;
     if release.exists() {
         std::fs::remove_dir_all(&release)?;
     }

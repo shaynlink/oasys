@@ -119,6 +119,11 @@ Une fois pour toutes :
    au premier `codesign`, répondre « Toujours autoriser » à l'accès à la clé).
 3. Accepter une dernière fois « Réseau local » : l'identité ne change plus ensuite.
 
+oasys-vmd reste signé ad hoc : InternetSharing refuse de créer le réseau `oasys-pods` à un
+binaire signé par un certificat auto-signé non approuvé (`vmnet_network_create` → 1001,
+« audit token not properly signed » dans `log show --predicate 'process == "InternetSharing"'`).
+Il n'a pas besoin de « Réseau local » : il joint les VM par vsock.
+
 ## Docker-in-Docker
 Un conteneur privilégié l'est dans sa pod-VM seulement (ADR-008) :
 ```yaml
