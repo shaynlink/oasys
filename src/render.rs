@@ -5,9 +5,11 @@ use crate::kube_client::OasysKubeClient;
 use crate::network::render_network_manifests;
 use crate::pki::{init_root_ca, issue_domain_cert};
 use crate::platform::{PlatformComponent, PlatformInstallOptions, install_platform, run_helm};
+use crate::platform_shared::ensure_platform_secrets;
+use crate::provision::{print_provision_plan, provision_backends};
 use crate::services::{
-    ensure_service_credentials, render_k8s_credentials_secret, render_postgres_provisioning_sql,
-    render_redis_acl,
+    ProjectServiceCredentials, ensure_service_credentials, render_k8s_credentials_secret,
+    render_postgres_provisioning_sql, render_redis_acl,
 };
 use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
 use anyhow::{Context, Result};
@@ -29,6 +31,7 @@ struct EnvironmentStateRecord {
 pub struct RenderedBundle {
     pub output_dir: PathBuf,
     pub files: Vec<PathBuf>,
+    pub credentials: ProjectServiceCredentials,
 }
 
 /// Renders all Kubernetes manifests, network policies, TLS certificates, CoreDNS rules,
@@ -159,6 +162,7 @@ pub fn render_environment(
     Ok(RenderedBundle {
         output_dir: out_dir,
         files,
+        credentials: creds,
     })
 }
 
@@ -190,8 +194,9 @@ pub fn required_platform_components(manifest: &Manifest) -> Vec<PlatformComponen
     components
 }
 
-/// Ensures the shared backends exist, Server-Side Applies the rendered manifests via kube-rs
-/// and registers routes in the local DNS store.
+/// Ensures the shared backends exist, provisions the project on them (PostgreSQL role + database,
+/// Valkey ACL user), Server-Side Applies the rendered manifests via kube-rs and registers routes in
+/// the local DNS store.
 pub fn apply_environment(paths: &OasysPaths, manifest: &Manifest, dry_run: bool) -> Result<()> {
     let required = required_platform_components(manifest);
     if !required.is_empty() {
@@ -210,6 +215,7 @@ pub fn apply_environment(paths: &OasysPaths, manifest: &Manifest, dry_run: bool)
     }
 
     let bundle = render_environment(paths, manifest, None)?;
+    let valkey_admin_password = ensure_platform_secrets(paths)?.valkey_admin;
     let k8s_files: Vec<&PathBuf> = bundle
         .files
         .iter()
@@ -233,6 +239,7 @@ pub fn apply_environment(paths: &OasysPaths, manifest: &Manifest, dry_run: bool)
 
     if dry_run {
         println!("Bundle généré dans {}", bundle.output_dir.display());
+        print_provision_plan(&bundle.credentials, &valkey_admin_password);
         for f in &k8s_files {
             println!("  kubectl apply --server-side -f {}", f.display());
         }
@@ -250,6 +257,8 @@ pub fn apply_environment(paths: &OasysPaths, manifest: &Manifest, dry_run: bool)
     }
 
     let client = OasysKubeClient::connect(None)?;
+    provision_backends(&client, &bundle.credentials, &valkey_admin_password)?;
+    InternalDb::open(paths)?.record_audit("env_provision", &manifest.namespace())?;
     for f in k8s_files {
         for label in client
             .apply_yaml_file(f)

@@ -2,7 +2,9 @@ use anyhow::{Context, Result, bail};
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Node, Pod, Secret, Service};
 use k8s_openapi::api::networking::v1::{Ingress, IngressBackend};
 use k8s_openapi::api::storage::v1::StorageClass;
-use kube::api::{Api, DynamicObject, GroupVersionKind, ListParams, Patch, PatchParams};
+use kube::api::{
+    Api, AttachParams, DynamicObject, GroupVersionKind, ListParams, Patch, PatchParams,
+};
 use kube::config::{Config, KubeConfigOptions};
 use kube::discovery::{ApiCapabilities, ApiResource, Discovery, Scope};
 use kube::{Client, ResourceExt};
@@ -12,6 +14,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
 
 /// Lightweight summary of a Kubernetes Pod fetched natively via `kube-rs`.
@@ -31,6 +35,23 @@ pub struct ServiceSummary {
     pub service_type: String,
     pub cluster_ip: String,
     pub ports: Vec<String>,
+}
+
+/// Container a command is executed in.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecTarget<'a> {
+    pub namespace: &'a str,
+    pub pod: &'a str,
+    pub container: &'a str,
+}
+
+/// Result of a command executed in a pod.
+#[derive(Debug)]
+pub struct ExecOutput {
+    pub stdout: String,
+    pub stderr: String,
+    /// Reason reported by the kubelet when the command did not exit with status 0.
+    pub failure: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -303,6 +324,73 @@ impl OasysKubeClient {
         Ok(out)
     }
 
+    /// Name of a Ready pod matching a label selector (`None` while there is none).
+    pub fn ready_pod(&self, namespace: &str, selector: &str) -> Result<Option<String>> {
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let pods = self
+            .rt
+            .block_on(api.list(&ListParams::default().labels(selector)))
+            .with_context(|| format!("Listage pods {selector} impossible (ns={namespace})"))?;
+        Ok(pods
+            .items
+            .iter()
+            .find(|pod| pod_is_ready(pod))
+            .map(|pod| pod.name_any()))
+    }
+
+    /// Executes a command in a container and feeds it `script` on stdin, the only channel where
+    /// secrets may travel: arguments are visible in process lists and API audit logs.
+    ///
+    /// Stdin is never closed, because before `v5.channel.k8s.io` closing it drops the connection
+    /// along with the pending output: the script must end its interpreter itself (`\q`, `QUIT`).
+    pub fn exec_script(
+        &self,
+        target: &ExecTarget<'_>,
+        command: &[String],
+        script: &str,
+        timeout: Duration,
+    ) -> Result<ExecOutput> {
+        let ExecTarget {
+            namespace,
+            pod,
+            container,
+        } = *target;
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        // The buffer holds the whole script: writing never blocks on a process that exited early.
+        let params = AttachParams::default()
+            .container(container)
+            .stdin(true)
+            .stdout(true)
+            .stderr(true)
+            .max_stdin_buf_size(script.len().max(1));
+        let run = async {
+            let mut process = api.exec(pod, command, &params).await?;
+            let status = process.take_status().context("statut indisponible")?;
+            let mut stdin = process.stdin().context("stdin indisponible")?;
+            let mut stdout = process.stdout().context("stdout indisponible")?;
+            let mut stderr = process.stderr().context("stderr indisponible")?;
+            stdin.write_all(script.as_bytes()).await?;
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err))?;
+            let status = status.await.context("connexion fermée avant le statut")?;
+            let failure = (status.status.as_deref() != Some("Success")).then(|| {
+                status
+                    .message
+                    .unwrap_or_else(|| "échec sans message du kubelet".to_string())
+            });
+            anyhow::Ok(ExecOutput {
+                stdout: String::from_utf8_lossy(&out).into_owned(),
+                stderr: String::from_utf8_lossy(&err).into_owned(),
+                failure,
+            })
+        };
+        self.rt
+            .block_on(async { tokio::time::timeout(timeout, run).await })
+            .with_context(|| format!("Délai de {} s dépassé", timeout.as_secs()))
+            .and_then(|result| result)
+            .with_context(|| format!("Exécution dans {namespace}/{pod} ({container}) impossible"))
+    }
+
     /// Lists Services in a namespace.
     pub fn list_services(&self, namespace: &str) -> Result<Vec<ServiceSummary>> {
         let api: Api<Service> = Api::namespaced(self.client.clone(), namespace);
@@ -546,6 +634,20 @@ impl OasysKubeClient {
     }
 }
 
+/// Ready and not being deleted: the only state in which a command can be executed safely.
+fn pod_is_ready(pod: &Pod) -> bool {
+    pod.metadata.deletion_timestamp.is_none()
+        && pod
+            .status
+            .as_ref()
+            .and_then(|status| status.conditions.as_ref())
+            .is_some_and(|conditions| {
+                conditions
+                    .iter()
+                    .any(|c| c.type_ == "Ready" && c.status == "True")
+            })
+}
+
 fn resolve_ingress_backend(
     namespace: &str,
     backend: &IngressBackend,
@@ -591,6 +693,28 @@ pub fn parse_yaml_documents(raw: &str) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pod_is_usable_only_when_ready_and_not_terminating() {
+        let pod = |ready: &str, deleted: bool| -> Pod {
+            let mut metadata = serde_json::json!({ "name": "oasys-postgres-1" });
+            if deleted {
+                metadata["deletionTimestamp"] = "2026-12-15T10:00:00Z".into();
+            }
+            serde_json::from_value(serde_json::json!({
+                "metadata": metadata,
+                "status": { "conditions": [
+                    { "type": "PodScheduled", "status": "True" },
+                    { "type": "Ready", "status": ready },
+                ]},
+            }))
+            .unwrap()
+        };
+        assert!(pod_is_ready(&pod("True", false)));
+        assert!(!pod_is_ready(&pod("False", false)));
+        assert!(!pod_is_ready(&pod("True", true)));
+        assert!(!pod_is_ready(&Pod::default()));
+    }
 
     #[test]
     fn parses_core_and_grouped_gvks() {

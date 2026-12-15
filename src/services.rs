@@ -203,7 +203,7 @@ pub fn render_postgres_provisioning_sql(pg: &PostgresBinding) -> String {
     let mut lines = vec![
         format!("-- Provisioning PostgreSQL strict pour {}", pg.database),
         format!(
-            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{}') THEN CREATE ROLE {} WITH LOGIN PASSWORD '{}' CONNECTION LIMIT {}; ELSE ALTER ROLE {} WITH PASSWORD '{}' CONNECTION LIMIT {}; END IF; END $$;",
+            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{}') THEN CREATE ROLE {} WITH LOGIN PASSWORD '{}' CONNECTION LIMIT {}; ELSE ALTER ROLE {} WITH LOGIN PASSWORD '{}' CONNECTION LIMIT {}; END IF; END $$;",
             pg.username,
             pg.username,
             pg.password,
@@ -246,8 +246,9 @@ pub fn render_redis_acl(redis: &RedisBinding) -> String {
     } else {
         "+@all -@dangerous -@admin"
     };
+    // `KEYS` belongs to @dangerous: allowing it takes an explicit rule after the category is removed.
     let keys_rule = if redis.allow_keys_command {
-        ""
+        " +keys"
     } else {
         " -keys"
     };
@@ -460,6 +461,11 @@ services:
         let acl = render_redis_acl(creds.redis.as_ref().unwrap());
         assert!(acl.contains("~disblock:dev:*"));
         assert!(acl.contains("-@dangerous -@admin -keys"));
+        let with_keys = render_redis_acl(&RedisBinding {
+            allow_keys_command: true,
+            ..creds.redis.clone().unwrap()
+        });
+        assert!(with_keys.contains("-@dangerous -@admin +keys\nACL SAVE"));
 
         let _ = fs::remove_dir_all(&paths.root);
     }
