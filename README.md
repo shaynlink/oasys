@@ -76,6 +76,9 @@ passwords are sent to the backend pod over stdin, never as command arguments.
 the scripts, passwords included. Disabling a service or deleting a project does
 not drop its role, database, or ACL user.
 
+On a cluster without Cilium, such as Oasys CRI, `env apply` leaves out the
+`CiliumNetworkPolicy` and applies the standard `NetworkPolicy`.
+
 ## Choose and start a runtime
 
 ### `apple/container` Kubernetes

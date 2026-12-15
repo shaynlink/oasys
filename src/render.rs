@@ -2,7 +2,7 @@ use crate::config::Manifest;
 use crate::dns::DnsStore;
 use crate::internal_db::{InternalDb, SPACE_ENVIRONMENTS};
 use crate::kube_client::OasysKubeClient;
-use crate::network::render_network_manifests;
+use crate::network::{render_network_manifests, without_cilium_policies};
 use crate::pki::{init_root_ca, issue_domain_cert};
 use crate::platform::{PlatformComponent, PlatformInstallOptions, install_platform, run_helm};
 use crate::platform_shared::ensure_platform_secrets;
@@ -243,6 +243,7 @@ pub fn apply_environment(paths: &OasysPaths, manifest: &Manifest, dry_run: bool)
         for f in &k8s_files {
             println!("  kubectl apply --server-side -f {}", f.display());
         }
+        println!("  # CiliumNetworkPolicy écartées si le cluster ne sert pas cilium.io");
         for args in &runner_installs {
             run_helm(args, true)?;
         }
@@ -259,9 +260,21 @@ pub fn apply_environment(paths: &OasysPaths, manifest: &Manifest, dry_run: bool)
     let client = OasysKubeClient::connect(None)?;
     provision_backends(&client, &bundle.credentials, &valkey_admin_password)?;
     InternalDb::open(paths)?.record_audit("env_provision", &manifest.namespace())?;
+    // Sans Cilium (`oasys cri`), oasys-net applique les NetworkPolicy standard.
+    let cilium = client.serves_api_group("cilium.io")?;
+    if !cilium {
+        println!("  cluster sans Cilium : CiliumNetworkPolicy écartées, NetworkPolicy appliquées");
+    }
     for f in k8s_files {
+        let rendered = fs::read_to_string(f)
+            .with_context(|| format!("Lecture de {} impossible", f.display()))?;
+        let yaml = if cilium {
+            rendered
+        } else {
+            without_cilium_policies(&rendered)
+        };
         for label in client
-            .apply_yaml_file(f)
+            .apply_yaml_str(&yaml)
             .with_context(|| format!("Application de {} impossible", f.display()))?
         {
             println!("  applied {label}");

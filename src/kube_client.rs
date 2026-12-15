@@ -166,6 +166,15 @@ impl OasysKubeClient {
         Ok(resolved)
     }
 
+    /// Whether the cluster serves an API group. A failed lookup is an error, never an absence.
+    pub fn serves_api_group(&self, group: &str) -> Result<bool> {
+        let groups = self
+            .rt
+            .block_on(self.client.list_api_groups())
+            .context("Lecture des groupes d'API du cluster impossible")?;
+        Ok(groups.groups.iter().any(|served| served.name == group))
+    }
+
     /// Parses and Server-Side Applies every Kubernetes document in a YAML file (`fieldManager=oasys`, `force=true`).
     pub fn apply_yaml_file(&self, path: &Path) -> Result<Vec<String>> {
         let raw = fs::read_to_string(path)
