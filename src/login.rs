@@ -19,7 +19,7 @@ use time::OffsetDateTime;
 
 use crate::cri_infra::CriLayout;
 use crate::kube_client::OasysKubeClient;
-use crate::platform_shared::oidc_issuer;
+use crate::platform_shared::{HEADLAMP_CLIENT_ID, oidc_issuer};
 use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
 
 /// Client public de Dex utilisé par la CLI (pas de secret : flux device code).
@@ -422,13 +422,17 @@ pub fn grant(paths: &OasysPaths, email: &str, role: &str) -> Result<()> {
     Ok(())
 }
 
-/// Configuration JWT de l'apiserver : jetons Dex du client CLI, nom d'utilisateur = e-mail.
+/// Configuration JWT de l'apiserver : jetons Dex de la CLI et de Headlamp, nom d'utilisateur =
+/// e-mail.
 fn render_apiserver_auth(tld: &str, root_ca_pem: Option<&str>) -> String {
     let jwt = match root_ca_pem {
         Some(ca) => json!([{
             "issuer": {
                 "url": oidc_issuer(tld),
-                "audiences": [CLI_CLIENT_ID],
+                // Headlamp obtains an ID token whose `aud` is its OIDC client ID. Accepting
+                // only the CLI audience makes an otherwise successful Headlamp OIDC login fail
+                // when its bearer token is forwarded to the Kubernetes API.
+                "audiences": [CLI_CLIENT_ID, HEADLAMP_CLIENT_ID],
                 "certificateAuthority": ca
             },
             "claimMappings": {
@@ -550,12 +554,15 @@ mod tests {
     }
 
     #[test]
-    fn apiserver_trusts_dex_cli_tokens() {
+    fn apiserver_trusts_dex_cli_and_headlamp_tokens() {
         let cfg: Value =
             serde_json::from_str(&render_apiserver_auth("oasys", Some("PEM"))).unwrap();
         let jwt = &cfg["jwt"][0];
         assert_eq!(jwt["issuer"]["url"], "https://dex.oasys/dex");
-        assert_eq!(jwt["issuer"]["audiences"], json!([CLI_CLIENT_ID]));
+        assert_eq!(
+            jwt["issuer"]["audiences"],
+            json!([CLI_CLIENT_ID, HEADLAMP_CLIENT_ID])
+        );
         assert_eq!(jwt["claimMappings"]["username"]["claim"], "email");
         let empty: Value = serde_json::from_str(&render_apiserver_auth("", None)).unwrap();
         assert_eq!(empty["jwt"], json!([]));

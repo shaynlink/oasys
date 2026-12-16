@@ -180,6 +180,9 @@ pub struct OidcClient {
     pub callback_path: &'static str,
 }
 
+/// Audience of the ID tokens issued for the Headlamp web client.
+pub const HEADLAMP_CLIENT_ID: &str = "headlamp";
+
 pub const OIDC_CLIENTS: &[OidcClient] = &[
     OidcClient {
         component: PlatformComponent::OAuth2Proxy,
@@ -197,7 +200,7 @@ pub const OIDC_CLIENTS: &[OidcClient] = &[
     },
     OidcClient {
         component: PlatformComponent::Headlamp,
-        id: "headlamp",
+        id: HEADLAMP_CLIENT_ID,
         name: "Headlamp",
         host: "headlamp",
         callback_path: "/oidc-callback",
