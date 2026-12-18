@@ -889,6 +889,13 @@ fn run_cli(cli: Cli) -> Result<()> {
             CriCommand::Up(args) => cri_cluster::up(&paths, &cri_options(args))?,
             CriCommand::Run(args) => cri_cluster::run(&paths, &cri_options(args))?,
             CriCommand::Down { purge } => cri_cluster::down(&paths, purge)?,
+            CriCommand::RecoverNetwork { dry_run, timeout } => cri_cluster::recover_network(
+                &paths,
+                cri_cluster::RecoverNetworkOptions {
+                    dry_run,
+                    timeout: std::time::Duration::from_secs(timeout),
+                },
+            )?,
             CriCommand::Status => cri_cluster::status(&paths)?,
         },
         Command::Service { action } => match action {

@@ -17,6 +17,7 @@ use kube::Api;
 use kube::api::ListParams;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -53,6 +54,15 @@ pub struct UpOptions {
     pub csi_bin: Option<PathBuf>,
     /// Runtime Darwin activé, avec son utilisateur dédié éventuel (ADR-012).
     pub darwin_runtime: Option<Option<String>>,
+}
+
+/// Options de la récupération explicite du service macOS qui tient les réseaux vmnet.
+#[derive(Debug, Clone, Copy)]
+pub struct RecoverNetworkOptions {
+    /// Conserve les diagnostics mais ne modifie pas le service macOS.
+    pub dry_run: bool,
+    /// Attente maximale du retour du nœud et de son bail après le redémarrage.
+    pub timeout: Duration,
 }
 
 struct Network {
@@ -520,6 +530,101 @@ pub fn wait_ready(paths: &OasysPaths, timeout: Duration) -> Result<()> {
     }))
 }
 
+/// Récupère un réseau vmnet laissé en échec par `InternetSharing`.
+///
+/// `vmnet_network_create` délègue la création du réseau partagé à ce service système. Quand il
+/// conserve une réservation après la mort d'oasys-vmd, ni les retries du superviseur ni un autre
+/// CIDR ne peuvent la libérer. La commande est volontairement explicite : elle demande `sudo`,
+/// ne touche ni aux disques ni aux données Kubernetes, et laisse l'agent `oasys cri run` relancer
+/// le cluster normalement.
+pub fn recover_network(paths: &OasysPaths, options: RecoverNetworkOptions) -> Result<()> {
+    let layout = CriLayout::new(paths);
+    let diagnostic = write_vmnet_diagnostic(&layout)?;
+    println!("diagnostic vmnet enregistré : {}", diagnostic.display());
+
+    if options.dry_run {
+        println!("simulation : exécuterait `sudo /usr/bin/killall InternetSharing`");
+        return Ok(());
+    }
+
+    println!("redémarrage du service réseau macOS (mot de passe administrateur requis)…");
+    let status = Command::new("sudo")
+        .args(["/usr/bin/killall", "InternetSharing"])
+        .status()
+        .context("exécution de `sudo /usr/bin/killall InternetSharing` impossible")?;
+    if !status.success() {
+        bail!("InternetSharing n'a pas pu être redémarré (statut {status})");
+    }
+
+    println!("InternetSharing redémarré ; attente de l'API Kubernetes et du nœud…");
+    wait_for_recovered_node(paths, options.timeout)?;
+    println!("✔ réseau vmnet récupéré : l'API Kubernetes et oasys-node sont prêts");
+    Ok(())
+}
+
+fn wait_for_recovered_node(paths: &OasysPaths, timeout: Duration) -> Result<()> {
+    let layout = CriLayout::new(paths);
+    let since = Timestamp::now();
+    runtime()?.block_on(wait_for("nœud oasys-node", timeout, move || {
+        let layout = layout.clone();
+        async move {
+            match kube(&layout).await {
+                Ok(client) => node_alive(&client, since).await,
+                Err(_) => false,
+            }
+        }
+    }))
+}
+
+fn write_vmnet_diagnostic(layout: &CriLayout) -> Result<PathBuf> {
+    use std::fmt::Write as _;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("horloge système antérieure à Unix epoch")?
+        .as_secs();
+    let path = layout
+        .dir("diagnostics")
+        .join(format!("vmnet-{timestamp}.txt"));
+    let mut report = format!(
+        "Oasys vmnet recovery diagnostic\n\nVMD log: {}\n\n",
+        layout.log_file("oasys-vmd").display()
+    );
+    for (program, args) in [
+        ("/sbin/ifconfig", vec!["-a"]),
+        ("/usr/sbin/netstat", vec!["-rn", "-f", "inet"]),
+    ] {
+        let _ = writeln!(report, "$ {program} {}", args.join(" "));
+        match Command::new(program).args(&args).output() {
+            Ok(output) => {
+                report.push_str(&String::from_utf8_lossy(&output.stdout));
+                if !output.stderr.is_empty() {
+                    report.push_str(&String::from_utf8_lossy(&output.stderr));
+                }
+                let _ = writeln!(report, "[exit: {}]\n", output.status);
+            }
+            Err(error) => {
+                let _ = writeln!(report, "[impossible d'exécuter : {error}]\n");
+            }
+        }
+    }
+    if let Ok(vmd_log) = std::fs::read_to_string(layout.log_file("oasys-vmd")) {
+        let _ = writeln!(report, "\n--- dernières erreurs vmnet ---");
+        let vmnet_errors: Vec<_> = vmd_log
+            .lines()
+            .rev()
+            .filter(|line| line.contains("vmnet_"))
+            .take(40)
+            .collect();
+        for line in vmnet_errors.into_iter().rev() {
+            let _ = writeln!(report, "{line}");
+        }
+    }
+    write_file_ensuring_parent(&path, &report)?;
+    Ok(path)
+}
+
 /// Intervalle entre deux vérifications du mode supervisé.
 const SUPERVISE_INTERVAL: Duration = Duration::from_secs(15);
 /// Attente avant un nouvel essai quand le démarrage échoue (registre pas encore prêt…).
@@ -803,6 +908,25 @@ mod tests {
         assert_eq!(net.gateway, Ipv4Addr::new(10, 244, 0, 1));
         assert_eq!(net.control_plane, Ipv4Addr::new(10, 244, 255, 254));
         assert_eq!(net.node, Ipv4Addr::new(10, 244, 255, 253));
+    }
+
+    #[test]
+    fn vmnet_recovery_diagnostic_keeps_recent_vmnet_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = CriLayout {
+            root: dir.path().to_path_buf(),
+        };
+        layout.ensure().expect("layout");
+        std::fs::write(
+            layout.log_file("oasys-vmd"),
+            "info\nError: vmnet_network_create: vmnet_return_t(rawValue: 1001)\n",
+        )
+        .expect("vmd log");
+
+        let diagnostic = write_vmnet_diagnostic(&layout).expect("diagnostic");
+        let contents = std::fs::read_to_string(diagnostic).expect("contents");
+        assert!(contents.contains("vmnet_network_create"));
+        assert!(contents.contains("/sbin/ifconfig -a"));
     }
 
     #[test]

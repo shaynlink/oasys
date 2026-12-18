@@ -60,11 +60,13 @@ Pannes courantes :
 - **`vmnet_network_create: … 1001`** dans `oasys-vmd.log` : macOS n'a pas encore libéré le
   réseau 10.244.0.0/16 de l'oasys-vmd précédent. D'ordinaire c'est l'affaire de quelques
   secondes, et `oasys cri run` réessaie toutes les 30 s. Si l'erreur dure plus de quelques
-  minutes, relever l'état puis relancer le service réseau de macOS (le cluster repart seul) :
+  minutes, lancer la récupération : elle enregistre `ifconfig`, les routes et les dernières
+  erreurs vmnet, demande le mot de passe administrateur uniquement pour redémarrer
+  `InternetSharing`, puis attend que l'API et le nœud reviennent :
   ```bash
-  ifconfig -a > ~/vmnet-ifconfig.txt; netstat -rn -f inet > ~/vmnet-routes.txt
-  sudo killall InternetSharing
+  oasys cri recover-network
   ```
+  Pour inspecter l'action sans modifier macOS : `oasys cri recover-network --dry-run`.
 
 ## Infra permanente (launchd)
 Registre, cluster et gateway tournent en agents launchd de ta session : relancés s'ils tombent,
