@@ -217,6 +217,15 @@ pub enum CriCommand {
         #[arg(long)]
         purge: bool,
     },
+    /// Rétablit le réseau vmnet après une erreur `vmnet_network_create: 1001`
+    RecoverNetwork {
+        /// Ne fait pas le redémarrage privilégié ; écrit seulement le diagnostic et affiche l'action
+        #[arg(long)]
+        dry_run: bool,
+        /// Secondes maximales à attendre que l'API et le nœud reviennent
+        #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..=900))]
+        timeout: u64,
+    },
     /// Démons, VM, nœud et pods
     Status,
 }
