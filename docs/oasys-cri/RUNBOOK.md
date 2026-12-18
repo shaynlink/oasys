@@ -59,14 +59,31 @@ Pannes courantes :
   `/var/lib/oasys/volumes/<pv>` (ADR-007).
 - **`vmnet_network_create: … 1001`** dans `oasys-vmd.log` : macOS n'a pas encore libéré le
   réseau 10.244.0.0/16 de l'oasys-vmd précédent. D'ordinaire c'est l'affaire de quelques
-  secondes, et `oasys cri run` réessaie toutes les 30 s. Si l'erreur dure plus de quelques
-  minutes, lancer la récupération : elle enregistre `ifconfig`, les routes et les dernières
-  erreurs vmnet, demande le mot de passe administrateur uniquement pour redémarrer
-  `InternetSharing`, puis attend que l'API et le nœud reviennent :
+  secondes. L'agent de cluster réessaie toutes les 30 s ; après trois échecs vmnet consécutifs,
+  il conserve un diagnostic et tente de relancer `InternetSharing`. Un agent launchd ne peut
+  jamais afficher une demande de mot de passe : cette récupération automatique n'est active que
+  si l'autorisation sudo *exactement limitée* ci-dessous a été ajoutée. Sinon, l'agent consigne
+  une erreur actionnable et continue ses essais sans modifier macOS :
+  ```bash
+  sudo visudo -f /etc/sudoers.d/oasys-vmnet
+  # Remplacer <macos-user> par le compte qui exécute oasys :
+  <macos-user> ALL=(root) NOPASSWD: /usr/bin/killall InternetSharing
+  ```
+  Sans cette opt-in, ou pour déclencher la réparation immédiatement, lancer la récupération :
+  elle enregistre `ifconfig`, les routes et les dernières erreurs vmnet, demande le mot de passe
+  administrateur uniquement pour terminer `InternetSharing` (launchd le relance, ce qui est
+  autorisé avec SIP), redémarre ensuite l'agent de cluster pour recréer les micro-VM et leurs
+  interfaces (les volumes et l'état Kubernetes sont conservés), puis attend que l'API et le nœud
+  reviennent :
   ```bash
   oasys cri recover-network
   ```
   Pour inspecter l'action sans modifier macOS : `oasys cri recover-network --dry-run`.
+- **`The storage device attachment is invalid.`** : une micro-VM précédente a laissé son helper
+  Apple Virtualization ouvert. À l'arrêt normal, Oasys supprime les VM, arrête les démons puis
+  termine seulement les helpers orphelins (PPID 1) qui tiennent un `.ext4` sous
+  `~/.oasys/cri/infra`. Après un crash, le superviseur détecte cette erreur, effectue ce même
+  nettoyage et recrée le cluster. Les volumes, la base kine et les images ne sont jamais effacés.
 
 ## Infra permanente (launchd)
 Registre, cluster et gateway tournent en agents launchd de ta session : relancés s'ils tombent,
