@@ -532,20 +532,29 @@ pub fn recover_network(paths: &OasysPaths, options: RecoverNetworkOptions) -> Re
     println!("diagnostic vmnet enregistré : {}", diagnostic.display());
 
     if options.dry_run {
-        println!("simulation : exécuterait `sudo /usr/bin/killall InternetSharing`");
+        println!(
+            "simulation : exécuterait `sudo launchctl kickstart -k system/com.apple.NetworkSharing`"
+        );
         return Ok(());
     }
 
     println!("redémarrage du service réseau macOS (mot de passe administrateur requis)…");
     let status = Command::new("sudo")
-        .args(["/usr/bin/killall", "InternetSharing"])
+        .args([
+            "/bin/launchctl",
+            "kickstart",
+            "-k",
+            "system/com.apple.NetworkSharing",
+        ])
         .status()
-        .context("exécution de `sudo /usr/bin/killall InternetSharing` impossible")?;
+        .context(
+            "exécution de `sudo launchctl kickstart -k system/com.apple.NetworkSharing` impossible",
+        )?;
     if !status.success() {
-        bail!("InternetSharing n'a pas pu être redémarré (statut {status})");
+        bail!("NetworkSharing n'a pas pu être redémarré (statut {status})");
     }
 
-    println!("InternetSharing redémarré ; attente de l'API Kubernetes et du nœud…");
+    println!("NetworkSharing redémarré ; attente de l'API Kubernetes et du nœud…");
     wait_for_recovered_node(paths, options.timeout)?;
     println!("✔ réseau vmnet récupéré : l'API Kubernetes et oasys-node sont prêts");
     Ok(())
