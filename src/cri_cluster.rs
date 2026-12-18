@@ -7,6 +7,7 @@ use crate::cri_infra::{
 };
 use crate::cri_pki::{ClusterIdentity, copy_pki_files, ensure_pki, kubeconfig};
 use crate::kube_client::OasysKubeClient;
+use crate::service::{self, Agent};
 use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
 use anyhow::{Context, Result, bail};
 use k8s_openapi::api::coordination::v1::Lease;
@@ -524,8 +525,9 @@ pub fn wait_ready(paths: &OasysPaths, timeout: Duration) -> Result<()> {
 /// `vmnet_network_create` délègue la création du réseau partagé à ce service système. Quand il
 /// conserve une réservation après la mort d'oasys-vmd, ni les retries du superviseur ni un autre
 /// CIDR ne peuvent la libérer. La commande est volontairement explicite : elle demande `sudo`,
-/// ne touche ni aux disques ni aux données Kubernetes, et laisse l'agent `oasys cri run` relancer
-/// le cluster normalement.
+/// ne touche ni aux disques ni aux données Kubernetes. Il redémarre ensuite l'agent de cluster :
+/// les micro-VM ont perdu leur interface lors du redémarrage de `NetworkSharing` et doivent être
+/// recréées, tandis que les volumes et l'état Kubernetes sont conservés.
 pub fn recover_network(paths: &OasysPaths, options: RecoverNetworkOptions) -> Result<()> {
     let layout = CriLayout::new(paths);
     let diagnostic = write_vmnet_diagnostic(&layout)?;
@@ -533,7 +535,8 @@ pub fn recover_network(paths: &OasysPaths, options: RecoverNetworkOptions) -> Re
 
     if options.dry_run {
         println!(
-            "simulation : exécuterait `sudo launchctl kickstart -k system/com.apple.NetworkSharing`"
+            "simulation : exécuterait `sudo launchctl kickstart -k system/com.apple.NetworkSharing`, \
+             puis `oasys service restart cluster`"
         );
         return Ok(());
     }
@@ -554,7 +557,10 @@ pub fn recover_network(paths: &OasysPaths, options: RecoverNetworkOptions) -> Re
         bail!("NetworkSharing n'a pas pu être redémarré (statut {status})");
     }
 
-    println!("NetworkSharing redémarré ; attente de l'API Kubernetes et du nœud…");
+    println!("NetworkSharing redémarré ; recréation des micro-VM du cluster…");
+    service::restart(Agent::Cluster)
+        .context("redémarrage de l'agent dev.oasys.cluster impossible")?;
+    println!("agent cluster relancé ; attente de l'API Kubernetes et du nœud…");
     wait_for_recovered_node(paths, options.timeout)?;
     println!("✔ réseau vmnet récupéré : l'API Kubernetes et oasys-node sont prêts");
     Ok(())

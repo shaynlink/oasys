@@ -62,7 +62,9 @@ Pannes courantes :
   secondes, et `oasys cri run` réessaie toutes les 30 s. Si l'erreur dure plus de quelques
   minutes, lancer la récupération : elle enregistre `ifconfig`, les routes et les dernières
   erreurs vmnet, demande le mot de passe administrateur uniquement pour redémarrer
-  `NetworkSharing`, puis attend que l'API et le nœud reviennent :
+  `NetworkSharing`, redémarre ensuite l'agent de cluster pour recréer les micro-VM et leurs
+  interfaces (les volumes et l'état Kubernetes sont conservés), puis attend que l'API et le
+  nœud reviennent :
   ```bash
   oasys cri recover-network
   ```
