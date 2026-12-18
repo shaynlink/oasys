@@ -61,8 +61,23 @@ cargo run -- env plan-services --file examples/oasys.yaml --write-env .env.oasys
 ```
 
 By default, `oasys.yaml` isolates the namespace, PostgreSQL role, and Valkey
-keys for each project/environment. `env apply` then applies the environment,
-updates its DNS routes, and provisions access to shared backends.
+keys for each project/environment. `env apply` installs the shared backends the
+manifest needs, updates the DNS routes, waits for PostgreSQL and Valkey to be
+ready, then provisions the project on them before applying its manifests:
+
+- PostgreSQL: role `u_<project>_<environment>`, database
+  `db_<project>_<environment>`, connection limit, and extensions;
+- Valkey: ACL user `u_<project>_<environment>` restricted to
+  `<project>:<environment>:*`, persisted with `ACL SAVE`.
+
+This step is idempotent and runs again on every `env apply`. Scripts and
+passwords are sent to the backend pod over stdin, never as command arguments.
+`env apply --dry-run` only announces the step, and `env plan-services` prints
+the scripts, passwords included. Disabling a service or deleting a project does
+not drop its role, database, or ACL user.
+
+On a cluster without Cilium, such as Oasys CRI, `env apply` leaves out the
+`CiliumNetworkPolicy` and applies the standard `NetworkPolicy`.
 
 ## Choose and start a runtime
 

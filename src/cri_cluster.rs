@@ -7,6 +7,7 @@ use crate::cri_infra::{
 };
 use crate::cri_pki::{ClusterIdentity, copy_pki_files, ensure_pki, kubeconfig};
 use crate::kube_client::OasysKubeClient;
+use crate::platform_shared::{coredns_exact_name_rewrites, ensure_coredns_rewrite};
 use crate::service::{self, Agent};
 use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
 use anyhow::{Context, Result, bail};
@@ -423,8 +424,18 @@ pub fn up(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
     })?;
 
     let kube_admin = OasysKubeClient::connect_kubeconfig(&layout.kubeconfig(), "oasys-cri")?;
+    // Applying the bootstrap ConfigMap owns `data.Corefile` through SSA. Preserve Oasys'
+    // existing public-to-Service rewrites before that apply, otherwise a `cri up` would make
+    // in-cluster OIDC clients resolve `dex.<tld>` through the host resolver again.
+    let coredns_rewrites = kube_admin
+        .configmap_value("kube-system", "coredns", "Corefile")?
+        .map(|corefile| coredns_exact_name_rewrites(&corefile))
+        .unwrap_or_default();
     kube_admin.apply_yaml_str(RUNTIME_CLASS)?;
     kube_admin.apply_yaml_str(&COREDNS.replace("{{CLUSTER_DNS}}", CLUSTER_DNS))?;
+    for (public, service) in coredns_rewrites {
+        ensure_coredns_rewrite(&kube_admin, &public, &service)?;
+    }
     for url in SNAPSHOT_CRDS {
         kube_admin
             .apply_yaml_url(url)
