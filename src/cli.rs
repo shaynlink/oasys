@@ -487,7 +487,7 @@ pub enum EnvCommand {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
-    /// Applique l'environnement dans le cluster (ou --dry-run) et met à jour le DNS + TLS
+    /// Provisionne le projet sur Postgres/Valkey partagés, applique l'environnement (ou --dry-run) et met à jour DNS + TLS
     Apply {
         #[arg(short, long, default_value = "oasys.yaml")]
         file: PathBuf,

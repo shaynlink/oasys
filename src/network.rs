@@ -397,7 +397,7 @@ fn cilium_installed() -> Result<bool> {
 
 /// Documents YAML sans les `CiliumNetworkPolicy` (cluster sans Cilium, comme `oasys cri` dont
 /// oasys-net applique les NetworkPolicy standard).
-fn without_cilium_policies(yaml: &str) -> String {
+pub fn without_cilium_policies(yaml: &str) -> String {
     let mut docs = Vec::new();
     let mut current = Vec::new();
     for line in yaml.lines().chain(std::iter::once("---")) {
@@ -457,6 +457,28 @@ mod tests {
         assert!(!kept.contains("CiliumNetworkPolicy"));
         assert!(kept.contains("kind: Namespace") && kept.contains("kind: NetworkPolicy"));
         assert_eq!(kept.matches("\n---\n").count(), 1);
+    }
+
+    #[test]
+    fn a_project_keeps_its_standard_isolation_without_cilium() {
+        let mut manifest: Manifest = serde_yaml_ng::from_str(
+            "version: v1\nproject: demo\nenvironment: dev\ndomain:\n  host: demo\n  tld: oasys\nnetwork:\n  mode: strict\n",
+        )
+        .unwrap();
+        for mode in [
+            NetworkMode::Strict,
+            NetworkMode::InterNamespaces,
+            NetworkMode::Local,
+        ] {
+            manifest.network.mode = mode;
+            let kept = without_cilium_policies(&render_network_manifests(&manifest));
+            let kinds: Vec<String> = crate::kube_client::parse_yaml_documents(&kept)
+                .unwrap()
+                .iter()
+                .map(|doc| doc["kind"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(kinds, ["Namespace", "NetworkPolicy"]);
+        }
     }
 
     #[test]

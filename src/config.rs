@@ -433,6 +433,10 @@ impl Manifest {
             }
         }
 
+        for extension in self.services.postgres.iter().flat_map(|p| &p.extensions) {
+            validate_prefix("services.postgres.extensions", extension)?;
+        }
+
         if let Some(prefix) = self
             .services
             .nats
@@ -698,6 +702,24 @@ workloads:
         assert!(matches!(
             m2.validate(),
             Err(ConfigError::ForbiddenLocalDomain(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_postgres_extensions_that_would_escape_the_provisioning_sql() {
+        let mut m: Manifest =
+            serde_yaml_ng::from_str(&sample_yaml("oasys", "api.disblock.oasys")).unwrap();
+        let postgres = |extension: &str| PostgresServiceConfig {
+            enabled: true,
+            connection_limit: 20,
+            extensions: vec![extension.into()],
+        };
+        m.services.postgres = Some(postgres("uuid-ossp"));
+        m.validate().unwrap();
+        m.services.postgres = Some(postgres("x\"; DROP DATABASE oasys; --"));
+        assert!(matches!(
+            m.validate(),
+            Err(ConfigError::InvalidPrefix { .. })
         ));
     }
 
