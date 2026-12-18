@@ -535,7 +535,7 @@ pub fn recover_network(paths: &OasysPaths, options: RecoverNetworkOptions) -> Re
 
     if options.dry_run {
         println!(
-            "simulation : exécuterait `sudo launchctl kickstart -k system/com.apple.NetworkSharing`, \
+            "simulation : exécuterait `sudo killall InternetSharing`, \
              puis `oasys service restart cluster`"
         );
         return Ok(());
@@ -543,21 +543,18 @@ pub fn recover_network(paths: &OasysPaths, options: RecoverNetworkOptions) -> Re
 
     println!("redémarrage du service réseau macOS (mot de passe administrateur requis)…");
     let status = Command::new("sudo")
-        .args([
-            "/bin/launchctl",
-            "kickstart",
-            "-k",
-            "system/com.apple.NetworkSharing",
-        ])
+        .args(["/usr/bin/killall", "InternetSharing"])
         .status()
-        .context(
-            "exécution de `sudo launchctl kickstart -k system/com.apple.NetworkSharing` impossible",
-        )?;
-    if !status.success() {
-        bail!("NetworkSharing n'a pas pu être redémarré (statut {status})");
+        .context("exécution de `sudo killall InternetSharing` impossible")?;
+    match status.code() {
+        Some(0) => {}
+        // Le démon peut être inactif entre deux demandes vmnet. Dans ce cas, launchd en créera
+        // une nouvelle instance lorsque l'agent de cluster recréera son réseau.
+        Some(1) => println!("InternetSharing n'était pas actif ; poursuite de la récupération…"),
+        _ => bail!("InternetSharing n'a pas pu être arrêté (statut {status})"),
     }
 
-    println!("NetworkSharing redémarré ; recréation des micro-VM du cluster…");
+    println!("InternetSharing relancé par macOS ; recréation des micro-VM du cluster…");
     service::restart(Agent::Cluster)
         .context("redémarrage de l'agent dev.oasys.cluster impossible")?;
     println!("agent cluster relancé ; attente de l'API Kubernetes et du nœud…");

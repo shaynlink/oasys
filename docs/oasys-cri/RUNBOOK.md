@@ -61,8 +61,9 @@ Pannes courantes :
   réseau 10.244.0.0/16 de l'oasys-vmd précédent. D'ordinaire c'est l'affaire de quelques
   secondes, et `oasys cri run` réessaie toutes les 30 s. Si l'erreur dure plus de quelques
   minutes, lancer la récupération : elle enregistre `ifconfig`, les routes et les dernières
-  erreurs vmnet, demande le mot de passe administrateur uniquement pour redémarrer
-  `NetworkSharing`, redémarre ensuite l'agent de cluster pour recréer les micro-VM et leurs
+  erreurs vmnet, demande le mot de passe administrateur uniquement pour terminer
+  `InternetSharing` (launchd le relance, ce qui est autorisé avec SIP), redémarre ensuite l'agent
+  de cluster pour recréer les micro-VM et leurs
   interfaces (les volumes et l'état Kubernetes sont conservés), puis attend que l'API et le
   nœud reviennent :
   ```bash
