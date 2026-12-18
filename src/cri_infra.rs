@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use oasys_cri_state::CriStore;
 use oasys_image::{Ext4Builder, ImageRecord, ImageReference, ImageStore, Puller, RegistryAuth};
 use oasys_vmd_client::{VmdClient, proto};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -188,6 +188,89 @@ pub fn stop_daemon(layout: &CriLayout, daemon: &str) -> bool {
     }
     let _ = std::fs::remove_file(layout.pid_file(daemon));
     true
+}
+
+/// Termine uniquement les services XPC Virtualization orphelins qui gardent un disque Oasys
+/// ouvert après l'arrêt d'oasys-vmd. Cela évite que la recréation d'une VM échoue avec
+/// `The storage device attachment is invalid.` après un crash ou une veille du Mac.
+///
+/// Le filtre est volontairement très étroit : le processus doit être un helper Apple
+/// Virtualization, enfant de launchd (PPID 1) et tenir un fichier `.ext4` sous l'infrastructure
+/// Oasys. Aucun processus utilisateur ou disque hors de `~/.oasys/cri/infra` n'est concerné.
+pub fn terminate_orphaned_vm_helpers(layout: &CriLayout) -> Result<Vec<i32>> {
+    let mut disks = Vec::new();
+    collect_ext4_files(&layout.dir("infra"), &mut disks)?;
+    if disks.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let output = Command::new("/usr/sbin/lsof")
+        .arg("-t")
+        .args(&disks)
+        .output()
+        .context("recherche des helpers Virtualization tenant les disques Oasys")?;
+    // lsof retourne 1 lorsqu'aucun fichier demandé n'est ouvert.
+    if !output.status.success() && output.status.code() != Some(1) {
+        bail!("lsof sur les disques Oasys a échoué ({})", output.status);
+    }
+    let pids: HashSet<i32> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|pid| pid.trim().parse().ok())
+        .collect();
+    let mut orphaned = Vec::new();
+    for pid in pids {
+        let output = Command::new("/bin/ps")
+            .args(["-p", &pid.to_string(), "-o", "ppid=", "-o", "command="])
+            .output()
+            .with_context(|| format!("inspection du helper Virtualization {pid}"))?;
+        let line = String::from_utf8_lossy(&output.stdout);
+        let Some((ppid, command)) = line.trim().split_once(char::is_whitespace) else {
+            continue;
+        };
+        if ppid.trim() == "1" && is_virtualization_vm_helper(command.trim()) {
+            orphaned.push(pid);
+        }
+    }
+    orphaned.sort_unstable();
+    if orphaned.is_empty() {
+        return Ok(orphaned);
+    }
+
+    for &pid in &orphaned {
+        // SAFETY: PID obtenu de lsof, contrôlé par le filtre strict ci-dessus.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while orphaned.iter().any(|&pid| alive(pid)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    for &pid in orphaned.iter().filter(|&&pid| alive(pid)) {
+        // SAFETY: même processus explicitement identifié, après expiration de SIGTERM.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    Ok(orphaned)
+}
+
+fn is_virtualization_vm_helper(command: &str) -> bool {
+    command.contains("/System/Library/Frameworks/Virtualization.framework/")
+        && command.contains("com.apple.Virtualization.VirtualMachine")
+}
+
+fn collect_ext4_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_ext4_files(&path, files)?;
+        } else if file_type.is_file() && path.extension().is_some_and(|ext| ext == "ext4") {
+            files.push(path);
+        }
+    }
+    Ok(())
 }
 
 fn sysctl_u64(name: &str) -> Result<u64> {
@@ -606,5 +689,16 @@ mod tests {
         assert_eq!(daemon_pid(&layout, "oasys-vmd"), None);
         assert!(!stop_daemon(&layout, "oasys-vmd"));
         assert!(!layout.pid_file("oasys-vmd").exists());
+    }
+
+    #[test]
+    fn recognizes_only_apple_virtualization_vm_helpers() {
+        assert!(is_virtualization_vm_helper(
+            "/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine"
+        ));
+        assert!(!is_virtualization_vm_helper("/usr/bin/some-user-process"));
+        assert!(!is_virtualization_vm_helper(
+            "/System/Library/Frameworks/Virtualization.framework/Versions/A/Virtualization"
+        ));
     }
 }

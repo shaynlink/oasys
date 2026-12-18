@@ -3,7 +3,7 @@
 
 use crate::cri_infra::{
     CriLayout, DAEMONS, DataDisk, Infra, InfraProcess, InfraVm, daemon_pid, find_binary,
-    host_resources, start_daemon, stop_daemon,
+    host_resources, start_daemon, stop_daemon, terminate_orphaned_vm_helpers,
 };
 use crate::cri_pki::{ClusterIdentity, copy_pki_files, ensure_pki, kubeconfig};
 use crate::kube_client::OasysKubeClient;
@@ -542,17 +542,7 @@ pub fn recover_network(paths: &OasysPaths, options: RecoverNetworkOptions) -> Re
     }
 
     println!("redémarrage du service réseau macOS (mot de passe administrateur requis)…");
-    let status = Command::new("sudo")
-        .args(["/usr/bin/killall", "InternetSharing"])
-        .status()
-        .context("exécution de `sudo killall InternetSharing` impossible")?;
-    match status.code() {
-        Some(0) => {}
-        // Le démon peut être inactif entre deux demandes vmnet. Dans ce cas, launchd en créera
-        // une nouvelle instance lorsque l'agent de cluster recréera son réseau.
-        Some(1) => println!("InternetSharing n'était pas actif ; poursuite de la récupération…"),
-        _ => bail!("InternetSharing n'a pas pu être arrêté (statut {status})"),
-    }
+    stop_internet_sharing(false)?;
 
     println!("InternetSharing relancé par macOS ; recréation des micro-VM du cluster…");
     service::restart(Agent::Cluster)
@@ -630,6 +620,10 @@ fn write_vmnet_diagnostic(layout: &CriLayout) -> Result<PathBuf> {
 const SUPERVISE_INTERVAL: Duration = Duration::from_secs(15);
 /// Attente avant un nouvel essai quand le démarrage échoue (registre pas encore prêt…).
 const RETRY_DELAY: Duration = Duration::from_secs(30);
+/// Nombre de démarrages vmnet consécutifs avant une récupération réseau automatique.
+const VMNET_RECOVERY_THRESHOLD: u32 = 3;
+/// Évite de relancer InternetSharing en boucle si macOS ne peut pas réparer son état.
+const VMNET_RECOVERY_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 
 /// État du cluster vu par la supervision.
 enum Health {
@@ -684,6 +678,8 @@ pub fn run(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
         anyhow::Ok(())
     })?;
     let mut next_check = Instant::now();
+    let mut vmnet_failures: u32 = 0;
+    let mut last_vmnet_recovery: Option<Instant> = None;
     while !stop.load(Ordering::SeqCst) {
         if Instant::now() >= next_check {
             let health = rt.block_on(health(&layout, &options.registry));
@@ -699,8 +695,58 @@ pub fn run(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
                     println!("cluster incomplet : démarrage");
                 }
                 match up(paths, options) {
-                    Ok(()) => SUPERVISE_INTERVAL,
+                    Ok(()) => {
+                        vmnet_failures = 0;
+                        SUPERVISE_INTERVAL
+                    }
                     Err(error) => {
+                        if has_storage_attachment_error(&error) {
+                            eprintln!(
+                                "attachement de disque Virtualization bloqué : arrêt des VM orphelines avant le nouvel essai"
+                            );
+                            if let Err(cleanup_error) = down(paths, false) {
+                                eprintln!("nettoyage des VM incomplet : {cleanup_error:#}");
+                            }
+                        }
+                        if latest_vmd_error_is_vmnet(&layout) {
+                            vmnet_failures = vmnet_failures.saturating_add(1);
+                            let cooldown_elapsed = last_vmnet_recovery.is_none_or(|previous| {
+                                previous.elapsed() >= VMNET_RECOVERY_COOLDOWN
+                            });
+                            if vmnet_failures >= VMNET_RECOVERY_THRESHOLD && cooldown_elapsed {
+                                let diagnostic = write_vmnet_diagnostic(&layout).ok();
+                                if let Some(path) = diagnostic {
+                                    eprintln!(
+                                        "vmnet bloqué : diagnostic enregistré : {}",
+                                        path.display()
+                                    );
+                                }
+                                eprintln!(
+                                    "{vmnet_failures} échecs vmnet consécutifs : récupération automatique d'InternetSharing"
+                                );
+                                last_vmnet_recovery = Some(Instant::now());
+                                match stop_internet_sharing(true) {
+                                    Ok(()) => {
+                                        eprintln!(
+                                            "InternetSharing relancé ; recréation propre des micro-VM au prochain essai"
+                                        );
+                                        if let Err(cleanup_error) = down(paths, false) {
+                                            eprintln!(
+                                                "arrêt des VM après vmnet incomplet : {cleanup_error:#}"
+                                            );
+                                        }
+                                        vmnet_failures = 0;
+                                    }
+                                    Err(recovery_error) => eprintln!(
+                                        "récupération vmnet automatique impossible : {recovery_error:#}. \\
+                                         Lance `oasys cri recover-network` dans un terminal, ou autorise précisément \\
+                                         `sudo -n /usr/bin/killall InternetSharing` (voir le runbook)."
+                                    ),
+                                }
+                            }
+                        } else {
+                            vmnet_failures = 0;
+                        }
                         eprintln!(
                             "démarrage échoué : {error:#} — nouvel essai dans {} s",
                             RETRY_DELAY.as_secs()
@@ -715,6 +761,46 @@ pub fn run(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
     }
     println!("arrêt demandé : arrêt du cluster");
     down(paths, false)
+}
+
+fn stop_internet_sharing(non_interactive: bool) -> Result<()> {
+    let mut command = Command::new("sudo");
+    if non_interactive {
+        // Un agent launchd ne doit jamais ouvrir de demande de mot de passe sans terminal.
+        command.arg("-n");
+    }
+    let status = command
+        .args(["/usr/bin/killall", "InternetSharing"])
+        .status()
+        .context("exécution de `sudo killall InternetSharing` impossible")?;
+    match status.code() {
+        Some(0) => Ok(()),
+        // Le démon peut être inactif entre deux demandes vmnet. launchd en créera une nouvelle
+        // instance lorsque le prochain démarrage de VM demandera son réseau partagé.
+        Some(1) => {
+            println!("InternetSharing n'était pas actif ; poursuite de la récupération…");
+            Ok(())
+        }
+        _ => bail!("InternetSharing n'a pas pu être arrêté (statut {status})"),
+    }
+}
+
+fn has_storage_attachment_error(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("storage device attachment is invalid")
+}
+
+/// L'erreur la plus récente est utilisée, jamais une ancienne occurrence dans le journal : une
+/// récupération réussie suivie d'une panne différente ne doit pas relancer InternetSharing.
+fn latest_vmd_error_is_vmnet(layout: &CriLayout) -> bool {
+    std::fs::read_to_string(layout.log_file("oasys-vmd"))
+        .ok()
+        .and_then(|log| {
+            log.lines()
+                .rev()
+                .find(|line| line.contains("Error:"))
+                .map(str::to_owned)
+        })
+        .is_some_and(|line| line.contains("vmnet_network_create"))
 }
 
 pub fn down(paths: &OasysPaths, purge: bool) -> Result<()> {
@@ -735,6 +821,13 @@ pub fn down(paths: &OasysPaths, purge: bool) -> Result<()> {
         if stop_daemon(&layout, daemon) {
             println!("✔ {daemon} arrêté");
         }
+    }
+    match terminate_orphaned_vm_helpers(&layout) {
+        Ok(pids) if !pids.is_empty() => {
+            println!("✔ helpers Virtualization orphelins arrêtés : {pids:?}");
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("nettoyage des helpers Virtualization incomplet : {error:#}"),
     }
     if purge && layout.root.is_dir() {
         for entry in std::fs::read_dir(&layout.root)? {
@@ -928,6 +1021,34 @@ mod tests {
         let contents = std::fs::read_to_string(diagnostic).expect("contents");
         assert!(contents.contains("vmnet_network_create"));
         assert!(contents.contains("/sbin/ifconfig -a"));
+    }
+
+    #[test]
+    fn recognizes_recoverable_start_failures() {
+        assert!(has_storage_attachment_error(&anyhow::anyhow!(
+            "VZErrorDomain: The storage device attachment is invalid."
+        )));
+        assert!(!has_storage_attachment_error(&anyhow::anyhow!(
+            "vmnet_network_create: vmnet_return_t(rawValue: 1001)"
+        )));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = CriLayout {
+            root: dir.path().to_path_buf(),
+        };
+        layout.ensure().expect("layout");
+        std::fs::write(
+            layout.log_file("oasys-vmd"),
+            "Error: vmnet_network_create: vmnet_return_t(rawValue: 1001)\n",
+        )
+        .expect("vmd log");
+        assert!(latest_vmd_error_is_vmnet(&layout));
+        std::fs::write(
+            layout.log_file("oasys-vmd"),
+            "Error: vmnet_network_create: stale\nError: unrelated startup failure\n",
+        )
+        .expect("vmd log");
+        assert!(!latest_vmd_error_is_vmnet(&layout));
     }
 
     #[test]
