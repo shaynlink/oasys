@@ -1966,6 +1966,24 @@ fn render_ingress(
 
 fn render_cluster_rbac_yaml(spec: &ComponentSpec) -> String {
     let name = spec.service_name;
+    let kube_state_metrics_rules = if spec.id == "kube-state-metrics" {
+        r#"
+  - apiGroups: ["certificates.k8s.io"]
+    resources:
+      - certificatesigningrequests
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources:
+      - mutatingadmissionpolicies
+      - mutatingadmissionpolicybindings
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
+      - mutatingwebhookconfigurations
+      - validatingwebhookconfigurations
+    verbs: ["get", "list", "watch"]"#
+    } else {
+        ""
+    };
     let non_resource_block = if spec.needs_non_resource_metrics {
         "\n  - nonResourceURLs:\n      - \"/metrics\"\n      - \"/metrics/cadvisor\"\n    verbs: [\"get\"]"
     } else {
@@ -2036,7 +2054,7 @@ rules:
       - endpointslices
       - poddisruptionbudgets
       - ciliumnetworkpolicies
-    verbs: ["get", "list", "watch"]{non_resource_block}
+    verbs: ["get", "list", "watch"]{kube_state_metrics_rules}{non_resource_block}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -2183,5 +2201,24 @@ mod tests {
         );
         opts.image = Some("ghcr.io/acme/grafana:1".into());
         assert_eq!(opts.image_for(&spec), "ghcr.io/acme/grafana:1");
+    }
+
+    #[test]
+    fn kube_state_metrics_rbac_covers_default_collectors() {
+        let yaml = render_cluster_rbac_yaml(&component_spec(StackComponent::KubeStateMetrics));
+        for resource in [
+            "certificatesigningrequests",
+            "mutatingadmissionpolicies",
+            "mutatingadmissionpolicybindings",
+            "validatingadmissionpolicies",
+            "validatingadmissionpolicybindings",
+            "mutatingwebhookconfigurations",
+            "validatingwebhookconfigurations",
+        ] {
+            assert!(yaml.contains(resource), "missing RBAC for {resource}");
+        }
+
+        let other = render_cluster_rbac_yaml(&component_spec(StackComponent::Alloy));
+        assert!(!other.contains("certificatesigningrequests"));
     }
 }

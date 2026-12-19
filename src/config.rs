@@ -328,6 +328,22 @@ pub struct WorkloadConfig {
     pub replicas: u32,
     #[serde(default)]
     pub routes: Vec<String>,
+    /// Metrics are opt-in: a workload is not scraped unless it exposes a
+    /// Prometheus-compatible endpoint.
+    #[serde(default)]
+    pub metrics: Option<WorkloadMetricsConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkloadMetricsConfig {
+    /// Defaults to the workload's service port.
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default = "default_metrics_path")]
+    pub path: String,
+    /// Enable Grafana Alloy's CPU and memory profiling discovery annotations.
+    #[serde(default)]
+    pub profiles: bool,
 }
 
 fn default_true() -> bool {
@@ -336,6 +352,10 @@ fn default_true() -> bool {
 
 fn default_one() -> u32 {
     1
+}
+
+fn default_metrics_path() -> String {
+    "/metrics".into()
 }
 
 fn default_pg_conn_limit() -> u32 {

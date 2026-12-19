@@ -54,6 +54,10 @@ workloads:
     image: 127.0.0.1:5050/disblock/api:dev
     port: 8080
     replicas: 1
+    # Optional: only declare this when the application exposes Prometheus metrics.
+    metrics:
+      path: /metrics
+      profiles: true
     routes:
       - api.disblock.oasys
   - name: web
