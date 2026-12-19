@@ -376,27 +376,45 @@ fn render_workloads_yaml(
         };
         let env_block = format!("          env:\n{}\n", env_entries.join("\n"));
 
-        let mut extra_annotations = String::new();
+        let mut annotations = String::new();
+        if let Some(metrics) = &w.metrics {
+            let metrics_port = metrics.port.unwrap_or(w.port);
+            annotations.push_str(&format!(
+                "        prometheus.io/scrape: \"true\"\n        prometheus.io/port: \"{metrics_port}\"\n        prometheus.io/path: \"{}\"\n",
+                metrics.path
+            ));
+            if metrics.profiles {
+                annotations.push_str(&format!(
+                    "        profiles.grafana.com/memory.scrape: \"true\"\n        profiles.grafana.com/cpu.scrape: \"true\"\n        profiles.grafana.com/port: \"{metrics_port}\"\n"
+                ));
+            }
+        }
         if dapr_enabled {
-            extra_annotations.push_str(&format!(
+            annotations.push_str(&format!(
                 "        dapr.io/enabled: \"true\"\n        dapr.io/app-id: \"{}-{}\"\n        dapr.io/app-port: \"{}\"\n        dapr.io/log-level: \"info\"\n",
                 manifest.project, w.name, w.port
             ));
         }
         if openfeature_enabled {
-            extra_annotations.push_str(
+            annotations.push_str(
                 "        openfeature.dev/enabled: \"true\"\n        openfeature.dev/featureflagsource: \"oasys-flags\"\n",
             );
         }
+        let annotations_block = if annotations.is_empty() {
+            String::new()
+        } else {
+            format!("      annotations:\n{annotations}")
+        };
 
         docs.push(format!(
-            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  replicas: {replicas}\n  selector:\n    matchLabels:\n      app: {name}\n  template:\n    metadata:\n      labels:\n        app: {name}\n        oasys.dev/project: {project}\n        oasys.dev/environment: {env_name}\n      annotations:\n        prometheus.io/scrape: \"true\"\n        prometheus.io/port: \"{port}\"\n        prometheus.io/path: \"/metrics\"\n        profiles.grafana.com/memory.scrape: \"true\"\n        profiles.grafana.com/cpu.scrape: \"true\"\n        profiles.grafana.com/port: \"{port}\"\n{extra_annotations}    spec:\n      containers:\n        - name: {name}\n          image: {image}\n          ports:\n            - containerPort: {port}\n{env_block}{env_from}{ca_mount}{ca_vol}---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  selector:\n    app: {name}\n  ports:\n    - port: {port}\n      targetPort: {port}",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  replicas: {replicas}\n  selector:\n    matchLabels:\n      app: {name}\n  template:\n    metadata:\n      labels:\n        app: {name}\n        oasys.dev/project: {project}\n        oasys.dev/environment: {env_name}\n{annotations_block}    spec:\n      containers:\n        - name: {name}\n          image: {image}\n          ports:\n            - containerPort: {port}\n{env_block}{env_from}{ca_mount}{ca_vol}---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  selector:\n    app: {name}\n  ports:\n    - port: {port}\n      targetPort: {port}",
             name = w.name,
             project = manifest.project,
             env_name = manifest.environment,
             replicas = w.replicas,
             image = w.image,
-            port = w.port
+            port = w.port,
+            annotations_block = annotations_block
         ));
 
         for host in &w.routes {
@@ -633,8 +651,8 @@ workloads:
         assert!(bundle.output_dir.join("k6-loadtest.yaml").exists());
 
         let wl_yaml = fs::read_to_string(bundle.output_dir.join("05-workloads.yaml")).unwrap();
-        assert!(wl_yaml.contains("prometheus.io/scrape: \"true\""));
-        assert!(wl_yaml.contains("profiles.grafana.com/cpu.scrape: \"true\""));
+        assert!(!wl_yaml.contains("prometheus.io/scrape"));
+        assert!(!wl_yaml.contains("profiles.grafana.com/cpu.scrape"));
         assert!(wl_yaml.contains("OTEL_EXPORTER_OTLP_ENDPOINT"));
         assert!(wl_yaml.contains("PYROSCOPE_SERVER_ADDRESS"));
         assert!(wl_yaml.contains("FARO_COLLECTOR_URL"));
@@ -661,6 +679,48 @@ workloads:
                 }
             }
         }
+
+        let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn renders_opt_in_metrics_and_profiles_for_workloads() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let paths = OasysPaths {
+            root: std::env::temp_dir().join(format!("oasys-render-metrics-{nanos}")),
+        };
+        let yaml = r#"
+version: v1
+project: metrics
+environment: dev
+domain:
+  host: metrics
+  tld: test
+  tls: false
+network:
+  mode: strict
+  egress: dns-only
+workloads:
+  - name: api
+    image: registry.test/api:dev
+    port: 8080
+    metrics:
+      port: 9090
+      path: /internal/metrics
+      profiles: true
+"#;
+        let manifest: Manifest = serde_yaml_ng::from_str(yaml).unwrap();
+        let bundle = render_environment(&paths, &manifest, None).unwrap();
+        let workloads = fs::read_to_string(bundle.output_dir.join("05-workloads.yaml")).unwrap();
+
+        assert!(workloads.contains("prometheus.io/scrape: \"true\""));
+        assert!(workloads.contains("prometheus.io/port: \"9090\""));
+        assert!(workloads.contains("prometheus.io/path: \"/internal/metrics\""));
+        assert!(workloads.contains("profiles.grafana.com/cpu.scrape: \"true\""));
+        assert!(workloads.contains("profiles.grafana.com/port: \"9090\""));
 
         let _ = fs::remove_dir_all(&paths.root);
     }
