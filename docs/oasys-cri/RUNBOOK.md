@@ -60,24 +60,32 @@ Pannes courantes :
 - **`vmnet_network_create: … 1001`** dans `oasys-vmd.log` : macOS n'a pas encore libéré le
   réseau 10.244.0.0/16 de l'oasys-vmd précédent. D'ordinaire c'est l'affaire de quelques
   secondes. L'agent de cluster réessaie toutes les 30 s ; après trois échecs vmnet consécutifs,
-  il conserve un diagnostic et tente de relancer `InternetSharing`. Un agent launchd ne peut
-  jamais afficher une demande de mot de passe : cette récupération automatique n'est active que
-  si l'autorisation sudo *exactement limitée* ci-dessous a été ajoutée. Sinon, l'agent consigne
-  une erreur actionnable et continue ses essais sans modifier macOS :
+  il conserve un diagnostic et tente de relancer `InternetSharing`.
+
+  **Contournement immédiat :** lancer cette commande depuis le terminal du compte macOS qui
+  exécute Oasys (sans préfixer toute la commande par `sudo`). Elle demande le mot de passe une
+  seule fois pour arrêter `InternetSharing`, puis redémarre proprement les micro-VM et attend
+  l'API Kubernetes et le nœud :
+  ```bash
+  ~/.oasys/bin/oasys cri recover-network
+  ```
+
+  Ne pas lancer Oasys ni l'agent `dev.oasys.cluster` en root : ils appartiennent à la session
+  graphique du compte courant, à son trousseau et à `~/.oasys`. Un simple `sudo -v` n'est pas un
+  workaround fiable non plus : son cache est temporaire et l'agent launchd n'a pas de terminal.
+
+  **Automatisation opt-in :** un agent launchd ne peut jamais afficher une demande de mot de
+  passe. La récupération automatique n'est donc active que si l'autorisation sudo *exactement
+  limitée* ci-dessous a été ajoutée. Sinon, l'agent consigne une erreur actionnable et continue
+  ses essais sans modifier macOS :
   ```bash
   sudo visudo -f /etc/sudoers.d/oasys-vmnet
   # Remplacer <macos-user> par le compte qui exécute oasys :
   <macos-user> ALL=(root) NOPASSWD: /usr/bin/killall InternetSharing
   ```
-  Sans cette opt-in, ou pour déclencher la réparation immédiatement, lancer la récupération :
-  elle enregistre `ifconfig`, les routes et les dernières erreurs vmnet, demande le mot de passe
-  administrateur uniquement pour terminer `InternetSharing` (launchd le relance, ce qui est
-  autorisé avec SIP), redémarre ensuite l'agent de cluster pour recréer les micro-VM et leurs
-  interfaces (les volumes et l'état Kubernetes sont conservés), puis attend que l'API et le nœud
-  reviennent :
-  ```bash
-  oasys cri recover-network
-  ```
+  L'autorisation se limite aux arguments exacts de `killall` ; elle ne donne pas de droits root
+  aux autres commandes Oasys. `InternetSharing` est relancé par launchd, ce qui est compatible
+  avec SIP.
   Pour inspecter l'action sans modifier macOS : `oasys cri recover-network --dry-run`.
 - **`The storage device attachment is invalid.`** : une micro-VM précédente a laissé son helper
   Apple Virtualization ouvert. À l'arrêt normal, Oasys supprime les VM, arrête les démons puis
