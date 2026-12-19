@@ -30,14 +30,73 @@ cluster nor a generic Linux build image.
   └── oasys/
   ```
 
-Always start by checking the machine:
+Clone both repositories next to one another, then check the machine before
+building or changing its network configuration:
 
 ```bash
+mkdir -p ~/Development && cd ~/Development
+git clone https://github.com/shaynlink/liliadb.git
+git clone https://github.com/shaynlink/oasys.git
+cd oasys
 cargo run -- doctor
 ```
 
 `doctor --json` emits the same report in a script-friendly format. No command
-may use the `.local` TLD: it is reserved for mDNS/Bonjour.
+may use the `.local` TLD: it is reserved for mDNS/Bonjour. Run Oasys from your
+regular macOS account, never as `root`; privileged operations are deliberately
+scoped to the individual command that needs them.
+
+## Recommended first-time setup
+
+The following order creates the persistent local installation, starts the CRI
+cluster, configures trusted local HTTPS/DNS, and verifies the result. It is
+safe to stop after any numbered step and resume later.
+
+```bash
+# 1. Build and install the current main Oasys release.
+#    The first run also builds its guest artifacts.
+cargo run --release -- upgrade --ref main
+export PATH="$HOME/.oasys/bin:$PATH" # add this line to ~/.zshrc
+
+# 2. Keep the registry, cluster, and gateway running for this login session
+#    and future sign-ins, then create the CRI cluster.
+oasys service install
+oasys cri up
+export KUBECONFIG="$HOME/.oasys/cri/kubeconfig"
+kubectl get nodes                         # oasys-node must be Ready
+
+# 3. Create and trust the local CA, then enable the .oasys DNS suffix.
+oasys ca init
+oasys ca trust                            # asks for the macOS administrator password
+oasys dns setup oasys
+
+# 4. Verify the installed services and follow startup logs.
+oasys service status
+oasys cri status
+oasys watch
+```
+
+`oasys upgrade` restarts the cluster and all its pods. It retains the previous
+three releases; use `oasys upgrade --rollback` if an upgrade itself is the
+regression. A local build needs a working Internet connection to build or
+refresh guest artifacts. To rebuild only host code when the guest artifacts
+are already compatible, use `oasys upgrade --skip-guest`.
+
+### Stable macOS permissions
+
+macOS records Local Network consent against the signed executable. Ad-hoc
+builds can therefore prompt again after every upgrade. Create a local code
+signing identity once, then install with it:
+
+```bash
+# Create a self-signed Code Signing identity named "oasys local" in Keychain Access.
+oasys upgrade --codesign-identity "oasys local"
+```
+
+Accept the Local Network prompt for `oasys`. If it was denied, enable it in
+**System Settings → Privacy & Security → Local Network**, then run
+`oasys service reload`. Do not sign `oasys-vmd` with that identity:
+InternetSharing requires its existing signing arrangement to create vmnet.
 
 ## Quick start: a project environment
 
@@ -49,7 +108,7 @@ cluster:
 cargo run -- init --project disblock --tld oasys
 cargo run -- validate --file examples/oasys.yaml
 
-# Prepare local HTTPS and DNS. "trust" needs sudo unless --dry-run is used.
+# Prepare local HTTPS and DNS. "trust" asks for sudo unless --dry-run is used.
 cargo run -- ca init
 cargo run -- ca issue disblock.oasys --san api.disblock.oasys
 cargo run -- ca trust --dry-run
@@ -78,6 +137,21 @@ not drop its role, database, or ACL user.
 
 On a cluster without Cilium, such as Oasys CRI, `env apply` leaves out the
 `CiliumNetworkPolicy` and applies the standard `NetworkPolicy`.
+
+Declare metrics only for workloads which really serve a Prometheus endpoint.
+This prevents a development server such as Vite from being scraped as if its
+HTML response were metrics:
+
+```yaml
+workloads:
+  - name: api
+    image: 127.0.0.1:5050/example/api:dev
+    port: 8080
+    metrics:
+      path: /metrics       # defaults to /metrics
+      # port: 9090         # defaults to the workload port
+      profiles: true       # opt-in CPU and memory profiling discovery
+```
 
 ## Choose and start a runtime
 
@@ -109,6 +183,7 @@ cargo install --path crates/oasys-csi --root ~/.oasys
 guest/kernel/build.sh
 guest/initfs/build.sh
 guest/build-images.sh
+export PATH="$HOME/.oasys/bin:$PATH"
 oasys cri up
 export KUBECONFIG=~/.oasys/cri/kubeconfig
 kubectl get nodes
@@ -138,6 +213,13 @@ oasys gateway serve
 default). `gateway pf-setup` can redirect ports 80/443 to the gateway to use
 URLs without a port number; it changes `pfctl` and should first be reviewed with
 `--dry-run`.
+
+To install the local web UI and its OIDC provider:
+
+```bash
+oasys platform install dex headlamp --tld oasys
+# Open https://headlamp.oasys and sign in through Dex.
+```
 
 For native development, NATS, Kafka, and OpenFeature remain available through
 `kubectl` tunnels:
@@ -181,6 +263,53 @@ The “This device” flow uses a client certificate: `oasys device enroll --ema
 <address>`. An administrator then associates the identity with a role using
 `oasys auth grant <address>`. The flow, session duration, and revocation
 semantics are described in the [SSO section of the runbook](docs/oasys-cri/RUNBOOK.md#connexion-sso).
+
+## Operations, recovery, and known issues
+
+Start every incident with the read-only checks below. `oasys watch` is useful
+for correlation, but it counts log lines: repeated lifecycle messages can make
+its error-rate counter look worse than the current Kubernetes health.
+
+```bash
+oasys cri status
+kubectl get nodes
+kubectl get pods -A
+oasys watch --level error
+```
+
+| Symptom | Meaning and safe recovery |
+| --- | --- |
+| `vmnet_network_create: … 1001`, API timeout, or `oasys-node` never becomes Ready | macOS has retained the `10.244.0.0/16` vmnet allocation after a VM crash or shutdown. Oasys retries automatically and, after three failures, can restart InternetSharing if the narrowly scoped authorization below is installed. Otherwise run `oasys cri recover-network`; it writes a diagnostic, recreates pod micro-VMs, and preserves Kubernetes state, volumes, and images. Use `--dry-run` to inspect first. |
+| `recover-network` reports that the node is not ready after 180 seconds | Read the diagnostic path printed by the command, run `oasys cri status` and `oasys watch --level error`, then retry once after the underlying macOS network service has settled. Do **not** use `cri down --purge` as a network fix: it deletes local cluster state. If macOS still holds vmnet after diagnostics and a normal retry, rebooting the Mac releases it. |
+| `Could not kickstart … NetworkSharing: … SIP` | Expected on systems protected by SIP. Do not disable SIP and do not use `launchctl kickstart` for this recovery. Oasys uses `killall InternetSharing`; launchd restarts the macOS service. |
+| `clientIsStopped: Client has been stopped` while `oasys-vmd` syncs guest time | Usually a harmless race during a pod-VM shutdown, rollout, or recovery: the time-sync task outlived its guest RPC connection. Treat it as actionable only if it continues without lifecycle activity and pods or the node become unready. |
+| Headlamp completes Dex login but the Kubernetes API says `expected audience "oasys-cli" got ["headlamp"]` | Upgrade Oasys, then run `oasys platform install dex --tld oasys` to rewrite and hot-reload the API authentication configuration. Refresh Headlamp after the API reports the reload. |
+| Prometheus reports `text/html` for `/metrics` on a Vite/web pod | Remove the workload `metrics` block (or do not add one). Metrics and profiling discovery are opt-in. |
+| Pods stay in `ContainerCreating` after an upgrade | Check the Local Network permission for `oasys` and `~/.oasys/cri/logs/oasys-cri.log`; accept the macOS prompt or enable it in System Settings, then reload the services. |
+
+### Automatic vmnet recovery without running Oasys as administrator
+
+Launchd cannot answer a password prompt and a `sudo -v` timestamp is not a
+reliable privilege cache for a background service. Do **not** run Oasys, its
+launchd agents, or the entire cluster as root. If you want the automatic vmnet
+recovery to be able to restart InternetSharing, grant only that exact command
+to the account that runs Oasys:
+
+```bash
+sudo visudo -f /etc/sudoers.d/oasys-vmnet
+# Replace <macos-user> with the output of: id -un
+<macos-user> ALL=(root) NOPASSWD: /usr/bin/killall InternetSharing
+```
+
+Verify the rule in a new terminal with
+`sudo -n /usr/bin/killall InternetSharing` only when you intentionally want to
+restart the service. Without this opt-in, Oasys leaves macOS networking alone
+and prints the manual `oasys cri recover-network` command instead. Recovery
+diagnostics are stored below `~/.oasys/cri/diagnostics/`.
+
+Use `oasys cri down` for an intentional, non-destructive stop. Reserve
+`oasys cri down --purge` for a deliberate local-cluster reset; it removes PKI,
+Kubernetes state, volumes, and images.
 
 ## Documentation map
 
