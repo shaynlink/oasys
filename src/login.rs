@@ -433,6 +433,7 @@ fn render_apiserver_auth(tld: &str, root_ca_pem: Option<&str>) -> String {
                 // only the CLI audience makes an otherwise successful Headlamp OIDC login fail
                 // when its bearer token is forwarded to the Kubernetes API.
                 "audiences": [CLI_CLIENT_ID, HEADLAMP_CLIENT_ID],
+                "audienceMatchPolicy": "MatchAny",
                 "certificateAuthority": ca
             },
             "claimMappings": {
@@ -563,6 +564,7 @@ mod tests {
             jwt["issuer"]["audiences"],
             json!([CLI_CLIENT_ID, HEADLAMP_CLIENT_ID])
         );
+        assert_eq!(jwt["issuer"]["audienceMatchPolicy"], "MatchAny");
         assert_eq!(jwt["claimMappings"]["username"]["claim"], "email");
         let empty: Value = serde_json::from_str(&render_apiserver_auth("", None)).unwrap();
         assert_eq!(empty["jwt"], json!([]));
