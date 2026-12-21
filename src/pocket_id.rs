@@ -32,8 +32,233 @@ pub const DEX_CLIENT_SECRET_KEY: &str = "pocket-id/dex";
 /// Identifiant du connecteur Dex (apparaît dans les `sub` émis par Dex).
 pub const DEX_CONNECTOR_ID: &str = "passkey";
 
+/// Nom du répertoire d'adresses interne. Les adresses sont des identités Oasys : elles ne
+/// dépendent ni d'un fournisseur SMTP tiers, ni de l'adresse personnelle renseignée lors du
+/// bootstrap.
+pub const INTERNAL_MAIL_DOMAIN: &str = "mail.oasys";
+const IDENTITY_MAIL_ENV_SECRET: &str = "oasys-identity-mail-env";
+const IDENTITY_MAIL_CONFIGMAP: &str = "oasys-identity-mail-sync";
+const IDENTITY_MAIL_JOB: &str = "oasys-identity-mail-sync";
+const IDENTITY_MAIL_NODE_IMAGE: &str = "node:24.13.0-alpine3.22";
+const IDENTITY_MAIL_POSTGRES_IMAGE: &str = "postgres:17.6-alpine3.22";
+
 pub fn issuer(tld: &str) -> String {
     public_url(POCKET_ID_HOST, tld)
+}
+
+/// Rend le réconciliateur qui fait de Pocket ID une projection de l'identité Oasys.
+///
+/// Chaque passage conserve une adresse Oasys déjà attribuée (un renommage ne casse donc pas les
+/// sessions ni les liens), attribue une adresse aux nouveaux comptes, met `emailVerified=true`
+/// dans Pocket ID, puis écrit le même annuaire dans PostgreSQL. Les deux écritures sont
+/// idempotentes : un échec temporaire est repris par l'exécution suivante.
+fn render_identity_mail_manifests(ctx: &PlatformContext<'_>) -> Result<String> {
+    let postgres_password = ctx.secrets.postgres_role_password(POCKET_ID_DATABASE)?;
+    let script = identity_mail_sync_script(INTERNAL_MAIL_DOMAIN);
+    Ok(format!(
+        r#"apiVersion: v1
+kind: Secret
+metadata:
+  name: {IDENTITY_MAIL_ENV_SECRET}
+  namespace: {AUTH_NAMESPACE}
+  labels:
+    oasys.dev/managed: "true"
+    oasys.dev/identity-plane: "true"
+type: Opaque
+stringData:
+  POCKET_ID_API_KEY: "{api_key}"
+  PGHOST: "{postgres_host}"
+  PGPORT: "{postgres_port}"
+  PGDATABASE: "{database}"
+  PGUSER: "{database}"
+  PGPASSWORD: "{postgres_password}"
+  PGSSLMODE: "require"
+  POCKET_ID_URL: "{issuer}"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {IDENTITY_MAIL_CONFIGMAP}
+  namespace: {AUTH_NAMESPACE}
+  labels:
+    oasys.dev/managed: "true"
+    oasys.dev/identity-plane: "true"
+data:
+  sync.mjs: |
+{script}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {IDENTITY_MAIL_JOB}
+  namespace: {AUTH_NAMESPACE}
+  labels:
+    oasys.dev/managed: "true"
+    oasys.dev/identity-plane: "true"
+spec:
+  schedule: "*/1 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 3
+      activeDeadlineSeconds: 240
+      template:
+        metadata:
+          labels:
+            app: {IDENTITY_MAIL_JOB}
+            oasys.dev/managed: "true"
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: reconcile-pocket-id
+              image: {IDENTITY_MAIL_NODE_IMAGE}
+              imagePullPolicy: IfNotPresent
+              command: ["node", "/script/sync.mjs"]
+              envFrom:
+                - secretRef:
+                    name: {IDENTITY_MAIL_ENV_SECRET}
+              env:
+                - name: NODE_EXTRA_CA_CERTS
+                  value: /etc/oasys/ca/ca.crt
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+                runAsUser: 1000
+                runAsGroup: 1000
+              volumeMounts:
+                - name: script
+                  mountPath: /script
+                  readOnly: true
+                - name: ca
+                  mountPath: /etc/oasys/ca
+                  readOnly: true
+                - name: work
+                  mountPath: /work
+            - name: persist-directory
+              image: {IDENTITY_MAIL_POSTGRES_IMAGE}
+              imagePullPolicy: IfNotPresent
+              command:
+                - sh
+                - -ec
+                - |
+                  for attempt in $(seq 1 120); do
+                    test -s /work/identity.sql && exec psql -v ON_ERROR_STOP=1 -f /work/identity.sql
+                    sleep 1
+                  done
+                  echo "identity synchronizer did not produce a PostgreSQL transaction" >&2
+                  exit 1
+              envFrom:
+                - secretRef:
+                    name: {IDENTITY_MAIL_ENV_SECRET}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+                runAsUser: 999
+                runAsGroup: 999
+              volumeMounts:
+                - name: work
+                  mountPath: /work
+          volumes:
+            - name: script
+              configMap:
+                name: {IDENTITY_MAIL_CONFIGMAP}
+            - name: ca
+              configMap:
+                name: oasys-ca-bundle
+            - name: work
+              emptyDir: {{}}
+"#,
+        api_key = ctx.secrets.pocket_id_api_key,
+        postgres_host = crate::platform_shared::POSTGRES_HOST,
+        postgres_port = crate::platform_shared::POSTGRES_PORT,
+        database = POCKET_ID_DATABASE,
+        postgres_password = postgres_password,
+        issuer = issuer(ctx.tld),
+        script = indent_block(&script, 4),
+    ))
+}
+
+fn identity_mail_sync_script(domain: &str) -> String {
+    // No external npm package: this runs in the stock Node image and keeps both the Pocket ID
+    // API interaction and SQL generation reviewable in the Oasys manifest.
+    format!("const domain = {domain:?};\n")
+        + r#"import { writeFileSync } from "node:fs";
+
+const apiUrl = process.env.POCKET_ID_URL;
+const apiKey = process.env.POCKET_ID_API_KEY;
+if (!apiUrl || !apiKey) throw new Error("identity mail credentials are missing");
+
+const quoteSql = (value) => `'${String(value).replaceAll("'", "''")}'`;
+const canonicalLocalPart = (username, id) => {
+  const normalized = String(username ?? "").toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return normalized || `user-${String(id).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 12)}`;
+};
+const isInternalAddress = (email) => typeof email === "string" && email.toLowerCase().endsWith(`@${domain}`);
+const request = async (path, options = {}) => {
+  const response = await fetch(new URL(path, apiUrl), {
+    ...options,
+    headers: { "accept": "application/json", "x-api-key": apiKey, ...(options.headers ?? {}) },
+  });
+  if (!response.ok) throw new Error(`Pocket ID API request failed: ${response.status}`);
+  return response.status === 204 ? null : response.json();
+};
+
+const users = [];
+for (let page = 1; ; page += 1) {
+  const payload = await request(`/api/admin/users?pagination%5Bpage%5D=${page}&pagination%5Blimit%5D=100`);
+  users.push(...(payload.data ?? payload));
+  if (!payload.pagination || page >= payload.pagination.totalPages) break;
+}
+
+const allocatedAddresses = new Set(
+  users.filter((user) => isInternalAddress(user.email)).map((user) => user.email.toLowerCase()),
+);
+const rows = [];
+for (const user of users) {
+  let address = isInternalAddress(user.email)
+    ? user.email.toLowerCase()
+    : `${canonicalLocalPart(user.username, user.id)}@${domain}`;
+  if (!isInternalAddress(user.email) && allocatedAddresses.has(address)) {
+    address = `${canonicalLocalPart(user.username, user.id)}-${String(user.id).replace(/[^a-z0-9]/gi, "").slice(0, 8)}@${domain}`;
+  }
+  allocatedAddresses.add(address);
+  if (user.email !== address || user.emailVerified !== true) {
+    await request(`/api/admin/users/${encodeURIComponent(user.id)}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/merge-patch+json" },
+      body: JSON.stringify({
+        email: address,
+        emailVerified: true,
+      }),
+    });
+  }
+  rows.push(`(${quoteSql(user.id)}, ${quoteSql(user.username)}, ${quoteSql(address)}, ${Boolean(user.disabled)})`);
+}
+
+const sql = [
+  "BEGIN;",
+  "CREATE TABLE IF NOT EXISTS oasys_identity_mailboxes (pocket_id_user_id text PRIMARY KEY, username text NOT NULL UNIQUE, address text NOT NULL UNIQUE CHECK (address = lower(address)), email_verified boolean NOT NULL CHECK (email_verified), disabled boolean NOT NULL DEFAULT false, provisioned_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now());",
+  "CREATE OR REPLACE FUNCTION oasys_identity_mailboxes_touch_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.updated_at = now(); RETURN NEW; END; $$;",
+  "DROP TRIGGER IF EXISTS oasys_identity_mailboxes_touch_updated_at ON oasys_identity_mailboxes;",
+  "CREATE TRIGGER oasys_identity_mailboxes_touch_updated_at BEFORE UPDATE ON oasys_identity_mailboxes FOR EACH ROW EXECUTE FUNCTION oasys_identity_mailboxes_touch_updated_at();",
+  rows.length ? `INSERT INTO oasys_identity_mailboxes (pocket_id_user_id, username, address, disabled) VALUES ${rows.join(", ")} ON CONFLICT (pocket_id_user_id) DO UPDATE SET username = EXCLUDED.username, address = EXCLUDED.address, disabled = EXCLUDED.disabled;` : "SELECT 1;",
+  "COMMIT;",
+].join("\\n");
+writeFileSync("/work/identity.sql", sql, { mode: 0o644 });
+"#
 }
 
 /// Secret d'environnement, certificat, Deployment et Service de Pocket ID.
@@ -53,7 +278,7 @@ pub fn render_manifests(ctx: &PlatformContext<'_>) -> Result<String> {
     let (fullchain, key) = ensure_domain_cert(ctx.paths, &format!("{POCKET_ID_HOST}.{}", ctx.tld))?;
     let tls = render_tls_secret(AUTH_NAMESPACE, POCKET_ID_TLS_SECRET, &fullchain, &key);
     let app_url = issuer(ctx.tld);
-    Ok(format!(
+    let pocket_id = format!(
         r#"apiVersion: v1
 kind: Secret
 metadata:
@@ -190,6 +415,10 @@ spec:
       targetPort: https
 "#,
         env = indent_block(env_yaml.trim_end(), 2),
+    );
+    Ok(format!(
+        "{pocket_id}---\n{}",
+        render_identity_mail_manifests(ctx)?
     ))
 }
 
@@ -207,8 +436,9 @@ pub fn dex_connector(secrets: &PlatformSecrets, tld: &str) -> Result<Value> {
             "scopes": ["openid", "profile", "email", "groups"],
             "getUserInfo": true,
             "insecureEnableGroups": true,
-            // Pocket ID n'envoie pas de courriel de vérification en local.
-            "insecureSkipEmailVerified": true,
+            // Oasys attribue et vérifie l'adresse interne dans le réconciliateur de l'identity
+            // plane. Dex ne doit jamais transformer un e-mail externe non vérifié en identité.
+            "insecureSkipEmailVerified": false,
             "userNameKey": "preferred_username"
         }
     }))
@@ -346,6 +576,18 @@ mod tests {
             "https://dex.oasys/dex/callback"
         );
         assert_eq!(connector["config"]["clientID"], DEX_CLIENT_ID);
+        assert_eq!(connector["config"]["insecureSkipEmailVerified"], false);
+    }
+
+    #[test]
+    fn identity_sync_persists_verified_internal_addresses() {
+        let script = identity_mail_sync_script(INTERNAL_MAIL_DOMAIN);
+        assert!(script.contains("mail.oasys"));
+        assert!(script.contains("emailVerified: true"));
+        assert!(script.contains("oasys_identity_mailboxes"));
+        assert!(script.contains("ON CONFLICT (pocket_id_user_id)"));
+        assert!(script.contains("pagination%5Bpage%5D"));
+        assert!(script.contains("method: \"PATCH\""));
     }
 
     #[test]
