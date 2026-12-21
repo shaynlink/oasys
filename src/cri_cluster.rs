@@ -780,20 +780,36 @@ fn stop_internet_sharing(non_interactive: bool) -> Result<()> {
         // Un agent launchd ne doit jamais ouvrir de demande de mot de passe sans terminal.
         command.arg("-n");
     }
-    let status = command
+    let output = command
         .args(["/usr/bin/killall", "InternetSharing"])
-        .status()
+        .output()
         .context("exécution de `sudo killall InternetSharing` impossible")?;
-    match status.code() {
-        Some(0) => Ok(()),
+    if output.status.success() {
+        return Ok(());
+    }
+    let diagnostic = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    match output.status.code() {
         // Le démon peut être inactif entre deux demandes vmnet. launchd en créera une nouvelle
-        // instance lorsque le prochain démarrage de VM demandera son réseau partagé.
-        Some(1) => {
+        // instance lorsque le prochain démarrage de VM demandera son réseau partagé. `sudo -n`
+        // retourne aussi 1 quand il manque une autorisation : ne jamais confondre les deux.
+        Some(1) if killall_reports_no_process(&diagnostic) => {
             println!("InternetSharing n'était pas actif ; poursuite de la récupération…");
             Ok(())
         }
-        _ => bail!("InternetSharing n'a pas pu être arrêté (statut {status})"),
+        _ => bail!(
+            "InternetSharing n'a pas pu être arrêté (statut {}) : {}",
+            output.status,
+            diagnostic.trim()
+        ),
     }
+}
+
+fn killall_reports_no_process(output: &str) -> bool {
+    output.contains("No matching processes were found")
 }
 
 fn has_storage_attachment_error(error: &anyhow::Error) -> bool {
@@ -1060,6 +1076,14 @@ mod tests {
         )
         .expect("vmd log");
         assert!(!latest_vmd_error_is_vmnet(&layout));
+    }
+
+    #[test]
+    fn distinguishes_an_inactive_service_from_a_missing_sudo_authorization() {
+        assert!(killall_reports_no_process(
+            "No matching processes were found"
+        ));
+        assert!(!killall_reports_no_process("sudo: a password is required"));
     }
 
     #[test]
