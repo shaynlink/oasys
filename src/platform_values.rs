@@ -1297,6 +1297,10 @@ mod tests {
             assert!(yaml.contains("scheme: HTTPS") && yaml.contains("TLS_CERT_FILE"));
             assert!(yaml.contains("value: \"https://id.oasys\""));
             assert!(yaml.contains("DB_CONNECTION_STRING: postgres://pocketid:"));
+            assert!(yaml.contains("kind: CronJob"));
+            assert!(yaml.contains("name: oasys-identity-mail-sync"));
+            assert!(yaml.contains("oasys_identity_mailboxes"));
+            assert!(yaml.contains("emailVerified: true"));
             assert!(
                 pocket
                     .iter()

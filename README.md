@@ -170,6 +170,16 @@ cargo run -- platform status
 To inspect changes without creating anything, add `--dry-run` to `cluster up`,
 `env apply`, `platform install`, or `gateway pf-setup`.
 
+### Internal identity mail
+
+The Oasys identity plane assigns every Pocket ID account a verified
+`<username>@mail.oasys` address and persists the directory in the shared
+PostgreSQL identity database. Dex, Grafana and SSO therefore receive a single
+verified email claim rather than an unverified external address. See
+[the identity-mail contract](docs/identity-mail.md) for the data model,
+installation and the deliberate boundary between identity mail and SMTP/IMAP
+transport.
+
 ### Oasys CRI: one pod, one micro-VM
 
 Use the CRI runtime when the pod VM must be the isolation boundary or when
