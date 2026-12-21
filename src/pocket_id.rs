@@ -245,7 +245,7 @@ for (const user of users) {
       }),
     });
   }
-  rows.push(`(${quoteSql(user.id)}, ${quoteSql(user.username)}, ${quoteSql(address)}, ${Boolean(user.disabled)})`);
+  rows.push(`(${quoteSql(user.id)}, ${quoteSql(user.username)}, ${quoteSql(address)}, true, ${Boolean(user.disabled)})`);
 }
 
 const sql = [
@@ -254,7 +254,7 @@ const sql = [
   "CREATE OR REPLACE FUNCTION oasys_identity_mailboxes_touch_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.updated_at = now(); RETURN NEW; END; $$;",
   "DROP TRIGGER IF EXISTS oasys_identity_mailboxes_touch_updated_at ON oasys_identity_mailboxes;",
   "CREATE TRIGGER oasys_identity_mailboxes_touch_updated_at BEFORE UPDATE ON oasys_identity_mailboxes FOR EACH ROW EXECUTE FUNCTION oasys_identity_mailboxes_touch_updated_at();",
-  rows.length ? `INSERT INTO oasys_identity_mailboxes (pocket_id_user_id, username, address, disabled) VALUES ${rows.join(", ")} ON CONFLICT (pocket_id_user_id) DO UPDATE SET username = EXCLUDED.username, address = EXCLUDED.address, disabled = EXCLUDED.disabled;` : "SELECT 1;",
+  rows.length ? `INSERT INTO oasys_identity_mailboxes (pocket_id_user_id, username, address, email_verified, disabled) VALUES ${rows.join(", ")} ON CONFLICT (pocket_id_user_id) DO UPDATE SET username = EXCLUDED.username, address = EXCLUDED.address, email_verified = EXCLUDED.email_verified, disabled = EXCLUDED.disabled;` : "SELECT 1;",
   "COMMIT;",
 ].join("\n");
 writeFileSync("/work/identity.sql", sql, { mode: 0o644 });
