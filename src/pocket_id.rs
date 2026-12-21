@@ -256,7 +256,7 @@ const sql = [
   "CREATE TRIGGER oasys_identity_mailboxes_touch_updated_at BEFORE UPDATE ON oasys_identity_mailboxes FOR EACH ROW EXECUTE FUNCTION oasys_identity_mailboxes_touch_updated_at();",
   rows.length ? `INSERT INTO oasys_identity_mailboxes (pocket_id_user_id, username, address, disabled) VALUES ${rows.join(", ")} ON CONFLICT (pocket_id_user_id) DO UPDATE SET username = EXCLUDED.username, address = EXCLUDED.address, disabled = EXCLUDED.disabled;` : "SELECT 1;",
   "COMMIT;",
-].join("\\n");
+].join("\n");
 writeFileSync("/work/identity.sql", sql, { mode: 0o644 });
 "#
 }
