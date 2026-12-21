@@ -127,7 +127,7 @@ spec:
                     name: {IDENTITY_MAIL_ENV_SECRET}
               env:
                 - name: NODE_EXTRA_CA_CERTS
-                  value: /etc/oasys/ca/ca.crt
+                  value: /etc/oasys/ca/oasys-root-ca.crt
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
