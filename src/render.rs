@@ -656,17 +656,56 @@ fn shell_command(command: &[String]) -> String {
 }
 
 fn render_dev_supervisor_configmap(ns: &str, workload: &WorkloadConfig, dev: &DevConfig) -> String {
+    let watch_paths = if dev.watch.is_empty() {
+        vec![".".to_string()]
+    } else {
+        dev.watch.clone()
+    };
+    let find_paths = watch_paths
+        .iter()
+        .map(|path| shell_quote(path))
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut lines = vec![
         "#!/bin/sh".to_string(),
         "set -eu".to_string(),
         format!("cd /workspace/{}", dev.sync.trim_start_matches("./")),
     ];
-    for command in [&dev.install, &dev.build, &dev.migrate] {
-        if !command.is_empty() {
-            lines.push(shell_command(command));
-        }
+    if !dev.install.is_empty() {
+        lines.push(shell_command(&dev.install));
     }
-    lines.push(format!("exec {}", shell_command(&dev.run)));
+    let build = if dev.build.is_empty() {
+        "true".to_string()
+    } else {
+        shell_command(&dev.build)
+    };
+    let migrate = if dev.migrate.is_empty() {
+        "true".to_string()
+    } else {
+        shell_command(&dev.migrate)
+    };
+    lines.extend([
+        format!("fingerprint() {{ find {find_paths} -type f -printf '%p %s %T@\\n' 2>/dev/null | sort | sha256sum; }}"),
+        "child=".to_string(),
+        "stop_child() { if [ -n \"$child\" ]; then kill -TERM \"$child\" 2>/dev/null || true; wait \"$child\" 2>/dev/null || true; child=; fi; }".to_string(),
+        "trap 'stop_child; exit 0' TERM INT".to_string(),
+        "built=".to_string(),
+        "while true; do".to_string(),
+        "  current=\"$(fingerprint)\"".to_string(),
+        "  if [ \"$current\" != \"$built\" ]; then".to_string(),
+        format!("    if {build}; then"),
+        format!("      if {migrate}; then"),
+        "        stop_child".to_string(),
+        format!("        {} &", shell_command(&dev.run)),
+        "        child=$!".to_string(),
+        "        built=$current".to_string(),
+        "      else echo '[oasys dev] migration failed; keeping the last healthy process' >&2; fi".to_string(),
+        "    else echo '[oasys dev] build failed; keeping the last healthy process' >&2; fi".to_string(),
+        "  fi".to_string(),
+        "  if [ -n \"$child\" ] && ! kill -0 \"$child\" 2>/dev/null; then wait \"$child\" || true; child=; built=; fi".to_string(),
+        "  sleep 1".to_string(),
+        "done".to_string(),
+    ]);
     format!(
         "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: oasys-dev-{}\n  namespace: {ns}\ndata:\n  entrypoint.sh: |\n{}\n",
         workload.name,
