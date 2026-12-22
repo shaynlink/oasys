@@ -339,6 +339,10 @@ pub struct WorkloadConfig {
     pub name: String,
     pub image: String,
     pub port: u16,
+    /// Additional container and Service ports. They are never public routes;
+    /// use `network.local.expose_ports` to bind one on loopback explicitly.
+    #[serde(default)]
+    pub ports: Vec<u16>,
     #[serde(default = "default_one")]
     pub replicas: u32,
     #[serde(default)]
@@ -624,6 +628,7 @@ impl Manifest {
                     name: name.clone(),
                     image: app.image,
                     port: app.port,
+                    ports: app.ports,
                     replicas: app.replicas.unwrap_or_else(default_one),
                     routes,
                     env_from: app.env_from,
@@ -824,6 +829,15 @@ impl Manifest {
             if !workload_names.insert(w.name.as_str()) {
                 return Err(ConfigError::DuplicateWorkload(w.name.clone()));
             }
+            let mut declared_ports = HashSet::from([w.port]);
+            for port in &w.ports {
+                if *port == 0 || !declared_ports.insert(*port) {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "workload {:?}: port supplémentaire invalide ou dupliqué: {port}",
+                        w.name
+                    )));
+                }
+            }
             for route in &w.routes {
                 validate_dns_name(route)?;
             }
@@ -891,6 +905,29 @@ impl Manifest {
                     "workload {:?}: readiness invalide",
                     w.name
                 )));
+            }
+        }
+
+        if let Some(local) = &self.network.local {
+            for exposed in &local.expose_ports {
+                let Some(workload) = self
+                    .workloads
+                    .iter()
+                    .find(|workload| workload.name == exposed.service)
+                else {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "network.local.expose_ports: service inconnu: {:?}",
+                        exposed.service
+                    )));
+                };
+                if exposed.target_port != workload.port
+                    && !workload.ports.contains(&exposed.target_port)
+                {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "network.local.expose_ports: le service {:?} n'expose pas le port {}",
+                        exposed.service, exposed.target_port
+                    )));
+                }
             }
         }
 
@@ -1035,6 +1072,8 @@ impl Manifest {
 struct HclApp {
     image: String,
     port: u16,
+    #[serde(default)]
+    ports: Vec<u16>,
     #[serde(default)]
     replicas: Option<u32>,
     #[serde(default)]

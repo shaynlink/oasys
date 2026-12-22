@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -34,6 +34,20 @@ struct SyncTarget {
     excludes: Vec<String>,
 }
 
+/// Foreground `kubectl port-forward` children kept alive while `oasys dev`
+/// runs. Local bindings are explicit in the manifest and never become ingress
+/// routes or tunnel candidates by themselves.
+struct LocalPortForwards(Vec<Child>);
+
+impl Drop for LocalPortForwards {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 pub fn run(
     paths: &OasysPaths,
     manifest: &Manifest,
@@ -52,6 +66,12 @@ pub fn run(
         return Ok(());
     }
 
+    let _port_forwards = if options.sync_only {
+        None
+    } else {
+        Some(start_local_port_forwards(paths, manifest)?)
+    };
+
     let mut previous_fingerprints = fingerprints(&targets)?;
     println!("[dev] synchronisation active; Ctrl-C arrête la copie, pas les pods");
     loop {
@@ -62,6 +82,44 @@ pub fn run(
             previous_fingerprints = next;
         }
     }
+}
+
+fn start_local_port_forwards(paths: &OasysPaths, manifest: &Manifest) -> Result<LocalPortForwards> {
+    let Some(local) = &manifest.network.local else {
+        return Ok(LocalPortForwards(Vec::new()));
+    };
+    if !local.enabled {
+        return Ok(LocalPortForwards(Vec::new()));
+    }
+    let kubeconfig = paths.root.join("cri").join("kubeconfig");
+    let mut children = Vec::new();
+    for port in &local.expose_ports {
+        let mapping = format!("{}:{}", port.host_port, port.target_port);
+        let child = Command::new("kubectl")
+            .env("KUBECONFIG", &kubeconfig)
+            .args([
+                "-n",
+                &manifest.namespace(),
+                "port-forward",
+                "--address",
+                "127.0.0.1",
+                &format!("svc/{}", port.service),
+                &mapping,
+            ])
+            .spawn()
+            .with_context(|| {
+                format!(
+                    "impossible d'ouvrir le port local 127.0.0.1:{} vers {}/{}",
+                    port.host_port, port.service, port.target_port
+                )
+            })?;
+        println!(
+            "[dev] local uniquement: http://127.0.0.1:{} -> {}/{}",
+            port.host_port, port.service, port.target_port
+        );
+        children.push(child);
+    }
+    Ok(LocalPortForwards(children))
 }
 
 fn sync_targets(
@@ -194,5 +252,31 @@ mod tests {
         assert!(safe_relative_path("web").is_ok());
         assert!(safe_relative_path("../outside").is_err());
         assert!(safe_relative_path("/tmp/outside").is_err());
+    }
+
+    #[test]
+    fn local_only_bindings_are_derived_from_the_manifest() {
+        let manifest: Manifest = serde_yaml_ng::from_str(
+            r#"
+version: v1
+project: demo
+environment: dev
+domain: { host: demo, tld: test }
+network:
+  mode: local
+  local:
+    enabled: true
+    expose_ports:
+      - { service: api, host_port: 18081, target_port: 8081 }
+workloads:
+  - { name: api, image: example/api, port: 8080, ports: [8081] }
+"#,
+        )
+        .unwrap();
+        manifest.validate().unwrap();
+        assert_eq!(
+            manifest.network.local.unwrap().expose_ports[0].host_port,
+            18081
+        );
     }
 }

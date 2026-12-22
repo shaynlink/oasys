@@ -166,6 +166,32 @@ state, closes on Ctrl-C, and rejects `web` routes so an app UI or local admin
 cannot accidentally become public. Configure the resulting interaction URL in
 the Discord Developer Portal for that development session.
 
+### Local-only administration port
+
+An extra app port is not public by itself. Declare it and bind it only on
+loopback; while `oasys dev` runs, Oasys maintains the corresponding
+`kubectl port-forward` child process:
+
+```hcl
+network {
+  mode = "local"
+  local {
+    enabled = true
+    expose_ports = [{ service = "api", host_port = 18081, target_port = 8081 }]
+  }
+}
+
+app "api" {
+  image = "example/api:dev"
+  port  = 8080
+  ports = [8081] # private admin listener
+}
+```
+
+The listener is reachable only at `http://127.0.0.1:18081`; it produces no
+Ingress, DNS record, or tunnel route. Keep application-specific administrator
+token provisioning outside Oasys.
+
 - PostgreSQL: role `u_<project>_<environment>`, database
   `db_<project>_<environment>`, connection limit, and extensions;
 - Valkey: ACL user `u_<project>_<environment>` restricted to

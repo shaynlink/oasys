@@ -639,6 +639,32 @@ fn render_workloads_yaml(
                 readiness.timeout_seconds,
             )
         });
+        let service_ports = std::iter::once(w.port)
+            .chain(w.ports.iter().copied())
+            .enumerate()
+            .map(|(index, port)| {
+                let name = if index == 0 {
+                    "http".to_string()
+                } else {
+                    format!("port-{port}")
+                };
+                (name, port)
+            })
+            .collect::<Vec<_>>();
+        let container_ports_block = service_ports
+            .iter()
+            .map(|(name, port)| {
+                format!("            - name: {name}\n              containerPort: {port}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let service_ports_block = service_ports
+            .iter()
+            .map(|(name, port)| {
+                format!("    - name: {name}\n      port: {port}\n      targetPort: {port}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         let env_block = format!("          env:\n{}\n", env_entries.join("\n"));
 
         let mut annotations = String::new();
@@ -672,17 +698,18 @@ fn render_workloads_yaml(
         };
 
         docs.push(format!(
-            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  replicas: {replicas}\n{strategy_block}  selector:\n    matchLabels:\n      app: {name}\n  template:\n    metadata:\n      labels:\n        app: {name}\n        oasys.dev/project: {project}\n        oasys.dev/environment: {env_name}\n{annotations_block}    spec:\n      containers:\n        - name: {name}\n          image: {image}\n{dev_command}{resources_block}          ports:\n            - containerPort: {port}\n{readiness_block}{env_block}{env_from}{ca_mount}{ca_vol}---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  selector:\n    app: {name}\n  ports:\n    - port: {port}\n      targetPort: {port}",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  replicas: {replicas}\n{strategy_block}  selector:\n    matchLabels:\n      app: {name}\n  template:\n    metadata:\n      labels:\n        app: {name}\n        oasys.dev/project: {project}\n        oasys.dev/environment: {env_name}\n{annotations_block}    spec:\n      containers:\n        - name: {name}\n          image: {image}\n{dev_command}{resources_block}          ports:\n{container_ports_block}\n{readiness_block}{env_block}{env_from}{ca_mount}{ca_vol}---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  selector:\n    app: {name}\n  ports:\n{service_ports_block}",
             name = w.name,
             project = manifest.project,
             env_name = manifest.environment,
             replicas = w.replicas,
             image = w.image,
-            port = w.port,
             annotations_block = annotations_block,
             resources_block = resources_block,
             strategy_block = strategy_block,
             readiness_block = readiness_block,
+            container_ports_block = container_ports_block,
+            service_ports_block = service_ports_block,
         ));
 
         for host in &w.routes {
@@ -1087,6 +1114,7 @@ secret "app" {
 app "api" {
   image = "example/api"
   port = 8080
+  ports = [8081]
   env_from = ["secret.app"]
   resources {
     requests {
@@ -1162,6 +1190,8 @@ router "discord-interactions" {
                 .contains("readinessProbe:\n            httpGet:\n              path: \"/health\"")
         );
         assert!(workload.contains("name: oasys-cache-build\n              mountPath: /cache"));
+        assert!(workload.contains("name: port-8081\n              containerPort: 8081"));
+        assert!(workload.contains("name: port-8081\n      port: 8081\n      targetPort: 8081"));
         assert!(workload.contains("name: oasys-router-discord-interactions"));
         assert!(workload.contains("oasys.dev/route-kind: \"interaction\""));
         assert!(workload.contains("oasys.dev/preserve-raw-body: \"true\""));
