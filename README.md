@@ -199,6 +199,14 @@ export KUBECONFIG=~/.oasys/cri/kubeconfig
 kubectl get nodes
 ```
 
+Follow the cluster live (state, per-pod CPU/memory, every log) and get a macOS
+notification on errors with:
+
+```bash
+oasys watch
+oasys watch --level error -n my-namespace
+```
+
 The [CRI runbook](docs/oasys-cri/RUNBOOK.md) covers full prerequisites,
 debugging, macOS/Windows/Darwin pod limitations, and reset procedures. Only run
 the VM-less Darwin runtime with trusted code: it shares the host network.
