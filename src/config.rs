@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -340,6 +340,8 @@ pub struct WorkloadConfig {
     /// Named Oasys application Secrets injected into this workload.
     #[serde(default)]
     pub env_from: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     /// Development loop configuration, interpreted by `oasys dev`.
     #[serde(default)]
     pub dev: Option<DevConfig>,
@@ -347,6 +349,14 @@ pub struct WorkloadConfig {
     /// Prometheus-compatible endpoint.
     #[serde(default)]
     pub metrics: Option<WorkloadMetricsConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkloadResources {
+    #[serde(default)]
+    pub cpu: Option<String>,
+    #[serde(default)]
+    pub memory: Option<String>,
 }
 
 /// Commands and paths Oasys needs to run a workload's development loop.
@@ -500,6 +510,7 @@ impl Manifest {
                     replicas: app.replicas.unwrap_or_else(default_one),
                     routes,
                     env_from: app.env_from,
+                    env: app.env,
                     dev: app.dev,
                     metrics: app.metrics,
                 });
@@ -743,6 +754,8 @@ struct HclApp {
     routes: Vec<String>,
     #[serde(default)]
     env_from: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
     #[serde(default)]
     dev: Option<DevConfig>,
     #[serde(default)]

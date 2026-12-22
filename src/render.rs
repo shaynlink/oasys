@@ -532,6 +532,12 @@ fn render_workloads_yaml(
             "            - name: MIMIR_URL\n              value: http://oasys-mimir.oasys-observability.svc.cluster.local:8080/prometheus".to_string(),
             "            - name: PROMETHEUS_REMOTE_WRITE_URL\n              value: http://oasys-prometheus.oasys-observability.svc.cluster.local:9090/api/v1/write".to_string(),
         ];
+        for (name, value) in &w.env {
+            let value = value.replace('\\', "\\\\").replace('\"', "\\\"");
+            env_entries.push(format!(
+                "            - name: {name}\n              value: \"{value}\""
+            ));
+        }
 
         let mut mounts = Vec::new();
         let mut volumes = Vec::new();
