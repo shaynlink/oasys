@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -58,6 +59,12 @@ pub enum ConfigError {
 
     #[error("Nom de runner CI dupliqué: '{0}'")]
     DuplicateRunner(String),
+
+    #[error("Configuration HCL invalide: {0}")]
+    InvalidHcl(String),
+
+    #[error("oasys.hcl et oasys.yaml sont tous les deux présents : garde un seul format")]
+    MixedManifestFormats,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -363,14 +370,97 @@ fn default_pg_conn_limit() -> u32 {
 }
 
 impl Manifest {
-    /// Parses and validates an `oasys.yaml` file from disk.
+    /// Parses and validates an `oasys.hcl` or `oasys.yaml` file from disk.
+    ///
+    /// When the conventional filename is requested, HCL is selected automatically
+    /// if YAML is absent. Keeping both conventional files in one directory is an
+    /// error: their precedence must never be implicit.
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = fs::read_to_string(path)
+        let path = resolve_manifest_path(path)?;
+        let raw = fs::read_to_string(&path)
             .with_context(|| format!("Lecture de {} impossible", path.display()))?;
-        let manifest: Self = serde_yaml_ng::from_str(&raw)
-            .with_context(|| format!("YAML invalide dans {}", path.display()))?;
+        let manifest = match path.extension().and_then(|extension| extension.to_str()) {
+            Some("hcl") => Self::from_hcl(&raw)
+                .with_context(|| format!("HCL invalide dans {}", path.display()))?,
+            _ => serde_yaml_ng::from_str(&raw)
+                .with_context(|| format!("YAML invalide dans {}", path.display()))?,
+        };
         manifest.validate()?;
         Ok(manifest)
+    }
+
+    fn from_hcl(raw: &str) -> Result<Self> {
+        let document: Value = hcl::from_str(raw)?;
+        let root = document
+            .as_object()
+            .ok_or_else(|| ConfigError::InvalidHcl("la racine doit être un objet".into()))?;
+        let project = one_labeled_block(root, "project")?;
+        let project_name = one_labeled_name(root, "project")?.to_string();
+        let environment = required_string(project, "environment")?;
+        let domain = required_string(project, "domain")?;
+        let (host, tld) = split_domain(&domain)?;
+        let tls = project.get("tls").and_then(Value::as_bool).unwrap_or(true);
+
+        let network = match root.get("network") {
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|error| ConfigError::InvalidHcl(format!("network: {error}")))?,
+            None => NetworkConfig {
+                mode: NetworkMode::Strict,
+                egress: EgressPolicy::DnsOnly,
+                inter_namespaces: Vec::new(),
+                local: None,
+            },
+        };
+
+        let postgres = optional_labeled_block(root, "postgres")
+            .map(|value| {
+                serde_json::from_value(value.clone())
+                    .map_err(|error| ConfigError::InvalidHcl(format!("postgres: {error}")))
+            })
+            .transpose()?;
+        let redis = optional_labeled_block(root, "valkey")
+            .or_else(|| optional_labeled_block(root, "redis"))
+            .map(|value| {
+                serde_json::from_value(value.clone())
+                    .map_err(|error| ConfigError::InvalidHcl(format!("valkey: {error}")))
+            })
+            .transpose()?;
+
+        let mut workloads = Vec::new();
+        if let Some(apps) = root.get("app").and_then(Value::as_object) {
+            for (name, value) in apps {
+                let app: HclApp = serde_json::from_value(value.clone())
+                    .map_err(|error| ConfigError::InvalidHcl(format!("app {name:?}: {error}")))?;
+                let mut routes = app.routes;
+                if let Some(route) = app.route {
+                    routes.push(route);
+                }
+                workloads.push(WorkloadConfig {
+                    name: name.clone(),
+                    image: app.image,
+                    port: app.port,
+                    replicas: app.replicas.unwrap_or_else(default_one),
+                    routes,
+                    metrics: app.metrics,
+                });
+            }
+        }
+
+        Ok(Self {
+            version: "v1".into(),
+            project: project_name,
+            environment,
+            domain: DomainConfig { host, tld, tls },
+            network,
+            services: ServicesConfig {
+                postgres,
+                redis,
+                ..ServicesConfig::default()
+            },
+            cache: CacheConfig::default(),
+            workloads,
+            ci: CiConfig::default(),
+        })
     }
 
     /// Returns the deterministic Kubernetes namespace for this project environment.
@@ -497,6 +587,102 @@ impl Manifest {
 
         Ok(())
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct HclApp {
+    image: String,
+    port: u16,
+    #[serde(default)]
+    replicas: Option<u32>,
+    #[serde(default)]
+    route: Option<String>,
+    #[serde(default)]
+    routes: Vec<String>,
+    #[serde(default)]
+    metrics: Option<WorkloadMetricsConfig>,
+}
+
+fn resolve_manifest_path(path: &Path) -> Result<std::path::PathBuf> {
+    let file_name = path.file_name().and_then(|name| name.to_str());
+    if !matches!(file_name, Some("oasys.yaml") | Some("oasys.hcl")) {
+        return Ok(path.to_path_buf());
+    }
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let yaml = parent.join("oasys.yaml");
+    let hcl = parent.join("oasys.hcl");
+    if yaml.exists() && hcl.exists() {
+        return Err(ConfigError::MixedManifestFormats.into());
+    }
+    if path.exists() {
+        Ok(path.to_path_buf())
+    } else if file_name == Some("oasys.yaml") && hcl.exists() {
+        Ok(hcl)
+    } else if file_name == Some("oasys.hcl") && yaml.exists() {
+        Ok(yaml)
+    } else {
+        Ok(path.to_path_buf())
+    }
+}
+
+fn one_labeled_name<'a>(root: &'a Map<String, Value>, kind: &str) -> Result<&'a str> {
+    let blocks = root
+        .get(kind)
+        .and_then(Value::as_object)
+        .ok_or_else(|| ConfigError::InvalidHcl(format!("bloc {kind:?} manquant")))?;
+    if blocks.len() != 1 {
+        return Err(ConfigError::InvalidHcl(format!(
+            "bloc {kind:?}: une seule étiquette est requise"
+        ))
+        .into());
+    }
+    blocks
+        .keys()
+        .next()
+        .map(String::as_str)
+        .ok_or_else(|| ConfigError::InvalidHcl(format!("bloc {kind:?} manquant")).into())
+}
+
+fn one_labeled_block<'a>(
+    root: &'a Map<String, Value>,
+    kind: &str,
+) -> Result<&'a Map<String, Value>> {
+    let name = one_labeled_name(root, kind)?;
+    root.get(kind)
+        .and_then(Value::as_object)
+        .and_then(|blocks| blocks.get(name))
+        .and_then(Value::as_object)
+        .ok_or_else(|| ConfigError::InvalidHcl(format!("bloc {kind:?} invalide")).into())
+}
+
+fn optional_labeled_block<'a>(root: &'a Map<String, Value>, kind: &str) -> Option<&'a Value> {
+    root.get(kind)
+        .and_then(Value::as_object)
+        .and_then(|blocks| blocks.values().next())
+}
+
+fn required_string(block: &Map<String, Value>, name: &str) -> Result<String> {
+    block
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ConfigError::InvalidHcl(format!("attribut {name:?} manquant ou invalide")).into()
+        })
+}
+
+fn split_domain(domain: &str) -> Result<(String, String)> {
+    let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let (host, tld) = normalized.rsplit_once('.').ok_or_else(|| {
+        ConfigError::InvalidHcl(format!(
+            "project.domain doit contenir un hôte et un TLD: {domain:?}"
+        ))
+    })?;
+    if host.is_empty() || tld.is_empty() || host.contains('.') {
+        return Err(ConfigError::InvalidHcl(format!("project.domain invalide: {domain:?}")).into());
+    }
+    Ok((host.into(), tld.into()))
 }
 
 /// Normalizes a TLD by trimming dots and lowercasing.
@@ -766,5 +952,67 @@ network:
             m.validate(),
             Err(ConfigError::PrivilegedHostPort(443, _))
         ));
+    }
+
+    #[test]
+    fn hcl_projects_compile_to_the_existing_manifest_model() {
+        let hcl = r#"
+project "disblock" {
+  environment = "dev"
+  domain      = "disblock.oasys"
+}
+
+network {
+  mode   = "local"
+  egress = "allow-all"
+}
+
+postgres "main" {
+  enabled          = true
+  connection_limit = 25
+}
+
+app "api" {
+  image  = "docker.io/library/rust:1.98-slim-bookworm"
+  port   = 8080
+  route  = "hooks.disblock.oasys"
+  routes = ["api.disblock.oasys"]
+
+  # This is intentionally ignored by the v1 renderer until `oasys dev` owns it.
+  dev {
+    sync = "."
+  }
+}
+"#;
+
+        let manifest = Manifest::from_hcl(hcl).expect("HCL valide");
+        manifest.validate().expect("manifest valide");
+        assert_eq!(manifest.project, "disblock");
+        assert_eq!(
+            manifest
+                .services
+                .postgres
+                .as_ref()
+                .unwrap()
+                .connection_limit,
+            25
+        );
+        assert_eq!(
+            manifest.workloads[0].routes,
+            ["api.disblock.oasys", "hooks.disblock.oasys"]
+        );
+    }
+
+    #[test]
+    fn conventional_hcl_and_yaml_cannot_coexist() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("oasys.yaml"), "version: v1").unwrap();
+        fs::write(dir.path().join("oasys.hcl"), "project \"x\" {}").unwrap();
+        let error = Manifest::load(&dir.path().join("oasys.yaml")).unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<ConfigError>()
+                .is_some_and(|error| { matches!(error, ConfigError::MixedManifestFormats) })
+        );
     }
 }
