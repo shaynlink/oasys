@@ -435,6 +435,89 @@ fn container_config(
 }
 
 #[tokio::test]
+async fn sandbox_whose_vm_died_becomes_not_ready() {
+    let mut h = harness().await;
+    let plan = format!("app={}", h.image_id);
+    let mut ids = Vec::new();
+    for name in ["dead", "alive"] {
+        let config = sandbox_config(name, &[("oasys.dev/images", plan.as_str())]);
+        let sandbox_id = h
+            .client
+            .run_pod_sandbox(cri::RunPodSandboxRequest {
+                config: Some(config.clone()),
+                runtime_handler: "oasys".into(),
+            })
+            .await
+            .expect("runp")
+            .into_inner()
+            .pod_sandbox_id;
+        h.client
+            .create_container(cri::CreateContainerRequest {
+                pod_sandbox_id: sandbox_id.clone(),
+                config: Some(container_config(
+                    "app",
+                    &h.image_id,
+                    &["sleep", "3600"],
+                    vec![],
+                )),
+                sandbox_config: Some(config),
+            })
+            .await
+            .expect("create");
+        ids.push(sandbox_id);
+    }
+    assert!(
+        h.runtime
+            .retire_lost_sandboxes()
+            .await
+            .expect("VM vivantes")
+            .is_empty()
+    );
+
+    h.fake.state().vms.get_mut(&ids[0]).expect("vm").1 = proto::VmState::Stopped as i32;
+    let lost = h.runtime.retire_lost_sandboxes().await.expect("VM morte");
+    assert_eq!(lost, [ids[0].clone()]);
+
+    let sandboxes = h
+        .client
+        .list_pod_sandbox(cri::ListPodSandboxRequest::default())
+        .await
+        .expect("pods")
+        .into_inner()
+        .items;
+    let state = |id: &str| sandboxes.iter().find(|s| s.id == id).expect("pod").state;
+    assert_eq!(state(&ids[0]), cri::PodSandboxState::SandboxNotready as i32);
+    assert_eq!(state(&ids[1]), cri::PodSandboxState::SandboxReady as i32);
+    let containers = h
+        .client
+        .list_containers(cri::ListContainersRequest::default())
+        .await
+        .expect("conteneurs")
+        .into_inner()
+        .containers;
+    let container = containers
+        .iter()
+        .find(|c| c.pod_sandbox_id == ids[0])
+        .expect("conteneur");
+    assert_eq!(container.state, cri::ContainerState::ContainerExited as i32);
+
+    // Le kubelet arrête puis supprime ensuite le sandbox perdu : les deux doivent réussir.
+    h.client
+        .stop_pod_sandbox(cri::StopPodSandboxRequest {
+            pod_sandbox_id: ids[0].clone(),
+        })
+        .await
+        .expect("stop");
+    h.client
+        .remove_pod_sandbox(cri::RemovePodSandboxRequest {
+            pod_sandbox_id: ids[0].clone(),
+        })
+        .await
+        .expect("remove");
+    assert!(!h.fake.state().vms.contains_key(&ids[0]));
+}
+
+#[tokio::test]
 async fn kubelet_lifecycle_end_to_end() {
     let mut h = harness().await;
     let version = h

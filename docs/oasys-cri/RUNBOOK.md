@@ -114,6 +114,9 @@ Une hibernation du Mac (batterie vide) arrête les VM : oasys-vmd les voit arrê
 de Job (`restartPolicy: Never`) dont la VM a disparu restent bloqués : les supprimer, le Job les
 recrée.
 
+Quand macOS tue la VM d'un seul pod, oasys-cri le voit en 10 s et passe son sandbox à NOTREADY : le
+kubelet recrée le pod. Ses emptyDir repartent vides, comme après toute recréation du sandbox.
+
 1. Mac toujours éveillé, relancé après une coupure de courant :
    ```bash
    sudo pmset -a sleep 0 autorestart 1 womp 1

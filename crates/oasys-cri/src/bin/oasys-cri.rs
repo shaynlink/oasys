@@ -149,6 +149,20 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(%error, "réconciliation initiale impossible");
     }
 
+    {
+        let runtime = runtime.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(10));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if let Err(error) = runtime.retire_lost_sandboxes().await {
+                    tracing::debug!(%error, "état des VM de pods non vérifié");
+                }
+            }
+        });
+    }
+
     tokio::spawn(oasys_cri::streaming::serve(
         runtime.clone(),
         config.streaming_addr,
