@@ -113,7 +113,6 @@ fn render_project_secrets(
     paths: &OasysPaths,
     manifest: &Manifest,
 ) -> Result<Vec<(String, String)>> {
-    let db = InternalDb::open(paths)?;
     let namespace = manifest.namespace();
     let mut rendered = Vec::new();
 
@@ -531,17 +530,36 @@ fn render_workloads_yaml(
             "            - name: PROMETHEUS_REMOTE_WRITE_URL\n              value: http://oasys-prometheus.oasys-observability.svc.cluster.local:9090/api/v1/write".to_string(),
         ];
 
-        let (ca_mount, ca_vol) = if manifest.domain.tls {
+        let mut mounts = Vec::new();
+        let mut volumes = Vec::new();
+        if manifest.domain.tls {
             env_entries.push("            - name: SSL_CERT_FILE\n              value: /etc/oasys/ca/oasys-root-ca.crt".to_string());
             env_entries.push("            - name: NODE_EXTRA_CA_CERTS\n              value: /etc/oasys/ca/oasys-root-ca.crt".to_string());
             env_entries.push("            - name: REQUESTS_CA_BUNDLE\n              value: /etc/oasys/ca/oasys-root-ca.crt".to_string());
-            (
-                "          volumeMounts:\n            - name: oasys-ca\n              mountPath: /etc/oasys/ca\n              readOnly: true\n",
-                "      volumes:\n        - name: oasys-ca\n          configMap:\n            name: oasys-ca-bundle\n",
-            )
+            mounts.push("            - name: oasys-ca\n              mountPath: /etc/oasys/ca\n              readOnly: true".to_string());
+            volumes.push(
+                "        - name: oasys-ca\n          configMap:\n            name: oasys-ca-bundle"
+                    .to_string(),
+            );
+        }
+        if w.dev.is_some() {
+            mounts.push("            - name: oasys-workspace\n              mountPath: /workspace\n              readOnly: true".to_string());
+            volumes.push(format!(
+                "        - name: oasys-workspace\n          hostPath:\n            path: /var/lib/oasys/hostpaths/{ns}\n            type: Directory"
+            ));
+        }
+        let mounts_block = if mounts.is_empty() {
+            String::new()
         } else {
-            ("", "")
+            format!("          volumeMounts:\n{}\n", mounts.join("\n"))
         };
+        let volumes_block = if volumes.is_empty() {
+            String::new()
+        } else {
+            format!("      volumes:\n{}\n", volumes.join("\n"))
+        };
+        let ca_mount = mounts_block;
+        let ca_vol = volumes_block;
         let env_block = format!("          env:\n{}\n", env_entries.join("\n"));
 
         let mut annotations = String::new();
@@ -875,6 +893,10 @@ app "api" {
   image = "example/api"
   port = 8080
   env_from = ["secret.app"]
+  dev {
+    sync = "."
+    run = ["/cache/api"]
+  }
 }
 "#,
         )
@@ -908,6 +930,8 @@ app "api" {
             },
         );
         assert!(workload.contains("name: oasys-app-app"));
+        assert!(workload.contains("name: oasys-workspace"));
+        assert!(workload.contains("path: /var/lib/oasys/hostpaths/disblock-dev"));
     }
 
     #[test]

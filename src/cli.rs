@@ -24,6 +24,8 @@ pub enum Command {
     Init(InitArgs),
     /// Valide un manifeste oasys.hcl ou oasys.yaml
     Validate(ManifestFileArg),
+    /// Applique puis synchronise les sources déclarées dans les blocs dev
+    Dev(DevArgs),
     /// Gestion de la Root CA locale et des certificats TLS SAN
     Ca {
         #[command(subcommand)]
@@ -304,6 +306,22 @@ pub struct ManifestFileArg {
     /// Chemin vers oasys.hcl ou oasys.yaml
     #[arg(short, long, default_value = "oasys.yaml")]
     pub file: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct DevArgs {
+    /// Chemin vers oasys.hcl ou oasys.yaml
+    #[arg(short, long, default_value = "oasys.yaml")]
+    pub file: PathBuf,
+    /// Synchronise et applique une seule fois, sans rester en surveillance
+    #[arg(long)]
+    pub once: bool,
+    /// Synchronise seulement les sources, sans appliquer les ressources Kubernetes
+    #[arg(long)]
+    pub sync_only: bool,
+    /// Intervalle de scrutation des sources, en millisecondes
+    #[arg(long, default_value_t = 500)]
+    pub poll_ms: u64,
 }
 
 #[derive(Debug, Subcommand)]

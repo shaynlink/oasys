@@ -6,6 +6,7 @@ mod config;
 mod cri_cluster;
 mod cri_infra;
 mod cri_pki;
+mod dev;
 mod device;
 mod dns;
 mod doctor;
@@ -35,9 +36,10 @@ mod vm_images;
 use anyhow::{Result, bail};
 use clap::{Parser, ValueEnum};
 use cli::{
-    AuthCommand, CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand, DeviceCommand,
-    DnsCommand, EnvCommand, GatewayCommand, GrafanaCommand, NetworkCommand, PlatformCommand,
-    ServiceCommand, StackCommand, StateCommand, VmCommand, VmImageBuild, VmImageCommand,
+    AuthCommand, CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand, DevArgs,
+    DeviceCommand, DnsCommand, EnvCommand, GatewayCommand, GrafanaCommand, NetworkCommand,
+    PlatformCommand, ServiceCommand, StackCommand, StateCommand, VmCommand, VmImageBuild,
+    VmImageCommand,
 };
 use cluster::ClusterSpec;
 use config::{
@@ -97,6 +99,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Doctor(_) => "doctor",
         Command::Init(_) => "init",
         Command::Validate(_) => "validate",
+        Command::Dev(_) => "dev",
         Command::Ca { .. } => "ca",
         Command::Device { .. } => "device",
         Command::Login { .. } => "login",
@@ -177,6 +180,25 @@ fn run_cli(cli: Cli) -> Result<()> {
                 manifest.fqdn(),
                 manifest.network.mode
             );
+        }
+        Command::Dev(DevArgs {
+            file,
+            once,
+            sync_only,
+            poll_ms,
+        }) => {
+            let manifest = Manifest::load(&file)?;
+            let project_dir = file.parent().unwrap_or_else(|| std::path::Path::new("."));
+            dev::run(
+                &paths,
+                &manifest,
+                project_dir,
+                dev::DevOptions {
+                    once,
+                    sync_only,
+                    poll_interval: std::time::Duration::from_millis(poll_ms.max(100)),
+                },
+            )?;
         }
         Command::Ca { action } => match action {
             CaCommand::Init { force } => {
