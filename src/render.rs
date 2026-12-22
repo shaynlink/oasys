@@ -579,6 +579,24 @@ fn render_workloads_yaml(
         } else {
             ""
         };
+        let resources_block = w.resources.as_ref().map_or_else(String::new, |resources| {
+            let quantities = [
+                ("cpu", resources.cpu.as_deref()),
+                ("memory", resources.memory.as_deref()),
+            ]
+            .into_iter()
+            .filter_map(|(name, value)| value.map(|value| (name, yaml_string(value))))
+            .map(|(name, value)| format!("              {name}: {value}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+            if quantities.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "          resources:\n            requests:\n{quantities}\n            limits:\n{quantities}\n"
+                )
+            }
+        });
         let env_block = format!("          env:\n{}\n", env_entries.join("\n"));
 
         let mut annotations = String::new();
@@ -612,14 +630,15 @@ fn render_workloads_yaml(
         };
 
         docs.push(format!(
-            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  replicas: {replicas}\n  selector:\n    matchLabels:\n      app: {name}\n  template:\n    metadata:\n      labels:\n        app: {name}\n        oasys.dev/project: {project}\n        oasys.dev/environment: {env_name}\n{annotations_block}    spec:\n      containers:\n        - name: {name}\n          image: {image}\n{dev_command}          ports:\n            - containerPort: {port}\n{env_block}{env_from}{ca_mount}{ca_vol}---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  selector:\n    app: {name}\n  ports:\n    - port: {port}\n      targetPort: {port}",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  replicas: {replicas}\n  selector:\n    matchLabels:\n      app: {name}\n  template:\n    metadata:\n      labels:\n        app: {name}\n        oasys.dev/project: {project}\n        oasys.dev/environment: {env_name}\n{annotations_block}    spec:\n      containers:\n        - name: {name}\n          image: {image}\n{dev_command}{resources_block}          ports:\n            - containerPort: {port}\n{env_block}{env_from}{ca_mount}{ca_vol}---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  selector:\n    app: {name}\n  ports:\n    - port: {port}\n      targetPort: {port}",
             name = w.name,
             project = manifest.project,
             env_name = manifest.environment,
             replicas = w.replicas,
             image = w.image,
             port = w.port,
-            annotations_block = annotations_block
+            annotations_block = annotations_block,
+            resources_block = resources_block,
         ));
 
         for host in &w.routes {
@@ -651,6 +670,10 @@ fn render_workloads_yaml(
 
 fn shell_quote(argument: &str) -> String {
     format!("'{}'", argument.replace('\'', "'\\\"'\\\"'"))
+}
+
+fn yaml_string(value: &str) -> String {
+    serde_json::to_string(value).expect("a string always serializes to JSON")
 }
 
 fn shell_command(command: &[String]) -> String {
@@ -982,6 +1005,10 @@ app "api" {
   image = "example/api"
   port = 8080
   env_from = ["secret.app"]
+  resources {
+    cpu = "500m"
+    memory = "512Mi"
+  }
   dev {
     sync = "."
     run = ["/cache/api"]
@@ -1019,6 +1046,10 @@ app "api" {
             },
         );
         assert!(workload.contains("name: oasys-app-app"));
+        assert!(
+            workload.contains("resources:\n            requests:\n              cpu: \"500m\"")
+        );
+        assert!(workload.contains("memory: \"512Mi\""));
         assert!(workload.contains("name: oasys-workspace"));
         assert!(workload.contains("path: /var/lib/oasys/hostpaths/disblock-dev"));
         assert!(workload.contains("kind: ConfigMap\nmetadata:\n  name: oasys-dev-api"));

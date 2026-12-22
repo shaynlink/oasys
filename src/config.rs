@@ -342,6 +342,9 @@ pub struct WorkloadConfig {
     pub env_from: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// CPU and memory allocated to the workload container.
+    #[serde(default)]
+    pub resources: Option<WorkloadResources>,
     /// Development loop configuration, interpreted by `oasys dev`.
     #[serde(default)]
     pub dev: Option<DevConfig>,
@@ -511,6 +514,7 @@ impl Manifest {
                     routes,
                     env_from: app.env_from,
                     env: app.env,
+                    resources: app.resources,
                     dev: app.dev,
                     metrics: app.metrics,
                 });
@@ -756,6 +760,8 @@ struct HclApp {
     env_from: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    resources: Option<WorkloadResources>,
     #[serde(default)]
     dev: Option<DevConfig>,
     #[serde(default)]
@@ -1181,6 +1187,11 @@ app "api" {
   route  = "hooks.disblock.oasys"
   routes = ["api.disblock.oasys"]
 
+  resources {
+    cpu    = "1"
+    memory = "1Gi"
+  }
+
   # This is intentionally ignored by the v1 renderer until `oasys dev` owns it.
   dev {
     sync = "."
@@ -1213,6 +1224,15 @@ secret "app" {
         );
         assert_eq!(manifest.secrets[0].name, "app");
         assert_eq!(manifest.secrets[0].generate, ["ENCRYPTION_KEY"]);
+        assert_eq!(
+            manifest.workloads[0]
+                .resources
+                .as_ref()
+                .unwrap()
+                .memory
+                .as_deref(),
+            Some("1Gi")
+        );
         assert_eq!(
             manifest.workloads[0].dev.as_ref().unwrap().run[0],
             "/cache/disblock-server"

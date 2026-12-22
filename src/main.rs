@@ -68,9 +68,10 @@ use state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
 
 fn main() -> Result<()> {
     // oci-client (oasys-image) active rustls avec aws-lc-rs et kube avec ring : face à deux
-    // fournisseurs, rustls n'en choisit aucun et panique. ring, celui du reste d'Oasys, est
-    // installé explicitement ; l'erreur signale seulement un fournisseur déjà installé.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // fournisseurs, rustls n'en choisit aucun et panique. aws-lc-rs, qui prend en charge les
+    // algorithmes post-quantiques, est installé explicitement ; l'erreur signale seulement un
+    // fournisseur déjà installé.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Traces des bibliothèques (hyper, h2, tonic, kube) sur stderr, filtrées par RUST_LOG : la
     // sortie normale de la CLI reste inchangée tant que RUST_LOG n'est pas positionné. La cible
     // `sqlite` (journal global de SQLite relayé par liliadb) signale chaque instruction en échec,
