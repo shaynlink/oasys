@@ -96,7 +96,7 @@ impl OasysCertResolver {
             return Some(Arc::clone(found));
         }
 
-        ensure_domain_cert(&self.paths, &clean).ok()?;
+        ensure_domain_cert(&self.paths, &clean, &[]).ok()?;
         let cert_dir = self.paths.domain_cert_dir(&clean);
         let certified =
             load_certified_key(&cert_dir.join("fullchain.pem"), &cert_dir.join("key.pem")).ok()?;

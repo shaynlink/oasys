@@ -121,9 +121,31 @@ cargo run -- env plan-services --file examples/hcl/oasys.hcl --write-env .env.oa
 
 `oasys.hcl` is the recommended project format; `oasys.yaml` remains supported
 for existing projects. Both isolate the namespace, PostgreSQL role, and Valkey
-keys for each project/environment. `env apply` installs the shared backends the
-manifest needs, updates the DNS routes, waits for PostgreSQL and Valkey to be
-ready, then provisions the project on them before applying its manifests:
+keys for each project/environment.
+
+### Plan, then apply
+
+```bash
+oasys plan --file oasys.hcl          # what would change, field by field
+oasys apply --file oasys.hcl         # make those changes, and only those
+oasys plan --file oasys.hcl --check  # exit status 2 while something is pending
+```
+
+`oasys plan` writes neither to the cluster nor to `~/.oasys`. The API server
+evaluates each object with a server-side dry run, PostgreSQL and Valkey are
+asked read-only questions, and local state is read from a temporary copy. It
+never prints secret values: a changed Secret or environment variable is listed
+by name only. `--json` produces the same content for scripts.
+
+`oasys apply` installs the shared backends the manifest needs, updates the DNS
+routes, waits for PostgreSQL and Valkey to be ready, provisions the project on
+them, then applies its manifests. Whatever is already up to date is left alone,
+so a second run changes nothing; credentials and certificates are reused.
+Objects that carry the project's labels but left the manifest are listed, and
+deleted only with `oasys apply --prune`. A database is never deleted. `oasys env
+apply` and `oasys env apply --dry-run` remain as aliases of `apply` and `plan`.
+
+### Application secrets
 
 ```hcl
 secret "app" {
@@ -215,27 +237,61 @@ oasys branch split --file oasys.hcl
 oasys dev --file oasys.branch.yaml
 ```
 
-`branch split` detects the current Git branch, creates a deterministic
-branch-specific environment and namespace, and assigns fresh loopback ports.
-Its generated secrets and synced host paths are consequently isolated too. It
-also removes app routes, typed routers, and tunnels: a feature branch cannot
-take over a shared UI hostname or receive Discord webhooks/interactions. The
-generated `oasys.branch.yaml` is ignored by Git and does not replace the HCL
-source. Regenerate it after changing ports with `--force`; use `--name` for a
-detached `HEAD` or a directory outside Git.
+`branch split` detects the current Git branch and derives an environment that
+shares nothing with the source one:
+
+| | Source (`disblock-dev`) | Branch `feat/v1-blog` |
+| --- | --- | --- |
+| Namespace | `disblock-dev` | `disblock-dev-<hash>` |
+| Domain | `hooks.disblock.oasys` | `hooks.feat-v1-blog.disblock.oasys` |
+| PostgreSQL | its own role and database | another role, an **empty** database |
+| Valkey | keys `disblock:dev:*` | another user, keys `disblock:dev-<hash>:*` |
+| Generated secrets | retained | generated anew |
+| Build caches, synced sources | per pod, per namespace | per pod, per namespace |
+| Host ports | as declared | free loopback ports |
+
+Project hosts found in `env` values (`PUBLIC_URL`, allowed hosts) follow the
+branch's domain. The domain label gets a hash when it would clash with another
+branch or an existing project route.
+
+By default a branch reaches neither the outside world nor existing data. The
+command removes tunnels, CI runners, routes outside the project's domain,
+network access to other projects' namespaces, and every variable or secret key
+that locates a data store (`DATABASE_URL`, a `postgres://` or `redis://` URL…),
+and lists what it removed. The outbound `egress` policy is kept as declared.
+
+Imported secrets are not copied silently either. The branch reads them from
+`~/.oasys/secrets/<namespace>/<name>.env` (mode `0600`): fill that file in, or
+copy the declared keys from the project's `.env`, from the main checkout when the
+worktree has none:
+
+```bash
+oasys branch split --file oasys.hcl --force --import-secrets
+```
+
+Values already set for the branch win, and data store URLs are refused. The
+generated `oasys.branch.yaml` does not replace the HCL source: keep it in
+`.gitignore`. Regenerate it with `--force` after editing the source; use `--name`
+for a detached `HEAD` or a directory outside Git.
+
+Nothing removes a branch environment automatically: delete its namespace, then
+its database and role, once the branch is finished.
+
+### Shared backends
+
+Each project environment receives, on the shared backends:
 
 - PostgreSQL: role `u_<project>_<environment>`, database
   `db_<project>_<environment>`, connection limit, and extensions;
 - Valkey: ACL user `u_<project>_<environment>` restricted to
   `<project>:<environment>:*`, persisted with `ACL SAVE`.
 
-This step is idempotent and runs again on every `env apply`. Scripts and
-passwords are sent to the backend pod over stdin, never as command arguments.
-`env apply --dry-run` only announces the step, and `env plan-services` prints
-the scripts, passwords included. Disabling a service or deleting a project does
+`oasys apply` first checks this access and only runs the scripts when something
+differs. Scripts and passwords are sent to the backend pod over stdin, never as
+command arguments. `env plan-services` prints the scripts, passwords included. Disabling a service or deleting a project does
 not drop its role, database, or ACL user.
 
-On a cluster without Cilium, such as Oasys CRI, `env apply` leaves out the
+On a cluster without Cilium, such as Oasys CRI, `oasys apply` leaves out the
 `CiliumNetworkPolicy` and applies the standard `NetworkPolicy`.
 
 Declare metrics only for workloads which really serve a Prometheus endpoint.
@@ -268,7 +324,7 @@ cargo run -- platform status
 ```
 
 To inspect changes without creating anything, add `--dry-run` to `cluster up`,
-`env apply`, `platform install`, or `gateway pf-setup`.
+`platform install`, or `gateway pf-setup`, and run `oasys plan` for a project.
 
 ### Internal identity mail
 
@@ -305,6 +361,7 @@ notification on errors with:
 ```bash
 oasys watch
 oasys watch --level error -n my-namespace
+oasys watch --file oasys.hcl   # only this project's namespace
 ```
 
 The [CRI runbook](docs/oasys-cri/RUNBOOK.md) covers full prerequisites,

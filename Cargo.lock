@@ -3664,6 +3664,7 @@ dependencies = [
  "bytes",
  "clap",
  "flate2",
+ "futures-util",
  "hcl-rs",
  "hex",
  "http",
@@ -3696,6 +3697,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
  "tracing-subscriber",
  "x509-parser",
 ]

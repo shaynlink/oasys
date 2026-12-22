@@ -730,6 +730,25 @@ fn apply_file_with_retry(client: &OasysKubeClient, path: &Path) -> Result<()> {
         .with_context(|| format!("Application de {} impossible", path.display()))
 }
 
+/// Shared modules (dependencies included) an install of `requested` would add to the cluster.
+/// Only reads it.
+pub fn missing_components(
+    client: &OasysKubeClient,
+    requested: &[PlatformComponent],
+) -> Result<Vec<&'static str>> {
+    let mut plan = resolve_install_plan(requested)?;
+    if !plan.is_empty() && client.storage_class_for(OASYS_CSI_PROVISIONER)?.is_some() {
+        plan.retain(|component| *component != PlatformComponent::Storage);
+    }
+    let mut missing = Vec::new();
+    for component in plan {
+        if !is_installed(client, component)? {
+            missing.push(platform_spec(component).id);
+        }
+    }
+    Ok(missing)
+}
+
 fn is_installed(client: &OasysKubeClient, component: PlatformComponent) -> Result<bool> {
     let spec = platform_spec(component);
     if let Some(helm) = spec.helm

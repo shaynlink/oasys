@@ -24,6 +24,10 @@ pub enum Command {
     Init(InitArgs),
     /// Valide un manifeste oasys.hcl ou oasys.yaml
     Validate(ManifestFileArg),
+    /// Compare un manifeste au cluster, sans rien modifier ni sur le cluster ni dans ~/.oasys
+    Plan(PlanArgs),
+    /// Applique les différences annoncées par `oasys plan` ; relancé, ne change plus rien
+    Apply(ApplyArgs),
     /// Applique puis synchronise les sources déclarées dans les blocs dev
     Dev(DevArgs),
     /// Expose explicitement des routes webhook/interaction avec un tunnel temporaire
@@ -350,6 +354,29 @@ pub struct ManifestFileArg {
 }
 
 #[derive(Debug, Args)]
+pub struct PlanArgs {
+    /// Chemin vers oasys.hcl ou oasys.yaml
+    #[arg(short, long, default_value = "oasys.yaml")]
+    pub file: PathBuf,
+    /// Sortie JSON, sans aucune valeur de secret
+    #[arg(long)]
+    pub json: bool,
+    /// Termine avec le code 2 s'il reste des changements à appliquer
+    #[arg(long)]
+    pub check: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ApplyArgs {
+    /// Chemin vers oasys.hcl ou oasys.yaml
+    #[arg(short, long, default_value = "oasys.yaml")]
+    pub file: PathBuf,
+    /// Supprime aussi les objets du projet absents du manifeste ; jamais une base ni ses données
+    #[arg(long)]
+    pub prune: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct DevArgs {
     /// Chemin vers oasys.hcl ou oasys.yaml
     #[arg(short, long, default_value = "oasys.yaml")]
@@ -381,6 +408,10 @@ pub enum BranchCommand {
         /// Écrase le manifeste local isolé existant
         #[arg(long)]
         force: bool,
+        /// Copie les clés de secrets déclarées depuis le .env du projet (celui du worktree, sinon
+        /// du checkout principal) ; jamais l'adresse d'une base externe
+        #[arg(long)]
+        import_secrets: bool,
     },
 }
 
@@ -588,7 +619,7 @@ pub enum EnvCommand {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
-    /// Provisionne le projet sur Postgres/Valkey partagés, applique l'environnement (ou --dry-run) et met à jour DNS + TLS
+    /// Équivalent d'`oasys apply`, ou d'`oasys plan` avec --dry-run
     Apply {
         #[arg(short, long, default_value = "oasys.yaml")]
         file: PathBuf,

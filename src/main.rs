@@ -25,6 +25,7 @@ mod platform_shared;
 mod platform_values;
 mod pocket_id;
 mod provision;
+mod reconcile;
 mod render;
 mod service;
 mod services;
@@ -72,8 +73,9 @@ use stack::{
     apply_component, build_component, component_spec, render_component,
 };
 use state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
+use std::process::ExitCode;
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     // oci-client (oasys-image) active rustls avec aws-lc-rs et kube avec ring : face à deux
     // fournisseurs, rustls n'en choisit aucun et panique. aws-lc-rs, qui prend en charge les
     // algorithmes post-quantiques, est installé explicitement ; l'erreur signale seulement un
@@ -98,8 +100,105 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let cmd_tag = command_name(&cli.command);
     let res = run_cli(cli);
-    telemetry::emit_control_plane_span(cmd_tag, start.elapsed().as_millis(), res.is_ok());
-    res
+    let pending = matches!(&res, Err(error) if error.is::<reconcile::PendingChanges>());
+    let succeeded = res.is_ok() || pending;
+    telemetry::emit_control_plane_span(cmd_tag, start.elapsed().as_millis(), succeeded);
+    if pending {
+        return Ok(ExitCode::from(2));
+    }
+    res.map(|()| ExitCode::SUCCESS)
+}
+
+/// `oasys branch split`: writes the manifest of an environment reserved to the current worktree.
+fn split_branch(
+    paths: &OasysPaths,
+    file: &std::path::Path,
+    name: Option<&str>,
+    output: &std::path::Path,
+    force: bool,
+    import_secrets: bool,
+) -> Result<()> {
+    let manifest = Manifest::load(file)?;
+    let project_dir = file.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let branch = branch::git_branch(project_dir, name)?;
+    let siblings = branch::local_branches(project_dir);
+    let plan = branch::split(&manifest, &branch, &siblings, &paths.secrets_dir())?;
+    if output.exists() && !force {
+        bail!(
+            "{} existe déjà (utilise --force pour le régénérer)",
+            output.display()
+        );
+    }
+    let body = branch::render(&plan, file, &branch)?;
+    write_file_ensuring_parent(output, &body)?;
+    println!(
+        "Worktree isolé: branche={branch} environnement={} namespace={} domaine={}",
+        plan.manifest.environment,
+        plan.manifest.namespace(),
+        plan.manifest.fqdn()
+    );
+    for port in &plan.ports {
+        println!(
+            "  127.0.0.1:{} -> {}/{}",
+            port.host_port, port.service, port.target_port
+        );
+    }
+    if !plan.removed.is_empty() {
+        println!("Retiré de cet environnement:");
+        for what in &plan.removed {
+            println!("  - {what}");
+        }
+    }
+
+    let workloads = manifest
+        .workloads
+        .iter()
+        .map(|workload| workload.name.clone())
+        .collect::<Vec<_>>();
+    for secret in &plan.secrets {
+        secret.prepare()?;
+        if import_secrets {
+            let source = Some(secret.source.clone())
+                .filter(|path| path.exists())
+                .or_else(|| branch::main_checkout_file(project_dir, &secret.source))
+                .filter(|path| path.exists());
+            let Some(source) = source else {
+                bail!(
+                    "secret {}: {} est absent de ce worktree et du checkout principal",
+                    secret.name,
+                    secret.source.display()
+                );
+            };
+            for key in secret.import(&source, &workloads)? {
+                println!(
+                    "  secret {}: {key} désigne une base externe, non copiée",
+                    secret.name
+                );
+            }
+        }
+        let missing = secret.missing()?;
+        if !missing.is_empty() {
+            println!(
+                "Secret {} à compléter ({}) dans {}{}",
+                secret.name,
+                missing.join(", "),
+                secret.file.display(),
+                if import_secrets {
+                    ""
+                } else {
+                    ", ou relance avec --force --import-secrets pour copier ceux du projet"
+                }
+            );
+        }
+    }
+    if !branch::ignored_by_git(project_dir, output) {
+        println!(
+            "{} n'est pas ignoré par Git: ajoute-le au .gitignore",
+            output.display()
+        );
+    }
+    println!("Lance: oasys dev --file {}", output.display());
+    Ok(())
 }
 
 fn command_name(cmd: &Command) -> &'static str {
@@ -107,6 +206,8 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Doctor(_) => "doctor",
         Command::Init(_) => "init",
         Command::Validate(_) => "validate",
+        Command::Plan(_) => "plan",
+        Command::Apply(_) => "apply",
         Command::Dev(_) => "dev",
         Command::Tunnel { .. } => "tunnel",
         Command::Watch(_) => "watch",
@@ -192,6 +293,20 @@ fn run_cli(cli: Cli) -> Result<()> {
                 manifest.network.mode
             );
         }
+        Command::Plan(args) => {
+            let plan = reconcile::plan(&paths, &Manifest::load(&args.file)?)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                println!("{plan}");
+            }
+            if args.check && !plan.changes.is_empty() {
+                return Err(reconcile::PendingChanges.into());
+            }
+        }
+        Command::Apply(args) => {
+            reconcile::apply(&paths, &Manifest::load(&args.file)?, args.prune)?;
+        }
         Command::Dev(DevArgs {
             file,
             once,
@@ -223,38 +338,15 @@ fn run_cli(cli: Cli) -> Result<()> {
                 name,
                 output,
                 force,
-            } => {
-                let manifest = Manifest::load(&file)?;
-                let project_dir = file.parent().unwrap_or_else(|| std::path::Path::new("."));
-                let branch = branch::git_branch(project_dir, name.as_deref())?;
-                let plan = branch::split(&manifest, &branch)?;
-                if output.exists() && !force {
-                    bail!(
-                        "{} existe déjà (utilise --force pour le régénérer)",
-                        output.display()
-                    );
-                }
-                let body = branch::render(&plan, &file, &branch)?;
-                write_file_ensuring_parent(&output, &body)?;
-                println!(
-                    "Worktree isolé: branche={branch} environnement={} namespace={}",
-                    plan.manifest.environment,
-                    plan.manifest.namespace()
-                );
-                if !plan.ports.is_empty() {
-                    println!("Ports loopback attribués:");
-                    for port in &plan.ports {
-                        println!(
-                            "  127.0.0.1:{} -> {}/{}",
-                            port.host_port, port.service, port.target_port
-                        );
-                    }
-                }
-                println!(
-                    "Routes, routers et tunnels publics retirés. Lance: oasys dev --file {}",
-                    output.display()
-                );
-            }
+                import_secrets,
+            } => split_branch(
+                &paths,
+                &file,
+                name.as_deref(),
+                &output,
+                force,
+                import_secrets,
+            )?,
         },
         Command::Ca { action } => match action {
             CaCommand::Init { force } => {
@@ -436,7 +528,11 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             EnvCommand::Apply { file, dry_run } => {
                 let manifest = Manifest::load(&file)?;
-                render::apply_environment(&paths, &manifest, dry_run)?;
+                if dry_run {
+                    println!("{}", reconcile::plan(&paths, &manifest)?);
+                } else {
+                    reconcile::apply(&paths, &manifest, false)?;
+                }
             }
             EnvCommand::PlanServices { file, write_env } => {
                 let manifest = Manifest::load(&file)?;

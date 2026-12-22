@@ -6,7 +6,7 @@ use anyhow::Result;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectServiceCredentials {
     pub namespace: String,
     pub platform_postgres_admin_password: String,
@@ -24,7 +24,7 @@ pub struct ProjectServiceCredentials {
     pub openfeature: Option<OpenFeatureBinding>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostgresBinding {
     pub host: String,
     pub port: u16,
@@ -35,7 +35,7 @@ pub struct PostgresBinding {
     pub extensions: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedisBinding {
     pub host: String,
     pub port: u16,
@@ -46,20 +46,20 @@ pub struct RedisBinding {
     pub allow_keys_command: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NatsBinding {
     pub host: String,
     pub port: u16,
     pub subject_prefix: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KafkaBinding {
     pub bootstrap_servers: String,
     pub topic_prefix: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaprBinding {
     pub http_port: u16,
     pub grpc_port: u16,
@@ -67,7 +67,7 @@ pub struct DaprBinding {
     pub state_component: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenFeatureBinding {
     pub host: String,
     pub port: u16,
@@ -75,17 +75,52 @@ pub struct OpenFeatureBinding {
 }
 
 /// Ensures deterministic per-project/env credentials exist in internal LiliaDB (`oasys.lilia`).
+/// The database is written only when they change.
 pub fn ensure_service_credentials(
     paths: &OasysPaths,
     manifest: &Manifest,
 ) -> Result<ProjectServiceCredentials> {
     let db = InternalDb::open(paths)?;
     let ns = manifest.namespace();
-    let slug = format!("{}_{}", manifest.project, manifest.environment).replace('-', "_");
-
     let admin_password = ensure_postgres_admin_password(&db)?;
-
     let existing = db.get_json::<ProjectServiceCredentials>(SPACE_SERVICE_BINDINGS, &ns)?;
+    let creds = bind_services(manifest, existing.as_ref(), admin_password, &|| {
+        random_secret(28)
+    });
+    if existing.as_ref() != Some(&creds) {
+        db.put_json(SPACE_SERVICE_BINDINGS, &ns, &creds)?;
+        db.record_audit("ensure_service_credentials", &ns)?;
+    }
+    Ok(creds)
+}
+
+/// Same credentials read from a snapshot of the state, with `placeholder` for each password still
+/// to be generated.
+pub fn preview_service_credentials(
+    state: Option<&InternalDb>,
+    manifest: &Manifest,
+    placeholder: &str,
+) -> Result<ProjectServiceCredentials> {
+    let existing = match state {
+        Some(db) => db.get_json(SPACE_SERVICE_BINDINGS, &manifest.namespace())?,
+        None => None,
+    };
+    Ok(bind_services(
+        manifest,
+        existing.as_ref(),
+        placeholder.to_string(),
+        &|| placeholder.to_string(),
+    ))
+}
+
+/// Services a manifest enables, bound to the project's own names and existing passwords.
+fn bind_services(
+    manifest: &Manifest,
+    existing: Option<&ProjectServiceCredentials>,
+    admin_password: String,
+    new_password: &dyn Fn() -> String,
+) -> ProjectServiceCredentials {
+    let slug = format!("{}_{}", manifest.project, manifest.environment).replace('-', "_");
 
     let pg = manifest
         .services
@@ -94,10 +129,9 @@ pub fn ensure_service_credentials(
         .filter(|c| c.enabled)
         .map(|cfg| {
             let password = existing
-                .as_ref()
                 .and_then(|e| e.postgres.as_ref())
                 .map(|p| p.password.clone())
-                .unwrap_or_else(|| random_secret(28));
+                .unwrap_or_else(new_password);
             PostgresBinding {
                 host: POSTGRES_HOST.into(),
                 port: 5432,
@@ -116,10 +150,9 @@ pub fn ensure_service_credentials(
         .filter(|c| c.enabled)
         .map(|cfg| {
             let password = existing
-                .as_ref()
                 .and_then(|e| e.redis.as_ref())
                 .map(|r| r.password.clone())
-                .unwrap_or_else(|| random_secret(28));
+                .unwrap_or_else(new_password);
             RedisBinding {
                 host: VALKEY_HOST.into(),
                 port: 6379,
@@ -182,8 +215,8 @@ pub fn ensure_service_credentials(
             source: "oasys-flags".into(),
         });
 
-    let creds = ProjectServiceCredentials {
-        namespace: ns.clone(),
+    ProjectServiceCredentials {
+        namespace: manifest.namespace(),
         platform_postgres_admin_password: admin_password,
         postgres: pg,
         redis,
@@ -191,11 +224,7 @@ pub fn ensure_service_credentials(
         kafka,
         dapr,
         openfeature,
-    };
-
-    db.put_json(SPACE_SERVICE_BINDINGS, &ns, &creds)?;
-    db.record_audit("ensure_service_credentials", &ns)?;
-    Ok(creds)
+    }
 }
 
 /// Renders strict PostgreSQL SQL provisioning commands isolating database, schema, and connection limits.

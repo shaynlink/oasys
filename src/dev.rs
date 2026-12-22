@@ -1,5 +1,5 @@
 use crate::config::Manifest;
-use crate::render::apply_environment;
+use crate::reconcile;
 use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
@@ -60,7 +60,7 @@ pub fn run(
     }
     sync_all(&targets)?;
     if !options.sync_only {
-        apply_environment(paths, manifest, false)?;
+        reconcile::apply(paths, manifest, false)?;
     }
     if options.once {
         return Ok(());

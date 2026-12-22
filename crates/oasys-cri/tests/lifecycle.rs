@@ -29,6 +29,8 @@ struct FakeState {
     mounted: HashSet<String>,
     /// Processus vivants : clé `vm/processus` → code de sortie publié à l'arrêt.
     processes: HashMap<String, watch::Sender<Option<i32>>>,
+    /// Montages demandés pour chaque conteneur, par VM.
+    mounts: HashMap<String, Vec<proto::ProcessMount>>,
 }
 
 #[derive(Clone, Default)]
@@ -203,9 +205,15 @@ impl Vmd for FakeVmd {
         if spec.args.first().map(String::as_str) == Some("true") {
             tx.send_replace(Some(0));
         }
-        self.state()
+        let mut state = self.state();
+        state
             .processes
             .insert(format!("{}/{}", spec.vm_id, spec.process_id), tx);
+        state
+            .mounts
+            .entry(spec.vm_id)
+            .or_default()
+            .extend(spec.mounts);
         Ok(Response::new(proto::SpawnResponse { pid: 1 }))
     }
     async fn signal(&self, r: Request<proto::SignalRequest>) -> Reply<proto::Empty> {
@@ -786,6 +794,118 @@ async fn kubelet_lifecycle_end_to_end() {
         .items;
     assert!(sandboxes.is_empty());
     assert_eq!(h.runtime.ipam.lookup(&sandbox_id).expect("ipam"), None);
+}
+
+/// Deux worktrees de Disblock ont le même pod `api`, dans deux namespaces. Chacun obtient sa VM,
+/// ses sources (`oasys dev`) et son cache de compilation, et arrêter l'un laisse l'autre en marche.
+#[tokio::test]
+async fn worktrees_of_a_project_run_side_by_side() {
+    let mut h = harness().await;
+    let plan = format!("api={}", h.image_id);
+    let mut sandboxes = Vec::new();
+    for namespace in ["disblock-dev", "disblock-dev-0f2c14af"] {
+        let uid = format!("uid-{namespace}");
+        let sources = format!("/var/lib/oasys/hostpaths/{namespace}");
+        let mut config = sandbox_config("api-0", &[("oasys.dev/images", plan.as_str())]);
+        config.log_directory = format!("/var/log/pods/{namespace}_api-0_{uid}");
+        let metadata = config.metadata.as_mut().expect("métadonnées");
+        metadata.namespace = namespace.into();
+        metadata.uid = uid.clone();
+        let sandbox_id = h
+            .client
+            .run_pod_sandbox(cri::RunPodSandboxRequest {
+                config: Some(config.clone()),
+                runtime_handler: "oasys".into(),
+            })
+            .await
+            .expect("runp")
+            .into_inner()
+            .pod_sandbox_id;
+        let mounts = vec![
+            cri::Mount {
+                container_path: "/workspace".into(),
+                host_path: sources.clone(),
+                readonly: true,
+                ..Default::default()
+            },
+            cri::Mount {
+                container_path: "/cache".into(),
+                host_path: format!(
+                    "/var/lib/kubelet/pods/{uid}/volumes/kubernetes.io~empty-dir/oasys-cache-build"
+                ),
+                ..Default::default()
+            },
+        ];
+        let container_id = h
+            .client
+            .create_container(cri::CreateContainerRequest {
+                pod_sandbox_id: sandbox_id.clone(),
+                config: Some(container_config(
+                    "api",
+                    &h.image_id,
+                    &["/bin/sh", "/oasys-dev/entrypoint.sh"],
+                    mounts,
+                )),
+                sandbox_config: Some(config),
+            })
+            .await
+            .expect("create")
+            .into_inner()
+            .container_id;
+        h.client
+            .start_container(cri::StartContainerRequest { container_id })
+            .await
+            .expect("start");
+        sandboxes.push((sandbox_id, sources));
+    }
+
+    assert_ne!(sandboxes[0].0, sandboxes[1].0);
+    let mut addresses = HashSet::new();
+    for (sandbox_id, sources) in &sandboxes {
+        let status = h
+            .client
+            .pod_sandbox_status(cri::PodSandboxStatusRequest {
+                pod_sandbox_id: sandbox_id.clone(),
+                verbose: false,
+            })
+            .await
+            .expect("status")
+            .into_inner()
+            .status
+            .expect("sandbox");
+        addresses.insert(status.network.expect("réseau").ip);
+        let state = h.fake.state();
+        let mount = |destination: &str| {
+            state.mounts[sandbox_id]
+                .iter()
+                .find(|mount| mount.destination == destination)
+                .expect("montage")
+        };
+        assert_eq!(&mount("/workspace").source, sources);
+        assert!(mount("/workspace").read_only);
+        assert!(
+            mount("/cache").source.starts_with("/run/oasys/scratch"),
+            "cache sur le disque de la VM, pas sur l'hôte"
+        );
+    }
+    assert_eq!(addresses.len(), 2);
+
+    h.client
+        .stop_pod_sandbox(cri::StopPodSandboxRequest {
+            pod_sandbox_id: sandboxes[1].0.clone(),
+        })
+        .await
+        .expect("stopp");
+    let state = h.fake.state();
+    let vm_state = |id: &str| state.vms.get(id).map(|vm| vm.1);
+    assert_eq!(
+        vm_state(&sandboxes[0].0),
+        Some(proto::VmState::Running as i32)
+    );
+    assert_ne!(
+        vm_state(&sandboxes[1].0),
+        Some(proto::VmState::Running as i32)
+    );
 }
 
 #[tokio::test]

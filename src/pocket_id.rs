@@ -275,7 +275,8 @@ pub fn render_manifests(ctx: &PlatformContext<'_>) -> Result<String> {
     });
     let env_yaml = serde_yaml_ng::to_string(&env).context("Sérialisation de l'environnement")?;
     let checksum = hex::encode(Sha256::digest(env_yaml.as_bytes()));
-    let (fullchain, key) = ensure_domain_cert(ctx.paths, &format!("{POCKET_ID_HOST}.{}", ctx.tld))?;
+    let (fullchain, key) =
+        ensure_domain_cert(ctx.paths, &format!("{POCKET_ID_HOST}.{}", ctx.tld), &[])?;
     let tls = render_tls_secret(AUTH_NAMESPACE, POCKET_ID_TLS_SECRET, &fullchain, &key);
     let app_url = issuer(ctx.tld);
     let pocket_id = format!(

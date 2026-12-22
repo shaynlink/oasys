@@ -1,12 +1,14 @@
 use crate::state::OasysPaths;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use lilia_core::BatchOperation;
 use lilia_storage_sqlite::{Database, DatabaseOptions};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tempfile::TempDir;
 
 pub const SPACE_DNS_RECORDS: &str = "dns_records";
 pub const SPACE_SERVICE_BINDINGS: &str = "service_bindings";
@@ -14,12 +16,27 @@ pub const SPACE_PLATFORM_META: &str = "platform_meta";
 pub const SPACE_ENVIRONMENTS: &str = "environments";
 pub const SPACE_AUDIT_LOG: &str = "audit_log";
 
+const SNAPSHOT_ATTEMPTS: usize = 5;
+
 /// Embedded LiliaDB control-plane store (`~/.oasys/state/oasys.lilia`).
 ///
 /// Strictly internal to Oasys for self-management (DNS registry, service bindings,
 /// environment state, and audit trail) with zero external daemon dependencies.
 pub struct InternalDb {
     db: Database,
+    /// Private copy behind a snapshot, removed once the database is closed.
+    _snapshot: Option<TempDir>,
+}
+
+/// Size and modification time of a file, `None` when it does not exist.
+fn file_stamp(path: &Path) -> Result<Option<(u64, SystemTime)>> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(Some((metadata.len(), metadata.modified()?))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("Lecture de {} impossible", path.display()))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,7 +54,45 @@ impl InternalDb {
         let options = DatabaseOptions::durable(&db_path);
         let db = Database::open(options)
             .with_context(|| format!("Ouverture LiliaDB impossible: {}", db_path.display()))?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            _snapshot: None,
+        })
+    }
+
+    /// Opens a private copy of the database, so that reading the state leaves `~/.oasys` untouched:
+    /// opening the database itself replays its journal and appends to its ledger. `None` when Oasys
+    /// has no state yet.
+    pub fn snapshot(paths: &OasysPaths) -> Result<Option<Self>> {
+        let source = paths.lilia_db_file();
+        if !source.exists() {
+            return Ok(None);
+        }
+        let journal = source.with_extension("lilia-wal");
+        let dir = tempfile::tempdir().context("Création d'un dossier temporaire impossible")?;
+        let copy = dir.path().join("oasys.lilia");
+        for _ in 0..SNAPSHOT_ATTEMPTS {
+            let before = (file_stamp(&source)?, file_stamp(&journal)?);
+            fs::copy(&source, &copy)
+                .with_context(|| format!("Copie de {} impossible", source.display()))?;
+            if before.1.is_some() {
+                fs::copy(&journal, copy.with_extension("lilia-wal"))
+                    .with_context(|| format!("Copie de {} impossible", journal.display()))?;
+            }
+            // Another process wrote in between: the two files may not match.
+            if before == (file_stamp(&source)?, file_stamp(&journal)?) {
+                let db = Database::open(DatabaseOptions::durable(&copy))
+                    .context("Ouverture de la copie de LiliaDB impossible")?;
+                return Ok(Some(Self {
+                    db,
+                    _snapshot: Some(dir),
+                }));
+            }
+        }
+        bail!(
+            "{} change en permanence : aucune copie cohérente obtenue",
+            source.display()
+        )
     }
 
     /// Runs LiliaDB SQLite + ledger integrity check.
@@ -151,7 +206,6 @@ impl InternalDb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     struct TestRec {
@@ -203,5 +257,36 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn a_snapshot_reads_the_journal_and_never_touches_the_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = OasysPaths {
+            root: dir.path().to_path_buf(),
+        };
+        assert!(InternalDb::snapshot(&paths).unwrap().is_none());
+        assert!(!paths.state_dir().exists());
+
+        let db = InternalDb::open(&paths).unwrap();
+        db.put_json(SPACE_DNS_RECORDS, "a.oasys", &TestRec { ip: "::1".into() })
+            .unwrap();
+        let stamps = || {
+            let file = paths.lilia_db_file();
+            (
+                file_stamp(&file).unwrap(),
+                file_stamp(&file.with_extension("lilia-wal")).unwrap(),
+            )
+        };
+        let before = stamps();
+        let snapshot = InternalDb::snapshot(&paths).unwrap().unwrap();
+        let read: Option<TestRec> = snapshot.get_json(SPACE_DNS_RECORDS, "a.oasys").unwrap();
+        assert_eq!(read, Some(TestRec { ip: "::1".into() }));
+        snapshot
+            .put_json(SPACE_DNS_RECORDS, "b.oasys", &TestRec { ip: "::2".into() })
+            .unwrap();
+        assert_eq!(before, stamps());
+        let leaked: Option<TestRec> = db.get_json(SPACE_DNS_RECORDS, "b.oasys").unwrap();
+        assert_eq!(leaked, None);
     }
 }

@@ -146,34 +146,77 @@ pub fn issue_domain_cert(
     })
 }
 
-/// Certificat de `domain` émis par la Root CA : réutilisé tant qu'il couvre encore 30 jours,
-/// réémis sinon. Renvoie `(fullchain, clé)` en PEM.
-pub fn ensure_domain_cert(paths: &OasysPaths, domain: &str) -> Result<(String, String)> {
+/// Certificat de `domain` (et de `extra_sans`) émis par la Root CA : réutilisé tant qu'il reste
+/// valable, réémis sinon. Renvoie `(fullchain, clé)` en PEM.
+pub fn ensure_domain_cert(
+    paths: &OasysPaths,
+    domain: &str,
+    extra_sans: &[String],
+) -> Result<(String, String)> {
     if !paths.root_ca_cert().exists() || !paths.root_ca_key().exists() {
         init_root_ca(paths, false)?;
     }
+    if let Some(current) = current_domain_cert(paths, domain, extra_sans)? {
+        return Ok(current);
+    }
+    issue_domain_cert(paths, domain, extra_sans)?;
+    current_domain_cert(paths, domain, extra_sans)?
+        .with_context(|| format!("Certificat de {domain} inutilisable après son émission"))
+}
+
+/// Certificat déjà émis pour `domain` s'il vient de la Root CA actuelle, couvre `extra_sans` et
+/// reste valable 30 jours. Ne modifie rien.
+pub fn current_domain_cert(
+    paths: &OasysPaths,
+    domain: &str,
+    extra_sans: &[String],
+) -> Result<Option<(String, String)>> {
     let primary = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     let dir = paths.domain_cert_dir(&primary);
-    let (fullchain, key) = (dir.join("fullchain.pem"), dir.join("key.pem"));
-    let fresh = fs::read_to_string(&fullchain).ok().is_some_and(|pem| {
-        ::pem::parse(pem).ok().is_some_and(|block| {
-            x509_parser::parse_x509_certificate(block.contents())
-                .ok()
-                .is_some_and(|(_, cert)| {
-                    let not_after = cert.validity().not_after.timestamp();
-                    not_after - OffsetDateTime::now_utc().unix_timestamp() > 30 * 86_400
-                })
-        })
-    });
-    if !fresh || !key.exists() {
-        issue_domain_cert(paths, &primary, &[])?;
+    let files = [
+        paths.root_ca_cert(),
+        dir.join("fullchain.pem"),
+        dir.join("key.pem"),
+    ];
+    if files.iter().any(|file| !file.exists()) {
+        return Ok(None);
     }
-    Ok((
-        fs::read_to_string(&fullchain)
-            .with_context(|| format!("Lecture {} impossible", fullchain.display()))?,
-        fs::read_to_string(&key)
-            .with_context(|| format!("Lecture {} impossible", key.display()))?,
-    ))
+    let [ca, fullchain, key] = files.map(|file| {
+        fs::read_to_string(&file).with_context(|| format!("Lecture {} impossible", file.display()))
+    });
+    let (fullchain, key) = (fullchain?, key?);
+    let usable = fullchain.ends_with(&ca?) && certificate_covers(&fullchain, &primary, extra_sans);
+    Ok(usable.then_some((fullchain, key)))
+}
+
+fn certificate_covers(pem: &str, primary: &str, extra_sans: &[String]) -> bool {
+    let Ok(block) = ::pem::parse(pem) else {
+        return false;
+    };
+    let Ok((_, certificate)) = x509_parser::parse_x509_certificate(block.contents()) else {
+        return false;
+    };
+    let not_after = certificate.validity().not_after.timestamp();
+    if not_after - OffsetDateTime::now_utc().unix_timestamp() <= 30 * 86_400 {
+        return false;
+    }
+    let Ok(Some(names)) = certificate.subject_alternative_name() else {
+        return false;
+    };
+    let names = names
+        .value
+        .general_names
+        .iter()
+        .filter_map(|name| match name {
+            x509_parser::extensions::GeneralName::DNSName(name) => Some(*name),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    names.contains(primary)
+        && extra_sans.iter().all(|name| {
+            let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
+            names.contains(name.as_str())
+        })
 }
 
 /// Returns parsed status details for the Root CA.
@@ -287,6 +330,40 @@ mod tests {
         assert!(dns_names.contains(&"api.disblock.oasys".to_string()));
 
         let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn a_certificate_is_reused_until_its_names_or_its_ca_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = OasysPaths {
+            root: dir.path().to_path_buf(),
+        };
+        let api = ["api.demo.oasys".to_string()];
+        assert!(
+            current_domain_cert(&paths, "demo.oasys", &api)
+                .unwrap()
+                .is_none()
+        );
+        let first = ensure_domain_cert(&paths, "demo.oasys", &api).unwrap();
+        assert_eq!(
+            ensure_domain_cert(&paths, "demo.oasys", &api).unwrap(),
+            first
+        );
+        assert_eq!(
+            ensure_domain_cert(&paths, "demo.oasys", &[]).unwrap(),
+            first
+        );
+
+        let more = ["api.demo.oasys".to_string(), "hooks.demo.oasys".to_string()];
+        let second = ensure_domain_cert(&paths, "demo.oasys", &more).unwrap();
+        assert_ne!(second, first);
+
+        init_root_ca(&paths, true).unwrap();
+        assert!(
+            current_domain_cert(&paths, "demo.oasys", &more)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
