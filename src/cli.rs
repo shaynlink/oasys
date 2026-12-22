@@ -20,9 +20,9 @@ pub struct Cli {
 pub enum Command {
     /// Diagnostique le Mac M3 Max, apple/container, Cilium/K8s, DNS et PKI
     Doctor(DoctorArgs),
-    /// Initialise ~/.oasys et génère un fichier oasys.yaml dans le dossier cible
+    /// Initialise ~/.oasys et génère un manifeste Oasys dans le dossier cible
     Init(InitArgs),
-    /// Valide un manifeste oasys.yaml
+    /// Valide un manifeste oasys.hcl ou oasys.yaml
     Validate(ManifestFileArg),
     /// Gestion de la Root CA locale et des certificats TLS SAN
     Ca {
@@ -301,7 +301,7 @@ pub struct InitArgs {
 
 #[derive(Debug, Args)]
 pub struct ManifestFileArg {
-    /// Chemin vers oasys.yaml
+    /// Chemin vers oasys.hcl ou oasys.yaml
     #[arg(short, long, default_value = "oasys.yaml")]
     pub file: PathBuf,
 }

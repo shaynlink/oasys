@@ -104,9 +104,9 @@ These commands prepare configuration and manifests without requiring a running
 cluster:
 
 ```bash
-# Create and validate a manifest. The example covers networking, services, and workloads.
-cargo run -- init --project disblock --tld oasys
-cargo run -- validate --file examples/oasys.yaml
+# Create and validate a manifest. HCL is the recommended format; YAML remains supported.
+cargo run -- init --project disblock --tld oasys --file oasys.hcl
+cargo run -- validate --file examples/hcl/oasys.hcl
 
 # Prepare local HTTPS and DNS. "trust" asks for sudo unless --dry-run is used.
 cargo run -- ca init
@@ -115,11 +115,12 @@ cargo run -- ca trust --dry-run
 cargo run -- dns setup oasys --dry-run
 
 # Render manifests and service variables for native development.
-cargo run -- env render --file examples/oasys.yaml
-cargo run -- env plan-services --file examples/oasys.yaml --write-env .env.oasys
+cargo run -- env render --file examples/hcl/oasys.hcl
+cargo run -- env plan-services --file examples/hcl/oasys.hcl --write-env .env.oasys
 ```
 
-By default, `oasys.yaml` isolates the namespace, PostgreSQL role, and Valkey
+`oasys.hcl` is the recommended project format; `oasys.yaml` remains supported
+for existing projects. Both isolate the namespace, PostgreSQL role, and Valkey
 keys for each project/environment. `env apply` installs the shared backends the
 manifest needs, updates the DNS routes, waits for PostgreSQL and Valkey to be
 ready, then provisions the project on them before applying its manifests:
@@ -329,7 +330,8 @@ Kubernetes state, volumes, and images.
 | [CRI runbook](docs/oasys-cri/RUNBOOK.md) | installation, operations, SSO, runners, and multi-OS pods |
 | [CRI decisions](docs/oasys-cri/DECISIONS.md) | architectural invariants and trade-offs |
 | [CRI blueprint](docs/oasys-cri/BLUEPRINT.md) | historical implementation plan and acceptance criteria |
-| [Example manifest](examples/oasys.yaml) | complete project configuration |
+| [HCL example](examples/hcl/oasys.hcl) | recommended project configuration |
+| [YAML example](examples/oasys.yaml) | legacy-compatible project configuration |
 
 The internal control-plane state is stored in `~/.oasys/state/oasys.lilia`. It
 does not contain application data; that data remains in the backends provisioned

@@ -40,7 +40,9 @@ use cli::{
     ServiceCommand, StackCommand, StateCommand, VmCommand, VmImageBuild, VmImageCommand,
 };
 use cluster::ClusterSpec;
-use config::{ConfigError, Manifest, default_manifest_template, normalize_tld};
+use config::{
+    ConfigError, Manifest, default_hcl_template, default_manifest_template, normalize_tld,
+};
 use dns::DnsStore;
 use gateway::GatewayOptions;
 use grafana::{GRAFANA_NAMESPACE, GrafanaBuildRecord, GrafanaBuildSpec, GrafanaDeploySpec};
@@ -149,7 +151,15 @@ fn run_cli(cli: Cli) -> Result<()> {
                     args.file.display()
                 );
             }
-            let body = default_manifest_template(&project, &tld);
+            let body = if args
+                .file
+                .extension()
+                .is_some_and(|extension| extension == "hcl")
+            {
+                default_hcl_template(&project, &tld)
+            } else {
+                default_manifest_template(&project, &tld)
+            };
             write_file_ensuring_parent(&args.file, &body)?;
             println!(
                 "Oasys initialisé (home: {}, manifeste: {})",

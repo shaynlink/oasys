@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use thiserror::Error;
 
-/// Validation and parsing errors for `oasys.yaml`.
+/// Validation and parsing errors for Oasys project manifests.
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("Version de manifeste non supportée '{0}' (attendu: 'v1')")]
@@ -813,6 +813,40 @@ workloads:
     )
 }
 
+/// Returns a complete default `oasys.hcl` template for `oasys init`.
+pub fn default_hcl_template(project: &str, tld: &str) -> String {
+    format!(
+        r#"# Oasys project configuration. Values are declarative: Oasys renders and applies
+# the Kubernetes resources, local routes, and service isolation from this file.
+project "{project}" {{
+  environment = "dev"
+  domain      = "{project}.{tld}"
+}}
+
+network {{
+  mode   = "strict"
+  egress = "dns-only"
+}}
+
+postgres "main" {{
+  enabled          = true
+  connection_limit = 20
+  extensions       = ["uuid-ossp", "pgcrypto"]
+}}
+
+valkey "main" {{
+  enabled = true
+}}
+
+app "api" {{
+  image  = "127.0.0.1:5050/{project}/api:dev"
+  port   = 8080
+  route  = "api.{project}.{tld}"
+}}
+"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1014,5 +1048,12 @@ app "api" {
                 .downcast_ref::<ConfigError>()
                 .is_some_and(|error| { matches!(error, ConfigError::MixedManifestFormats) })
         );
+    }
+
+    #[test]
+    fn generated_hcl_template_is_valid() {
+        let manifest =
+            Manifest::from_hcl(&default_hcl_template("disblock", "oasys")).expect("HCL généré");
+        manifest.validate().expect("manifest généré valide");
     }
 }
