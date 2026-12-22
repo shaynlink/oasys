@@ -214,6 +214,13 @@ impl State {
         {
             return not_found(namespace);
         }
+        if let Some(field) = mistyped_mode(&applied) {
+            return reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "kind": "Status", "apiVersion": "v1", "status": "Failure", "code": 500,
+                    "message": format!("{field}: expected numeric (int or float), got string") }),
+            );
+        }
         // Defaults the real API server would add.
         if applied["kind"] == "Deployment" {
             applied["spec"]["progressDeadlineSeconds"] = json!(600);
@@ -281,6 +288,19 @@ impl State {
         } else {
             "role:0\n".into()
         }
+    }
+}
+
+/// File mode sent as text: YAML 1.2 reads `0555` as a string, which the real API server refuses.
+fn mistyped_mode(value: &Value) -> Option<&str> {
+    match value {
+        Value::Object(fields) => fields.iter().find_map(|(key, value)| {
+            let mode = matches!(key.as_str(), "defaultMode" | "mode") && value.is_string();
+            mode.then_some(key.as_str())
+                .or_else(|| mistyped_mode(value))
+        }),
+        Value::Array(items) => items.iter().find_map(mistyped_mode),
+        _ => None,
     }
 }
 

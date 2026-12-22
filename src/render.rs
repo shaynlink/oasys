@@ -588,7 +588,7 @@ fn render_workloads_yaml(
                 "        - name: oasys-workspace\n          hostPath:\n            path: /var/lib/oasys/hostpaths/{ns}\n            type: Directory"
             ));
             volumes.push(format!(
-                "        - name: oasys-dev\n          configMap:\n            name: oasys-dev-{}\n            defaultMode: 0555",
+                "        - name: oasys-dev\n          configMap:\n            name: oasys-dev-{}\n            defaultMode: 365",
                 w.name
             ));
             for cache in &dev.caches {
@@ -796,7 +796,7 @@ fn render_workloads_yaml(
 }
 
 fn shell_quote(argument: &str) -> String {
-    format!("'{}'", argument.replace('\'', "'\\\"'\\\"'"))
+    format!("'{}'", argument.replace('\'', r"'\''"))
 }
 
 fn yaml_string(value: &str) -> String {
@@ -1345,5 +1345,24 @@ workloads:
         assert!(creds.contains("FLAGD_PORT"));
 
         let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn a_shell_receives_the_declared_arguments() {
+        let arguments = [
+            "%s\\n",
+            r#"pnpm@$(node -p 'require("./package.json").version')"#,
+            r"it's \ $HOME",
+        ]
+        .map(str::to_string);
+        let command = [vec!["printf".to_string()], arguments.to_vec()].concat();
+        let output = std::process::Command::new("sh")
+            .args(["-c", &shell_command(&command)])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{}\n{}\n", arguments[1], arguments[2])
+        );
     }
 }

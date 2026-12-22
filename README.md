@@ -258,7 +258,9 @@ By default a branch reaches neither the outside world nor existing data. The
 command removes tunnels, CI runners, routes outside the project's domain,
 network access to other projects' namespaces, and every variable or secret key
 that locates a data store (`DATABASE_URL`, a `postgres://` or `redis://` URL…),
-and lists what it removed. The outbound `egress` policy is kept as declared.
+and lists what it removed. The outbound `egress` policy is kept as declared: with
+`allow-all`, a branch still reaches the application ports other projects expose,
+but never their admin ports.
 
 Imported secrets are not copied silently either. The branch reads them from
 `~/.oasys/secrets/<namespace>/<name>.env` (mode `0600`): fill that file in, or
