@@ -103,6 +103,8 @@ pub enum Command {
         #[command(subcommand)]
         action: CriCommand,
     },
+    /// Suit en direct l'état du cluster, les métriques et les journaux ; notifie les erreurs
+    Watch(WatchArgs),
     /// Agents launchd qui gardent registre, cluster et gateway en marche (redémarrage inclus)
     Service {
         #[command(subcommand)]
@@ -133,6 +135,29 @@ pub enum Command {
         #[command(subcommand)]
         action: VmCommand,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct WatchArgs {
+    /// Ne suit que les pods de ce namespace (répétable) ; exclut les journaux d'infrastructure
+    #[arg(short, long)]
+    pub namespace: Vec<String>,
+    /// Ne suit que les sources dont le nom contient ce texte, ex. dex ou oasys-cri (répétable)
+    #[arg(short, long)]
+    pub source: Vec<String>,
+    /// Niveau minimal affiché ; « debug » ajoute les lignes d'information du kubelet et du
+    /// control plane
+    #[arg(short, long, value_enum, default_value = "info")]
+    pub level: crate::watch_logs::Level,
+    /// Dernières lignes de chaque source affichées au lancement
+    #[arg(long, default_value_t = 3)]
+    pub tail: usize,
+    /// Secondes entre deux relevés d'état et de métriques
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(1..))]
+    pub interval: u64,
+    /// N'envoie pas de notification macOS
+    #[arg(long)]
+    pub no_notify: bool,
 }
 
 #[derive(Debug, Subcommand)]

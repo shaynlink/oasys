@@ -106,7 +106,7 @@ const KINE_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Sa taille est la capacité `ephemeral-storage` annoncée par le nœud.
 const KUBELET_DISK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
-fn runtime() -> Result<tokio::runtime::Runtime> {
+pub fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -295,7 +295,7 @@ fn node_vm(layout: &CriLayout, net: &Network, options: &UpOptions) -> Result<Inf
     })
 }
 
-async fn kube(layout: &CriLayout) -> Result<kube::Client> {
+pub async fn kube(layout: &CriLayout) -> Result<kube::Client> {
     let kubeconfig = kube::config::Kubeconfig::read_from(layout.kubeconfig())?;
     let options = kube::config::KubeConfigOptions {
         context: Some("oasys-cri".into()),
@@ -320,7 +320,7 @@ where
     bail!("{what} non prêt après {} s", timeout.as_secs())
 }
 
-fn node_ready(node: &Node) -> bool {
+pub fn node_ready(node: &Node) -> bool {
     node.status
         .as_ref()
         .and_then(|s| s.conditions.as_ref())

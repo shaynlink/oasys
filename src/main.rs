@@ -31,6 +31,10 @@ mod state;
 mod telemetry;
 mod upgrade;
 mod vm_images;
+mod watch;
+mod watch_alerts;
+mod watch_logs;
+mod watch_state;
 
 use anyhow::{Result, bail};
 use clap::{Parser, ValueEnum};
@@ -113,6 +117,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Service { .. } => "service",
         Command::Upgrade { .. } => "upgrade",
         Command::Vm { .. } => "vm",
+        Command::Watch(_) => "watch",
     }
 }
 
@@ -899,6 +904,19 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?,
             CriCommand::Status => cri_cluster::status(&paths)?,
         },
+        Command::Watch(args) => watch::watch(
+            &paths,
+            watch::WatchOptions {
+                filter: watch_logs::LogFilter {
+                    namespaces: args.namespace,
+                    sources: args.source,
+                },
+                level: args.level,
+                history: args.tail,
+                interval: std::time::Duration::from_secs(args.interval),
+                notify: !args.no_notify,
+            },
+        )?,
         Command::Service { action } => match action {
             ServiceCommand::Install {
                 enable_darwin_runtime,
