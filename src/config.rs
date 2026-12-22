@@ -80,6 +80,9 @@ pub struct Manifest {
     pub cache: CacheConfig,
     #[serde(default)]
     pub workloads: Vec<WorkloadConfig>,
+    /// Explicit public routes whose delivery semantics differ from an app's web UI.
+    #[serde(default)]
+    pub routers: Vec<RouterConfig>,
     #[serde(default)]
     pub secrets: Vec<SecretConfig>,
     #[serde(default)]
@@ -401,6 +404,40 @@ pub struct WorkloadReadinessConfig {
     pub timeout_seconds: u32,
 }
 
+/// Purpose of a public route. Webhooks and interactions remain unauthenticated
+/// and are rendered as their own Ingress objects, never mixed with a web UI.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RouterKind {
+    Web,
+    Webhook,
+    Interaction,
+}
+
+impl RouterKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Web => "web",
+            Self::Webhook => "webhook",
+            Self::Interaction => "interaction",
+        }
+    }
+
+    pub(crate) const fn preserves_raw_body(self) -> bool {
+        matches!(self, Self::Webhook | Self::Interaction)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouterConfig {
+    pub name: String,
+    pub kind: RouterKind,
+    pub host: String,
+    pub service: String,
+    #[serde(default = "default_router_path")]
+    pub path: String,
+}
+
 /// Commands and paths Oasys needs to run a workload's development loop.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DevConfig {
@@ -483,6 +520,10 @@ fn default_probe_period_seconds() -> u32 {
 
 fn default_probe_timeout_seconds() -> u32 {
     5
+}
+
+fn default_router_path() -> String {
+    "/".into()
 }
 
 fn default_pg_conn_limit() -> u32 {
@@ -595,6 +636,22 @@ impl Manifest {
             }
         }
 
+        let mut routers = Vec::new();
+        if let Some(entries) = root.get("router").and_then(Value::as_object) {
+            for (name, value) in entries {
+                let router: HclRouter = serde_json::from_value(value.clone()).map_err(|error| {
+                    ConfigError::InvalidHcl(format!("router {name:?}: {error}"))
+                })?;
+                routers.push(RouterConfig {
+                    name: name.clone(),
+                    kind: router.kind,
+                    host: router.host,
+                    service: router.service,
+                    path: router.path.unwrap_or_else(default_router_path),
+                });
+            }
+        }
+
         Ok(Self {
             version: "v1".into(),
             project: project_name,
@@ -608,6 +665,7 @@ impl Manifest {
             },
             cache: CacheConfig::default(),
             workloads,
+            routers,
             secrets,
             ci: CiConfig::default(),
         })
@@ -639,6 +697,17 @@ impl Manifest {
                 if seen.insert(normalized.clone()) {
                     out.push(normalized);
                 }
+            }
+        }
+
+        for router in &self.routers {
+            let host = router
+                .host
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if seen.insert(host.clone()) {
+                out.push(host);
             }
         }
         out
@@ -792,6 +861,52 @@ impl Manifest {
             }
         }
 
+        let mut public_hosts = self
+            .workloads
+            .iter()
+            .flat_map(|workload| workload.routes.iter())
+            .map(|host| host.trim().trim_end_matches('.').to_ascii_lowercase())
+            .collect::<HashSet<_>>();
+        let workload_names = self
+            .workloads
+            .iter()
+            .map(|workload| workload.name.as_str())
+            .collect::<HashSet<_>>();
+        let mut router_names = HashSet::new();
+        for router in &self.routers {
+            validate_identifier("routers.name", &router.name, 50)?;
+            if !router_names.insert(router.name.as_str()) {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "nom de router dupliqué: {:?}",
+                    router.name
+                )));
+            }
+            validate_dns_name(&router.host)?;
+            let host = router
+                .host
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if !public_hosts.insert(host) {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "le router {:?} doit utiliser un hôte distinct de l'interface web",
+                    router.name
+                )));
+            }
+            if !workload_names.contains(router.service.as_str()) {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "router {:?}: service inconnu: {:?}",
+                    router.name, router.service
+                )));
+            }
+            if !router.path.starts_with('/') || router.path.contains('\n') {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "router {:?}: path doit commencer par '/': {:?}",
+                    router.name, router.path
+                )));
+            }
+        }
+
         let mut secret_names = HashSet::new();
         for secret in &self.secrets {
             validate_identifier("secrets.name", &secret.name, 62)?;
@@ -872,6 +987,15 @@ struct HclSecret {
     keys: Vec<String>,
     #[serde(default)]
     generate: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HclRouter {
+    kind: RouterKind,
+    host: String,
+    service: String,
+    #[serde(default)]
+    path: Option<String>,
 }
 
 fn resolve_manifest_path(path: &Path) -> Result<std::path::PathBuf> {
@@ -1315,6 +1439,13 @@ secret "app" {
   keys          = ["DISCORD_CLIENT_ID"]
   generate      = ["ENCRYPTION_KEY"]
 }
+
+router "discord-interactions" {
+  kind    = "interaction"
+  host    = "interactions.disblock.oasys"
+  service = "api"
+  path    = "/interactions"
+}
 "#;
 
         let manifest = Manifest::from_hcl(hcl).expect("HCL valide");
@@ -1334,6 +1465,12 @@ secret "app" {
             ["api.disblock.oasys", "hooks.disblock.oasys"]
         );
         assert_eq!(manifest.secrets[0].name, "app");
+        assert_eq!(manifest.routers[0].kind, RouterKind::Interaction);
+        assert!(
+            manifest
+                .all_routes()
+                .contains(&"interactions.disblock.oasys".to_string())
+        );
         assert_eq!(manifest.secrets[0].generate, ["ENCRYPTION_KEY"]);
         assert_eq!(
             manifest.workloads[0]

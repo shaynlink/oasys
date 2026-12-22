@@ -694,6 +694,36 @@ fn render_workloads_yaml(
         }
     }
 
+    for router in &manifest.routers {
+        let raw_body = if router.kind.preserves_raw_body() {
+            "\n    oasys.dev/preserve-raw-body: \"true\""
+        } else {
+            ""
+        };
+        let tls_section = if manifest.domain.tls {
+            format!(
+                "  tls:\n    - hosts:\n        - {}\n      secretName: oasys-tls\n",
+                router.host
+            )
+        } else {
+            String::new()
+        };
+        docs.push(format!(
+            "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: oasys-router-{name}\n  namespace: {ns}\n  annotations:\n    oasys.dev/route-kind: \"{kind}\"{raw_body}\nspec:\n{tls_section}  rules:\n    - host: {host}\n      http:\n        paths:\n          - path: {path}\n            pathType: Prefix\n            backend:\n              service:\n                name: {service}\n                port:\n                  number: {port}",
+            name = router.name,
+            kind = router.kind.as_str(),
+            host = router.host,
+            path = yaml_string(&router.path),
+            service = router.service,
+            port = manifest
+                .workloads
+                .iter()
+                .find(|workload| workload.name == router.service)
+                .expect("validated router service")
+                .port,
+        ));
+    }
+
     if !ingress_rules.is_empty() {
         let tls_section = if manifest.domain.tls {
             format!(
@@ -1081,6 +1111,13 @@ app "api" {
     run = ["/cache/api"]
   }
 }
+
+router "discord-interactions" {
+  kind = "interaction"
+  host = "interactions.disblock.test"
+  service = "api"
+  path = "/interactions"
+}
 "#,
         )
         .unwrap();
@@ -1125,6 +1162,9 @@ app "api" {
                 .contains("readinessProbe:\n            httpGet:\n              path: \"/health\"")
         );
         assert!(workload.contains("name: oasys-cache-build\n              mountPath: /cache"));
+        assert!(workload.contains("name: oasys-router-discord-interactions"));
+        assert!(workload.contains("oasys.dev/route-kind: \"interaction\""));
+        assert!(workload.contains("oasys.dev/preserve-raw-body: \"true\""));
         assert!(workload.contains("name: oasys-workspace"));
         assert!(workload.contains("path: /var/lib/oasys/hostpaths/disblock-dev"));
         assert!(workload.contains("kind: ConfigMap\nmetadata:\n  name: oasys-dev-api"));
