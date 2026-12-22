@@ -33,6 +33,11 @@ pub enum Command {
     },
     /// Observe project resources; `watch secrets` reloads declared app secrets
     Watch(WatchArgs),
+    /// Isole un worktree Git dans son propre environnement de développement
+    Branch {
+        #[command(subcommand)]
+        action: BranchCommand,
+    },
     /// Gestion de la Root CA locale et des certificats TLS SAN
     Ca {
         #[command(subcommand)]
@@ -329,6 +334,25 @@ pub struct DevArgs {
     /// Intervalle de scrutation des sources, en millisecondes
     #[arg(long, default_value_t = 500)]
     pub poll_ms: u64,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BranchCommand {
+    /// Génère un manifeste local isolé pour la branche Git courante
+    Split {
+        /// Chemin vers le manifeste source oasys.hcl ou oasys.yaml
+        #[arg(short, long, default_value = "oasys.yaml")]
+        file: PathBuf,
+        /// Nom de branche à utiliser au lieu de détecter le worktree Git courant
+        #[arg(long)]
+        name: Option<String>,
+        /// Manifeste local généré (non suivi par Git recommandé)
+        #[arg(short, long, default_value = "oasys.branch.yaml")]
+        output: PathBuf,
+        /// Écrase le manifeste local isolé existant
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

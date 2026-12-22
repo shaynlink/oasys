@@ -205,6 +205,25 @@ It hashes only declared source files, server-side applies only the affected
 Kubernetes Secrets, and rolls only deployments that use them through
 `env_from`. Generated secret values never rotate during this operation.
 
+### Concurrent Git worktrees
+
+Before starting a second branch of the same project, generate its local-only
+manifest from that worktree:
+
+```bash
+oasys branch split --file oasys.hcl
+oasys dev --file oasys.branch.yaml
+```
+
+`branch split` detects the current Git branch, creates a deterministic
+branch-specific environment and namespace, and assigns fresh loopback ports.
+Its generated secrets and synced host paths are consequently isolated too. It
+also removes app routes, typed routers, and tunnels: a feature branch cannot
+take over a shared UI hostname or receive Discord webhooks/interactions. The
+generated `oasys.branch.yaml` is ignored by Git and does not replace the HCL
+source. Regenerate it after changing ports with `--force`; use `--name` for a
+detached `HEAD` or a directory outside Git.
+
 - PostgreSQL: role `u_<project>_<environment>`, database
   `db_<project>_<environment>`, connection limit, and extensions;
 - Valkey: ACL user `u_<project>_<environment>` restricted to

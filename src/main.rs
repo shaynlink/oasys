@@ -1,3 +1,4 @@
+mod branch;
 mod cache;
 mod ci_runners;
 mod cli;
@@ -38,8 +39,8 @@ mod watch;
 use anyhow::{Result, bail};
 use clap::{Parser, ValueEnum};
 use cli::{
-    AuthCommand, CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand, DevArgs,
-    DeviceCommand, DnsCommand, EnvCommand, GatewayCommand, GrafanaCommand, NetworkCommand,
+    AuthCommand, BranchCommand, CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand,
+    DevArgs, DeviceCommand, DnsCommand, EnvCommand, GatewayCommand, GrafanaCommand, NetworkCommand,
     PlatformCommand, ServiceCommand, StackCommand, StateCommand, TunnelCommand, VmCommand,
     VmImageBuild, VmImageCommand, WatchCommand,
 };
@@ -105,6 +106,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Dev(_) => "dev",
         Command::Tunnel { .. } => "tunnel",
         Command::Watch(_) => "watch",
+        Command::Branch { .. } => "branch",
         Command::Ca { .. } => "ca",
         Command::Device { .. } => "device",
         Command::Login { .. } => "login",
@@ -227,6 +229,45 @@ fn run_cli(cli: Cli) -> Result<()> {
                     &manifest,
                     std::time::Duration::from_millis(args.poll_ms.max(100)),
                 )?;
+            }
+        },
+        Command::Branch { action } => match action {
+            BranchCommand::Split {
+                file,
+                name,
+                output,
+                force,
+            } => {
+                let manifest = Manifest::load(&file)?;
+                let project_dir = file.parent().unwrap_or_else(|| std::path::Path::new("."));
+                let branch = branch::git_branch(project_dir, name.as_deref())?;
+                let plan = branch::split(&manifest, &branch)?;
+                if output.exists() && !force {
+                    bail!(
+                        "{} existe déjà (utilise --force pour le régénérer)",
+                        output.display()
+                    );
+                }
+                let body = branch::render(&plan, &file, &branch)?;
+                write_file_ensuring_parent(&output, &body)?;
+                println!(
+                    "Worktree isolé: branche={branch} environnement={} namespace={}",
+                    plan.manifest.environment,
+                    plan.manifest.namespace()
+                );
+                if !plan.ports.is_empty() {
+                    println!("Ports loopback attribués:");
+                    for port in &plan.ports {
+                        println!(
+                            "  127.0.0.1:{} -> {}/{}",
+                            port.host_port, port.service, port.target_port
+                        );
+                    }
+                }
+                println!(
+                    "Routes, routers et tunnels publics retirés. Lance: oasys dev --file {}",
+                    output.display()
+                );
             }
         },
         Command::Ca { action } => match action {
