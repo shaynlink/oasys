@@ -143,6 +143,29 @@ Oasys imports only the named keys. Generated values are retained in dedicated
 `~/.oasys/secrets` files with mode `0600`; they are not printed in plans, logs,
 or command output.
 
+### Temporary public webhook tunnel
+
+Declare only `webhook` or `interaction` routers in a Cloudflare tunnel block,
+then start it explicitly after `oasys dev` has exposed the target service on a
+local port:
+
+```hcl
+tunnel "discord" {
+  provider = "cloudflare"
+  routers  = ["discord-webhooks", "discord-interactions"]
+}
+```
+
+```bash
+oasys tunnel quick discord --file oasys.hcl
+```
+
+This runs `cloudflared tunnel --url` in the foreground and prints a temporary
+public `trycloudflare.com` URL. It stores neither a Cloudflare token nor DNS
+state, closes on Ctrl-C, and rejects `web` routes so an app UI or local admin
+cannot accidentally become public. Configure the resulting interaction URL in
+the Discord Developer Portal for that development session.
+
 - PostgreSQL: role `u_<project>_<environment>`, database
   `db_<project>_<environment>`, connection limit, and extensions;
 - Valkey: ACL user `u_<project>_<environment>` restricted to

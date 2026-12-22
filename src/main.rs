@@ -30,6 +30,7 @@ mod services;
 mod stack;
 mod state;
 mod telemetry;
+mod tunnel;
 mod upgrade;
 mod vm_images;
 
@@ -38,8 +39,8 @@ use clap::{Parser, ValueEnum};
 use cli::{
     AuthCommand, CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand, DevArgs,
     DeviceCommand, DnsCommand, EnvCommand, GatewayCommand, GrafanaCommand, NetworkCommand,
-    PlatformCommand, ServiceCommand, StackCommand, StateCommand, VmCommand, VmImageBuild,
-    VmImageCommand,
+    PlatformCommand, ServiceCommand, StackCommand, StateCommand, TunnelCommand, VmCommand,
+    VmImageBuild, VmImageCommand,
 };
 use cluster::ClusterSpec;
 use config::{
@@ -101,6 +102,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Init(_) => "init",
         Command::Validate(_) => "validate",
         Command::Dev(_) => "dev",
+        Command::Tunnel { .. } => "tunnel",
         Command::Ca { .. } => "ca",
         Command::Device { .. } => "device",
         Command::Login { .. } => "login",
@@ -201,6 +203,12 @@ fn run_cli(cli: Cli) -> Result<()> {
                 },
             )?;
         }
+        Command::Tunnel { action } => match action {
+            TunnelCommand::Quick { name, file } => {
+                let manifest = Manifest::load(&file)?;
+                tunnel::run_quick(&manifest, &name)?;
+            }
+        },
         Command::Ca { action } => match action {
             CaCommand::Init { force } => {
                 let cert = pki::init_root_ca(&paths, force)?;

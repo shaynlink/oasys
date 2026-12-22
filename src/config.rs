@@ -83,6 +83,9 @@ pub struct Manifest {
     /// Explicit public routes whose delivery semantics differ from an app's web UI.
     #[serde(default)]
     pub routers: Vec<RouterConfig>,
+    /// Explicit public tunnels. They are opt-in and never expose a web route.
+    #[serde(default)]
+    pub tunnels: Vec<TunnelConfig>,
     #[serde(default)]
     pub secrets: Vec<SecretConfig>,
     #[serde(default)]
@@ -438,6 +441,20 @@ pub struct RouterConfig {
     pub path: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum TunnelProvider {
+    Cloudflare,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TunnelConfig {
+    pub name: String,
+    pub provider: TunnelProvider,
+    /// Named typed routes exposed by this tunnel. Web routes are refused.
+    pub routers: Vec<String>,
+}
+
 /// Commands and paths Oasys needs to run a workload's development loop.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DevConfig {
@@ -652,6 +669,20 @@ impl Manifest {
             }
         }
 
+        let mut tunnels = Vec::new();
+        if let Some(entries) = root.get("tunnel").and_then(Value::as_object) {
+            for (name, value) in entries {
+                let tunnel: HclTunnel = serde_json::from_value(value.clone()).map_err(|error| {
+                    ConfigError::InvalidHcl(format!("tunnel {name:?}: {error}"))
+                })?;
+                tunnels.push(TunnelConfig {
+                    name: name.clone(),
+                    provider: tunnel.provider,
+                    routers: tunnel.routers,
+                });
+            }
+        }
+
         Ok(Self {
             version: "v1".into(),
             project: project_name,
@@ -666,6 +697,7 @@ impl Manifest {
             cache: CacheConfig::default(),
             workloads,
             routers,
+            tunnels,
             secrets,
             ci: CiConfig::default(),
         })
@@ -710,6 +742,7 @@ impl Manifest {
                 out.push(host);
             }
         }
+
         out
     }
 
@@ -907,6 +940,51 @@ impl Manifest {
             }
         }
 
+        let routers_by_name = self
+            .routers
+            .iter()
+            .map(|router| (router.name.as_str(), router))
+            .collect::<BTreeMap<_, _>>();
+        let mut tunnel_names = HashSet::new();
+        for tunnel in &self.tunnels {
+            validate_identifier("tunnels.name", &tunnel.name, 50)?;
+            if !tunnel_names.insert(tunnel.name.as_str()) || tunnel.routers.is_empty() {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "tunnel {:?}: nom dupliqué ou aucun router déclaré",
+                    tunnel.name
+                )));
+            }
+            let mut services = HashSet::new();
+            let mut selected_routers = HashSet::new();
+            for router_name in &tunnel.routers {
+                let Some(router) = routers_by_name.get(router_name.as_str()) else {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "tunnel {:?}: router inconnu: {:?}",
+                        tunnel.name, router_name
+                    )));
+                };
+                if router.kind == RouterKind::Web {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "tunnel {:?}: un router web ne peut pas être exposé",
+                        tunnel.name
+                    )));
+                }
+                if !selected_routers.insert(router.name.as_str()) {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "tunnel {:?}: router dupliqué: {:?}",
+                        tunnel.name, router.name
+                    )));
+                }
+                services.insert(router.service.as_str());
+            }
+            if services.len() != 1 {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "tunnel {:?}: les routers doivent cibler un seul service",
+                    tunnel.name
+                )));
+            }
+        }
+
         let mut secret_names = HashSet::new();
         for secret in &self.secrets {
             validate_identifier("secrets.name", &secret.name, 62)?;
@@ -996,6 +1074,13 @@ struct HclRouter {
     service: String,
     #[serde(default)]
     path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HclTunnel {
+    provider: TunnelProvider,
+    #[serde(default)]
+    routers: Vec<String>,
 }
 
 fn resolve_manifest_path(path: &Path) -> Result<std::path::PathBuf> {
@@ -1446,6 +1531,11 @@ router "discord-interactions" {
   service = "api"
   path    = "/interactions"
 }
+
+tunnel "discord" {
+  provider = "cloudflare"
+  routers  = ["discord-interactions"]
+}
 "#;
 
         let manifest = Manifest::from_hcl(hcl).expect("HCL valide");
@@ -1466,6 +1556,7 @@ router "discord-interactions" {
         );
         assert_eq!(manifest.secrets[0].name, "app");
         assert_eq!(manifest.routers[0].kind, RouterKind::Interaction);
+        assert_eq!(manifest.tunnels[0].provider, TunnelProvider::Cloudflare);
         assert!(
             manifest
                 .all_routes()

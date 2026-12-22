@@ -26,6 +26,11 @@ pub enum Command {
     Validate(ManifestFileArg),
     /// Applique puis synchronise les sources déclarées dans les blocs dev
     Dev(DevArgs),
+    /// Expose explicitement des routes webhook/interaction avec un tunnel temporaire
+    Tunnel {
+        #[command(subcommand)]
+        action: TunnelCommand,
+    },
     /// Gestion de la Root CA locale et des certificats TLS SAN
     Ca {
         #[command(subcommand)]
@@ -322,6 +327,18 @@ pub struct DevArgs {
     /// Intervalle de scrutation des sources, en millisecondes
     #[arg(long, default_value_t = 500)]
     pub poll_ms: u64,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TunnelCommand {
+    /// Crée un Quick Tunnel Cloudflare temporaire vers un seul service local exposé
+    Quick {
+        /// Nom du bloc `tunnel` dans le manifeste
+        name: String,
+        /// Chemin vers oasys.hcl ou oasys.yaml
+        #[arg(short, long, default_value = "oasys.yaml")]
+        file: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
