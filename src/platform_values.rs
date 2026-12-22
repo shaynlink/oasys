@@ -475,7 +475,7 @@ pub fn component_manifests(
     match component {
         PlatformComponent::Dex => {
             let (fullchain, key) =
-                ensure_domain_cert(ctx.paths, &format!("{DEX_HOST}.{}", ctx.tld))?;
+                ensure_domain_cert(ctx.paths, &format!("{DEX_HOST}.{}", ctx.tld), &[])?;
             docs.push(ManifestDoc {
                 file: "07-dex-tls.yaml",
                 yaml: render_tls_secret(AUTH_NAMESPACE, DEX_TLS_SECRET, &fullchain, &key),

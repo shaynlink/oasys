@@ -1,11 +1,12 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-/// Validation and parsing errors for `oasys.yaml`.
+/// Validation and parsing errors for Oasys project manifests.
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("Version de manifeste non supportée '{0}' (attendu: 'v1')")]
@@ -58,6 +59,12 @@ pub enum ConfigError {
 
     #[error("Nom de runner CI dupliqué: '{0}'")]
     DuplicateRunner(String),
+
+    #[error("Configuration HCL invalide: {0}")]
+    InvalidHcl(String),
+
+    #[error("oasys.hcl et oasys.yaml sont tous les deux présents : garde un seul format")]
+    MixedManifestFormats,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -73,6 +80,14 @@ pub struct Manifest {
     pub cache: CacheConfig,
     #[serde(default)]
     pub workloads: Vec<WorkloadConfig>,
+    /// Explicit public routes whose delivery semantics differ from an app's web UI.
+    #[serde(default)]
+    pub routers: Vec<RouterConfig>,
+    /// Explicit public tunnels. They are opt-in and never expose a web route.
+    #[serde(default)]
+    pub tunnels: Vec<TunnelConfig>,
+    #[serde(default)]
+    pub secrets: Vec<SecretConfig>,
     #[serde(default)]
     pub ci: CiConfig,
 }
@@ -324,14 +339,176 @@ pub struct WorkloadConfig {
     pub name: String,
     pub image: String,
     pub port: u16,
+    /// Additional container and Service ports. They are never public routes;
+    /// use `network.local.expose_ports` to bind one on loopback explicitly.
+    #[serde(default)]
+    pub ports: Vec<u16>,
     #[serde(default = "default_one")]
     pub replicas: u32,
     #[serde(default)]
     pub routes: Vec<String>,
+    /// Named Oasys application Secrets injected into this workload.
+    #[serde(default)]
+    pub env_from: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// CPU and memory allocated to the workload container.
+    #[serde(default)]
+    pub resources: Option<WorkloadResources>,
+    /// Rolling-update settings. `max_surge = 0` prevents duplicate webhook consumers.
+    #[serde(default)]
+    pub strategy: Option<WorkloadStrategy>,
+    /// HTTP readiness check evaluated by Kubernetes before routing traffic.
+    #[serde(default)]
+    pub readiness: Option<WorkloadReadinessConfig>,
+    /// Development loop configuration, interpreted by `oasys dev`.
+    #[serde(default)]
+    pub dev: Option<DevConfig>,
     /// Metrics are opt-in: a workload is not scraped unless it exposes a
     /// Prometheus-compatible endpoint.
     #[serde(default)]
     pub metrics: Option<WorkloadMetricsConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkloadResources {
+    /// Shorthand applied to both requests and limits when the explicit sections
+    /// below are omitted.
+    #[serde(default)]
+    pub cpu: Option<String>,
+    #[serde(default)]
+    pub memory: Option<String>,
+    #[serde(default)]
+    pub requests: Option<WorkloadResourceQuantities>,
+    #[serde(default)]
+    pub limits: Option<WorkloadResourceQuantities>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct WorkloadResourceQuantities {
+    #[serde(default)]
+    pub cpu: Option<String>,
+    #[serde(default)]
+    pub memory: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkloadStrategy {
+    #[serde(default)]
+    pub max_surge: Option<u32>,
+    #[serde(default)]
+    pub max_unavailable: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkloadReadinessConfig {
+    pub path: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default = "default_probe_period_seconds")]
+    pub period_seconds: u32,
+    #[serde(default = "default_probe_timeout_seconds")]
+    pub timeout_seconds: u32,
+}
+
+/// Purpose of a public route. Webhooks and interactions remain unauthenticated
+/// and are rendered as their own Ingress objects, never mixed with a web UI.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RouterKind {
+    Web,
+    Webhook,
+    Interaction,
+}
+
+impl RouterKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Web => "web",
+            Self::Webhook => "webhook",
+            Self::Interaction => "interaction",
+        }
+    }
+
+    pub(crate) const fn preserves_raw_body(self) -> bool {
+        matches!(self, Self::Webhook | Self::Interaction)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouterConfig {
+    pub name: String,
+    pub kind: RouterKind,
+    pub host: String,
+    pub service: String,
+    #[serde(default = "default_router_path")]
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum TunnelProvider {
+    Cloudflare,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TunnelConfig {
+    pub name: String,
+    pub provider: TunnelProvider,
+    /// Named typed routes exposed by this tunnel. Web routes are refused.
+    pub routers: Vec<String>,
+}
+
+/// Commands and paths Oasys needs to run a workload's development loop.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DevConfig {
+    /// Source directory relative to the project manifest.
+    pub sync: String,
+    #[serde(default)]
+    pub watch: Vec<String>,
+    #[serde(default)]
+    pub ignore: Vec<String>,
+    #[serde(default)]
+    pub install: Vec<String>,
+    #[serde(default)]
+    pub build: Vec<String>,
+    #[serde(default)]
+    pub migrate: Vec<String>,
+    /// Per-pod writable caches. Source workspaces stay read-only.
+    #[serde(default)]
+    pub caches: Vec<DevCacheConfig>,
+    /// Long-running command started after a successful build and migration.
+    pub run: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DevCacheConfig {
+    pub name: String,
+    pub mount_path: String,
+}
+
+/// Project secret material imported from a local env file or generated once by Oasys.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretConfig {
+    pub name: String,
+    #[serde(default)]
+    pub from_env_file: Option<String>,
+    #[serde(default)]
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub generate: Vec<String>,
+    #[serde(skip)]
+    source_dir: Option<PathBuf>,
+}
+
+impl SecretConfig {
+    pub(crate) fn env_file_path(&self) -> Option<PathBuf> {
+        self.from_env_file.as_ref().map(|file| {
+            self.source_dir
+                .as_ref()
+                .map_or_else(|| PathBuf::from(file), |dir| dir.join(file))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -358,19 +535,177 @@ fn default_metrics_path() -> String {
     "/metrics".into()
 }
 
+fn default_probe_period_seconds() -> u32 {
+    5
+}
+
+fn default_probe_timeout_seconds() -> u32 {
+    5
+}
+
+fn default_router_path() -> String {
+    "/".into()
+}
+
 fn default_pg_conn_limit() -> u32 {
     20
 }
 
 impl Manifest {
-    /// Parses and validates an `oasys.yaml` file from disk.
+    /// Parses and validates an `oasys.hcl` or `oasys.yaml` file from disk.
+    ///
+    /// When the conventional filename is requested, HCL is selected automatically
+    /// if YAML is absent. Keeping both conventional files in one directory is an
+    /// error: their precedence must never be implicit.
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = fs::read_to_string(path)
+        let path = resolve_manifest_path(path)?;
+        let raw = fs::read_to_string(&path)
             .with_context(|| format!("Lecture de {} impossible", path.display()))?;
-        let manifest: Self = serde_yaml_ng::from_str(&raw)
-            .with_context(|| format!("YAML invalide dans {}", path.display()))?;
+        let mut manifest = match path.extension().and_then(|extension| extension.to_str()) {
+            Some("hcl") => Self::from_hcl(&raw)
+                .with_context(|| format!("HCL invalide dans {}", path.display()))?,
+            _ => serde_yaml_ng::from_str(&raw)
+                .with_context(|| format!("YAML invalide dans {}", path.display()))?,
+        };
+        let source_dir = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        for secret in &mut manifest.secrets {
+            secret.source_dir = Some(source_dir.clone());
+        }
         manifest.validate()?;
         Ok(manifest)
+    }
+
+    pub(crate) fn from_hcl(raw: &str) -> Result<Self> {
+        let document: Value = hcl::from_str(raw)?;
+        let root = document
+            .as_object()
+            .ok_or_else(|| ConfigError::InvalidHcl("la racine doit être un objet".into()))?;
+        let project = one_labeled_block(root, "project")?;
+        let project_name = one_labeled_name(root, "project")?.to_string();
+        let environment = required_string(project, "environment")?;
+        let domain = required_string(project, "domain")?;
+        let (host, tld) = split_domain(&domain)?;
+        let tls = project.get("tls").and_then(Value::as_bool).unwrap_or(true);
+
+        let network = match root.get("network") {
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|error| ConfigError::InvalidHcl(format!("network: {error}")))?,
+            None => NetworkConfig {
+                mode: NetworkMode::Strict,
+                egress: EgressPolicy::DnsOnly,
+                inter_namespaces: Vec::new(),
+                local: None,
+            },
+        };
+
+        let postgres = optional_labeled_block(root, "postgres")
+            .map(|value| {
+                serde_json::from_value(value.clone())
+                    .map_err(|error| ConfigError::InvalidHcl(format!("postgres: {error}")))
+            })
+            .transpose()?;
+        let redis = optional_labeled_block(root, "valkey")
+            .or_else(|| optional_labeled_block(root, "redis"))
+            .map(|value| {
+                serde_json::from_value(value.clone())
+                    .map_err(|error| ConfigError::InvalidHcl(format!("valkey: {error}")))
+            })
+            .transpose()?;
+
+        let mut workloads = Vec::new();
+        if let Some(apps) = root.get("app").and_then(Value::as_object) {
+            for (name, value) in apps {
+                let app: HclApp = serde_json::from_value(value.clone())
+                    .map_err(|error| ConfigError::InvalidHcl(format!("app {name:?}: {error}")))?;
+                let mut routes = app.routes;
+                if let Some(route) = app.route {
+                    routes.push(route);
+                }
+                workloads.push(WorkloadConfig {
+                    name: name.clone(),
+                    image: app.image,
+                    port: app.port,
+                    ports: app.ports,
+                    replicas: app.replicas.unwrap_or_else(default_one),
+                    routes,
+                    env_from: app.env_from,
+                    env: app.env,
+                    resources: app.resources,
+                    strategy: app.strategy,
+                    readiness: app.readiness,
+                    dev: app.dev,
+                    metrics: app.metrics,
+                });
+            }
+        }
+
+        let mut secrets = Vec::new();
+        if let Some(entries) = root.get("secret").and_then(Value::as_object) {
+            for (name, value) in entries {
+                let secret: HclSecret = serde_json::from_value(value.clone()).map_err(|error| {
+                    ConfigError::InvalidHcl(format!("secret {name:?}: {error}"))
+                })?;
+                secrets.push(SecretConfig {
+                    name: name.clone(),
+                    from_env_file: secret.from_env_file,
+                    keys: secret.keys,
+                    generate: secret.generate,
+                    source_dir: None,
+                });
+            }
+        }
+
+        let mut routers = Vec::new();
+        if let Some(entries) = root.get("router").and_then(Value::as_object) {
+            for (name, value) in entries {
+                let router: HclRouter = serde_json::from_value(value.clone()).map_err(|error| {
+                    ConfigError::InvalidHcl(format!("router {name:?}: {error}"))
+                })?;
+                routers.push(RouterConfig {
+                    name: name.clone(),
+                    kind: router.kind,
+                    host: router.host,
+                    service: router.service,
+                    path: router.path.unwrap_or_else(default_router_path),
+                });
+            }
+        }
+
+        let mut tunnels = Vec::new();
+        if let Some(entries) = root.get("tunnel").and_then(Value::as_object) {
+            for (name, value) in entries {
+                let tunnel: HclTunnel = serde_json::from_value(value.clone()).map_err(|error| {
+                    ConfigError::InvalidHcl(format!("tunnel {name:?}: {error}"))
+                })?;
+                tunnels.push(TunnelConfig {
+                    name: name.clone(),
+                    provider: tunnel.provider,
+                    routers: tunnel.routers,
+                });
+            }
+        }
+
+        Ok(Self {
+            version: "v1".into(),
+            project: project_name,
+            environment,
+            domain: DomainConfig { host, tld, tls },
+            network,
+            services: ServicesConfig {
+                postgres,
+                redis,
+                ..ServicesConfig::default()
+            },
+            cache: CacheConfig::default(),
+            workloads,
+            routers,
+            tunnels,
+            secrets,
+            ci: CiConfig::default(),
+        })
     }
 
     /// Returns the deterministic Kubernetes namespace for this project environment.
@@ -401,6 +736,18 @@ impl Manifest {
                 }
             }
         }
+
+        for router in &self.routers {
+            let host = router
+                .host
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if seen.insert(host.clone()) {
+                out.push(host);
+            }
+        }
+
         out
     }
 
@@ -482,8 +829,230 @@ impl Manifest {
             if !workload_names.insert(w.name.as_str()) {
                 return Err(ConfigError::DuplicateWorkload(w.name.clone()));
             }
+            let mut declared_ports = HashSet::from([w.port]);
+            for port in &w.ports {
+                if *port == 0 || !declared_ports.insert(*port) {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "workload {:?}: port supplémentaire invalide ou dupliqué: {port}",
+                        w.name
+                    )));
+                }
+            }
             for route in &w.routes {
                 validate_dns_name(route)?;
+            }
+            if let Some(dev) = &w.dev {
+                if dev.sync.trim().is_empty() {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "workload {:?}: dev.sync est requis",
+                        w.name
+                    )));
+                }
+                if dev
+                    .run
+                    .first()
+                    .is_none_or(|command| command.trim().is_empty())
+                {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "workload {:?}: dev.run est requis",
+                        w.name
+                    )));
+                }
+                for (field, command) in [
+                    ("install", &dev.install),
+                    ("build", &dev.build),
+                    ("migrate", &dev.migrate),
+                    ("run", &dev.run),
+                ] {
+                    if command.iter().any(|argument| argument.contains('\0')) {
+                        return Err(ConfigError::InvalidHcl(format!(
+                            "workload {:?}: dev.{field} contient un NUL",
+                            w.name
+                        )));
+                    }
+                }
+                let mut cache_names = HashSet::new();
+                let mut cache_mounts = HashSet::new();
+                for cache in &dev.caches {
+                    validate_identifier("workloads.dev.caches.name", &cache.name, 50)?;
+                    if !cache_names.insert(cache.name.as_str()) {
+                        return Err(ConfigError::InvalidHcl(format!(
+                            "workload {:?}: cache {:?} est dupliqué",
+                            w.name, cache.name
+                        )));
+                    }
+                    if !cache.mount_path.starts_with('/')
+                        || matches!(
+                            cache.mount_path.as_str(),
+                            "/workspace" | "/oasys-dev" | "/etc/oasys/ca"
+                        )
+                        || !cache_mounts.insert(cache.mount_path.as_str())
+                    {
+                        return Err(ConfigError::InvalidHcl(format!(
+                            "workload {:?}: cache.mount_path invalide ou dupliqué: {:?}",
+                            w.name, cache.mount_path
+                        )));
+                    }
+                }
+            }
+            if let Some(readiness) = &w.readiness
+                && (readiness.path.trim().is_empty()
+                    || readiness.port == Some(0)
+                    || readiness.period_seconds == 0
+                    || readiness.timeout_seconds == 0)
+            {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "workload {:?}: readiness invalide",
+                    w.name
+                )));
+            }
+        }
+
+        if let Some(local) = &self.network.local {
+            for exposed in &local.expose_ports {
+                let Some(workload) = self
+                    .workloads
+                    .iter()
+                    .find(|workload| workload.name == exposed.service)
+                else {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "network.local.expose_ports: service inconnu: {:?}",
+                        exposed.service
+                    )));
+                };
+                if exposed.target_port != workload.port
+                    && !workload.ports.contains(&exposed.target_port)
+                {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "network.local.expose_ports: le service {:?} n'expose pas le port {}",
+                        exposed.service, exposed.target_port
+                    )));
+                }
+            }
+        }
+
+        let mut public_hosts = self
+            .workloads
+            .iter()
+            .flat_map(|workload| workload.routes.iter())
+            .map(|host| host.trim().trim_end_matches('.').to_ascii_lowercase())
+            .collect::<HashSet<_>>();
+        let workload_names = self
+            .workloads
+            .iter()
+            .map(|workload| workload.name.as_str())
+            .collect::<HashSet<_>>();
+        let mut router_names = HashSet::new();
+        for router in &self.routers {
+            validate_identifier("routers.name", &router.name, 50)?;
+            if !router_names.insert(router.name.as_str()) {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "nom de router dupliqué: {:?}",
+                    router.name
+                )));
+            }
+            validate_dns_name(&router.host)?;
+            let host = router
+                .host
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if !public_hosts.insert(host) {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "le router {:?} doit utiliser un hôte distinct de l'interface web",
+                    router.name
+                )));
+            }
+            if !workload_names.contains(router.service.as_str()) {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "router {:?}: service inconnu: {:?}",
+                    router.name, router.service
+                )));
+            }
+            if !router.path.starts_with('/') || router.path.contains('\n') {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "router {:?}: path doit commencer par '/': {:?}",
+                    router.name, router.path
+                )));
+            }
+        }
+
+        let routers_by_name = self
+            .routers
+            .iter()
+            .map(|router| (router.name.as_str(), router))
+            .collect::<BTreeMap<_, _>>();
+        let mut tunnel_names = HashSet::new();
+        for tunnel in &self.tunnels {
+            validate_identifier("tunnels.name", &tunnel.name, 50)?;
+            if !tunnel_names.insert(tunnel.name.as_str()) || tunnel.routers.is_empty() {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "tunnel {:?}: nom dupliqué ou aucun router déclaré",
+                    tunnel.name
+                )));
+            }
+            let mut services = HashSet::new();
+            let mut selected_routers = HashSet::new();
+            for router_name in &tunnel.routers {
+                let Some(router) = routers_by_name.get(router_name.as_str()) else {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "tunnel {:?}: router inconnu: {:?}",
+                        tunnel.name, router_name
+                    )));
+                };
+                if router.kind == RouterKind::Web {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "tunnel {:?}: un router web ne peut pas être exposé",
+                        tunnel.name
+                    )));
+                }
+                if !selected_routers.insert(router.name.as_str()) {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "tunnel {:?}: router dupliqué: {:?}",
+                        tunnel.name, router.name
+                    )));
+                }
+                services.insert(router.service.as_str());
+            }
+            if services.len() != 1 {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "tunnel {:?}: les routers doivent cibler un seul service",
+                    tunnel.name
+                )));
+            }
+        }
+
+        let mut secret_names = HashSet::new();
+        for secret in &self.secrets {
+            validate_identifier("secrets.name", &secret.name, 62)?;
+            if !secret_names.insert(secret.name.as_str()) {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "nom de secret dupliqué: {:?}",
+                    secret.name
+                )));
+            }
+            if secret.keys.is_empty() && secret.generate.is_empty() {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "secret {:?}: keys ou generate est requis",
+                    secret.name
+                )));
+            }
+            if !secret.keys.is_empty() && secret.from_env_file.is_none() {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "secret {:?}: from_env_file est requis avec keys",
+                    secret.name
+                )));
+            }
+        }
+        for workload in &self.workloads {
+            for secret in &workload.env_from {
+                let name = secret.strip_prefix("secret.").unwrap_or(secret);
+                if !secret_names.contains(name) {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "workload {:?}: secret {:?} inconnu",
+                        workload.name, secret
+                    )));
+                }
             }
         }
 
@@ -497,6 +1066,142 @@ impl Manifest {
 
         Ok(())
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct HclApp {
+    image: String,
+    port: u16,
+    #[serde(default)]
+    ports: Vec<u16>,
+    #[serde(default)]
+    replicas: Option<u32>,
+    #[serde(default)]
+    route: Option<String>,
+    #[serde(default)]
+    routes: Vec<String>,
+    #[serde(default)]
+    env_from: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    resources: Option<WorkloadResources>,
+    #[serde(default)]
+    strategy: Option<WorkloadStrategy>,
+    #[serde(default)]
+    readiness: Option<WorkloadReadinessConfig>,
+    #[serde(default)]
+    dev: Option<DevConfig>,
+    #[serde(default)]
+    metrics: Option<WorkloadMetricsConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HclSecret {
+    #[serde(default)]
+    from_env_file: Option<String>,
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(default)]
+    generate: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HclRouter {
+    kind: RouterKind,
+    host: String,
+    service: String,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HclTunnel {
+    provider: TunnelProvider,
+    #[serde(default)]
+    routers: Vec<String>,
+}
+
+fn resolve_manifest_path(path: &Path) -> Result<std::path::PathBuf> {
+    let file_name = path.file_name().and_then(|name| name.to_str());
+    if !matches!(file_name, Some("oasys.yaml") | Some("oasys.hcl")) {
+        return Ok(path.to_path_buf());
+    }
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let yaml = parent.join("oasys.yaml");
+    let hcl = parent.join("oasys.hcl");
+    if yaml.exists() && hcl.exists() {
+        return Err(ConfigError::MixedManifestFormats.into());
+    }
+    if path.exists() {
+        Ok(path.to_path_buf())
+    } else if file_name == Some("oasys.yaml") && hcl.exists() {
+        Ok(hcl)
+    } else if file_name == Some("oasys.hcl") && yaml.exists() {
+        Ok(yaml)
+    } else {
+        Ok(path.to_path_buf())
+    }
+}
+
+fn one_labeled_name<'a>(root: &'a Map<String, Value>, kind: &str) -> Result<&'a str> {
+    let blocks = root
+        .get(kind)
+        .and_then(Value::as_object)
+        .ok_or_else(|| ConfigError::InvalidHcl(format!("bloc {kind:?} manquant")))?;
+    if blocks.len() != 1 {
+        return Err(ConfigError::InvalidHcl(format!(
+            "bloc {kind:?}: une seule étiquette est requise"
+        ))
+        .into());
+    }
+    blocks
+        .keys()
+        .next()
+        .map(String::as_str)
+        .ok_or_else(|| ConfigError::InvalidHcl(format!("bloc {kind:?} manquant")).into())
+}
+
+fn one_labeled_block<'a>(
+    root: &'a Map<String, Value>,
+    kind: &str,
+) -> Result<&'a Map<String, Value>> {
+    let name = one_labeled_name(root, kind)?;
+    root.get(kind)
+        .and_then(Value::as_object)
+        .and_then(|blocks| blocks.get(name))
+        .and_then(Value::as_object)
+        .ok_or_else(|| ConfigError::InvalidHcl(format!("bloc {kind:?} invalide")).into())
+}
+
+fn optional_labeled_block<'a>(root: &'a Map<String, Value>, kind: &str) -> Option<&'a Value> {
+    root.get(kind)
+        .and_then(Value::as_object)
+        .and_then(|blocks| blocks.values().next())
+}
+
+fn required_string(block: &Map<String, Value>, name: &str) -> Result<String> {
+    block
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ConfigError::InvalidHcl(format!("attribut {name:?} manquant ou invalide")).into()
+        })
+}
+
+fn split_domain(domain: &str) -> Result<(String, String)> {
+    let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let (host, tld) = normalized.rsplit_once('.').ok_or_else(|| {
+        ConfigError::InvalidHcl(format!(
+            "project.domain doit contenir un hôte et un TLD: {domain:?}"
+        ))
+    })?;
+    if host.is_empty() || tld.is_empty() || host.contains('.') {
+        return Err(ConfigError::InvalidHcl(format!("project.domain invalide: {domain:?}")).into());
+    }
+    Ok((host.into(), tld.into()))
 }
 
 /// Normalizes a TLD by trimming dots and lowercasing.
@@ -623,6 +1328,40 @@ workloads:
     replicas: 1
     routes:
       - api.{project}.{tld}
+"#
+    )
+}
+
+/// Returns a complete default `oasys.hcl` template for `oasys init`.
+pub fn default_hcl_template(project: &str, tld: &str) -> String {
+    format!(
+        r#"# Oasys project configuration. Values are declarative: Oasys renders and applies
+# the Kubernetes resources, local routes, and service isolation from this file.
+project "{project}" {{
+  environment = "dev"
+  domain      = "{project}.{tld}"
+}}
+
+network {{
+  mode   = "strict"
+  egress = "dns-only"
+}}
+
+postgres "main" {{
+  enabled          = true
+  connection_limit = 20
+  extensions       = ["uuid-ossp", "pgcrypto"]
+}}
+
+valkey "main" {{
+  enabled = true
+}}
+
+app "api" {{
+  image  = "127.0.0.1:5050/{project}/api:dev"
+  port   = 8080
+  route  = "api.{project}.{tld}"
+}}
 "#
     )
 }
@@ -766,5 +1505,146 @@ network:
             m.validate(),
             Err(ConfigError::PrivilegedHostPort(443, _))
         ));
+    }
+
+    #[test]
+    fn hcl_projects_compile_to_the_existing_manifest_model() {
+        let hcl = r#"
+project "disblock" {
+  environment = "dev"
+  domain      = "disblock.oasys"
+}
+
+network {
+  mode   = "local"
+  egress = "allow-all"
+}
+
+postgres "main" {
+  enabled          = true
+  connection_limit = 25
+}
+
+app "api" {
+  image  = "docker.io/library/rust:1.98-slim-bookworm"
+  port   = 8080
+  route  = "hooks.disblock.oasys"
+  routes = ["api.disblock.oasys"]
+
+  resources {
+    requests {
+      cpu    = "500m"
+      memory = "1Gi"
+    }
+    limits {
+      cpu    = "6"
+      memory = "6Gi"
+    }
+  }
+
+  strategy {
+    max_surge       = 0
+    max_unavailable = 1
+  }
+
+  readiness {
+    path = "/api/health"
+  }
+
+  dev {
+    sync = "."
+    caches = [{ name = "cargo", mount_path = "/cache" }]
+    run  = ["/cache/disblock-server"]
+  }
+}
+
+secret "app" {
+  from_env_file = ".env"
+  keys          = ["DISCORD_CLIENT_ID"]
+  generate      = ["ENCRYPTION_KEY"]
+}
+
+router "discord-interactions" {
+  kind    = "interaction"
+  host    = "interactions.disblock.oasys"
+  service = "api"
+  path    = "/interactions"
+}
+
+tunnel "discord" {
+  provider = "cloudflare"
+  routers  = ["discord-interactions"]
+}
+"#;
+
+        let manifest = Manifest::from_hcl(hcl).expect("HCL valide");
+        manifest.validate().expect("manifest valide");
+        assert_eq!(manifest.project, "disblock");
+        assert_eq!(
+            manifest
+                .services
+                .postgres
+                .as_ref()
+                .unwrap()
+                .connection_limit,
+            25
+        );
+        assert_eq!(
+            manifest.workloads[0].routes,
+            ["api.disblock.oasys", "hooks.disblock.oasys"]
+        );
+        assert_eq!(manifest.secrets[0].name, "app");
+        assert_eq!(manifest.routers[0].kind, RouterKind::Interaction);
+        assert_eq!(manifest.tunnels[0].provider, TunnelProvider::Cloudflare);
+        assert!(
+            manifest
+                .all_routes()
+                .contains(&"interactions.disblock.oasys".to_string())
+        );
+        assert_eq!(manifest.secrets[0].generate, ["ENCRYPTION_KEY"]);
+        assert_eq!(
+            manifest.workloads[0]
+                .resources
+                .as_ref()
+                .unwrap()
+                .limits
+                .as_ref()
+                .unwrap()
+                .memory
+                .as_deref(),
+            Some("6Gi")
+        );
+        assert_eq!(
+            manifest.workloads[0].readiness.as_ref().unwrap().path,
+            "/api/health"
+        );
+        assert_eq!(
+            manifest.workloads[0].dev.as_ref().unwrap().caches[0].mount_path,
+            "/cache"
+        );
+        assert_eq!(
+            manifest.workloads[0].dev.as_ref().unwrap().run[0],
+            "/cache/disblock-server"
+        );
+    }
+
+    #[test]
+    fn conventional_hcl_and_yaml_cannot_coexist() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("oasys.yaml"), "version: v1").unwrap();
+        fs::write(dir.path().join("oasys.hcl"), "project \"x\" {}").unwrap();
+        let error = Manifest::load(&dir.path().join("oasys.yaml")).unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<ConfigError>()
+                .is_some_and(|error| { matches!(error, ConfigError::MixedManifestFormats) })
+        );
+    }
+
+    #[test]
+    fn generated_hcl_template_is_valid() {
+        let manifest =
+            Manifest::from_hcl(&default_hcl_template("disblock", "oasys")).expect("HCL généré");
+        manifest.validate().expect("manifest généré valide");
     }
 }

@@ -2,6 +2,7 @@
 **/*.rs.bk
 .DS_Store
 .oasys/
+oasys.branch.yaml
 *.pem
 *.key
 *.crt

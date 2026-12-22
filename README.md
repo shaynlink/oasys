@@ -104,9 +104,9 @@ These commands prepare configuration and manifests without requiring a running
 cluster:
 
 ```bash
-# Create and validate a manifest. The example covers networking, services, and workloads.
-cargo run -- init --project disblock --tld oasys
-cargo run -- validate --file examples/oasys.yaml
+# Create and validate a manifest. HCL is the recommended format; YAML remains supported.
+cargo run -- init --project disblock --tld oasys --file oasys.hcl
+cargo run -- validate --file examples/hcl/oasys.hcl
 
 # Prepare local HTTPS and DNS. "trust" asks for sudo unless --dry-run is used.
 cargo run -- ca init
@@ -115,27 +115,185 @@ cargo run -- ca trust --dry-run
 cargo run -- dns setup oasys --dry-run
 
 # Render manifests and service variables for native development.
-cargo run -- env render --file examples/oasys.yaml
-cargo run -- env plan-services --file examples/oasys.yaml --write-env .env.oasys
+cargo run -- env render --file examples/hcl/oasys.hcl
+cargo run -- env plan-services --file examples/hcl/oasys.hcl --write-env .env.oasys
 ```
 
-By default, `oasys.yaml` isolates the namespace, PostgreSQL role, and Valkey
-keys for each project/environment. `env apply` installs the shared backends the
-manifest needs, updates the DNS routes, waits for PostgreSQL and Valkey to be
-ready, then provisions the project on them before applying its manifests:
+`oasys.hcl` is the recommended project format; `oasys.yaml` remains supported
+for existing projects. Both isolate the namespace, PostgreSQL role, and Valkey
+keys for each project/environment.
+
+### Plan, then apply
+
+```bash
+oasys plan --file oasys.hcl          # what would change, field by field
+oasys apply --file oasys.hcl         # make those changes, and only those
+oasys plan --file oasys.hcl --check  # exit status 2 while something is pending
+```
+
+`oasys plan` writes neither to the cluster nor to `~/.oasys`. The API server
+evaluates each object with a server-side dry run, PostgreSQL and Valkey are
+asked read-only questions, and local state is read from a temporary copy. It
+never prints secret values: a changed Secret or environment variable is listed
+by name only. `--json` produces the same content for scripts.
+
+`oasys apply` installs the shared backends the manifest needs, updates the DNS
+routes, waits for PostgreSQL and Valkey to be ready, provisions the project on
+them, then applies its manifests. Whatever is already up to date is left alone,
+so a second run changes nothing; credentials and certificates are reused.
+Objects that carry the project's labels but left the manifest are listed, and
+deleted only with `oasys apply --prune`. A database is never deleted. `oasys env
+apply` and `oasys env apply --dry-run` remain as aliases of `apply` and `plan`.
+
+### Application secrets
+
+```hcl
+secret "app" {
+  from_env_file = ".env"
+  keys          = ["DISCORD_CLIENT_ID", "DISCORD_CLIENT_SECRET"]
+  generate      = ["ENCRYPTION_KEY"]
+}
+
+app "api" {
+  image    = "example/api:dev"
+  port     = 8080
+  env_from = ["secret.app"]
+}
+```
+
+Oasys imports only the named keys. Generated values are retained in dedicated
+`~/.oasys/secrets` files with mode `0600`; they are not printed in plans, logs,
+or command output.
+
+### Temporary public webhook tunnel
+
+Declare only `webhook` or `interaction` routers in a Cloudflare tunnel block,
+then start it explicitly after `oasys dev` has exposed the target service on a
+local port:
+
+```hcl
+tunnel "discord" {
+  provider = "cloudflare"
+  routers  = ["discord-webhooks", "discord-interactions"]
+}
+```
+
+```bash
+oasys tunnel quick discord --file oasys.hcl
+```
+
+This runs `cloudflared tunnel --url` in the foreground and prints a temporary
+public `trycloudflare.com` URL. It stores neither a Cloudflare token nor DNS
+state, closes on Ctrl-C, and rejects `web` routes so an app UI or local admin
+cannot accidentally become public. Configure the resulting interaction URL in
+the Discord Developer Portal for that development session.
+
+### Local-only administration port
+
+An extra app port is not public by itself. Declare it and bind it only on
+loopback; while `oasys dev` runs, Oasys maintains the corresponding
+`kubectl port-forward` child process:
+
+```hcl
+network {
+  mode = "local"
+  local {
+    enabled = true
+    expose_ports = [{ service = "api", host_port = 18081, target_port = 8081 }]
+  }
+}
+
+app "api" {
+  image = "example/api:dev"
+  port  = 8080
+  ports = [8081] # private admin listener
+}
+```
+
+The listener is reachable only at `http://127.0.0.1:18081`; it produces no
+Ingress, DNS record, or tunnel route. Keep application-specific administrator
+token provisioning outside Oasys.
+
+### Watching imported secrets
+
+Use a separate foreground watcher when values in a declared `from_env_file`
+change:
+
+```bash
+oasys watch secrets --file oasys.hcl
+```
+
+It hashes only declared source files, server-side applies only the affected
+Kubernetes Secrets, and rolls only deployments that use them through
+`env_from`. Generated secret values never rotate during this operation.
+
+### Concurrent Git worktrees
+
+Before starting a second branch of the same project, generate its local-only
+manifest from that worktree:
+
+```bash
+oasys branch split --file oasys.hcl
+oasys dev --file oasys.branch.yaml
+```
+
+`branch split` detects the current Git branch and derives an environment that
+shares nothing with the source one:
+
+| | Source (`disblock-dev`) | Branch `feat/v1-blog` |
+| --- | --- | --- |
+| Namespace | `disblock-dev` | `disblock-dev-<hash>` |
+| Domain | `hooks.disblock.oasys` | `hooks.feat-v1-blog.disblock.oasys` |
+| PostgreSQL | its own role and database | another role, an **empty** database |
+| Valkey | keys `disblock:dev:*` | another user, keys `disblock:dev-<hash>:*` |
+| Generated secrets | retained | generated anew |
+| Build caches, synced sources | per pod, per namespace | per pod, per namespace |
+| Host ports | as declared | free loopback ports |
+
+Project hosts found in `env` values (`PUBLIC_URL`, allowed hosts) follow the
+branch's domain. The domain label gets a hash when it would clash with another
+branch or an existing project route.
+
+By default a branch reaches neither the outside world nor existing data. The
+command removes tunnels, CI runners, routes outside the project's domain,
+network access to other projects' namespaces, and every variable or secret key
+that locates a data store (`DATABASE_URL`, a `postgres://` or `redis://` URL…),
+and lists what it removed. The outbound `egress` policy is kept as declared: with
+`allow-all`, a branch still reaches the application ports other projects expose,
+but never their admin ports.
+
+Imported secrets are not copied silently either. The branch reads them from
+`~/.oasys/secrets/<namespace>/<name>.env` (mode `0600`): fill that file in, or
+copy the declared keys from the project's `.env`, from the main checkout when the
+worktree has none:
+
+```bash
+oasys branch split --file oasys.hcl --force --import-secrets
+```
+
+Values already set for the branch win, and data store URLs are refused. The
+generated `oasys.branch.yaml` does not replace the HCL source: keep it in
+`.gitignore`. Regenerate it with `--force` after editing the source; use `--name`
+for a detached `HEAD` or a directory outside Git.
+
+Nothing removes a branch environment automatically: delete its namespace, then
+its database and role, once the branch is finished.
+
+### Shared backends
+
+Each project environment receives, on the shared backends:
 
 - PostgreSQL: role `u_<project>_<environment>`, database
   `db_<project>_<environment>`, connection limit, and extensions;
 - Valkey: ACL user `u_<project>_<environment>` restricted to
   `<project>:<environment>:*`, persisted with `ACL SAVE`.
 
-This step is idempotent and runs again on every `env apply`. Scripts and
-passwords are sent to the backend pod over stdin, never as command arguments.
-`env apply --dry-run` only announces the step, and `env plan-services` prints
-the scripts, passwords included. Disabling a service or deleting a project does
+`oasys apply` first checks this access and only runs the scripts when something
+differs. Scripts and passwords are sent to the backend pod over stdin, never as
+command arguments. `env plan-services` prints the scripts, passwords included. Disabling a service or deleting a project does
 not drop its role, database, or ACL user.
 
-On a cluster without Cilium, such as Oasys CRI, `env apply` leaves out the
+On a cluster without Cilium, such as Oasys CRI, `oasys apply` leaves out the
 `CiliumNetworkPolicy` and applies the standard `NetworkPolicy`.
 
 Declare metrics only for workloads which really serve a Prometheus endpoint.
@@ -168,7 +326,7 @@ cargo run -- platform status
 ```
 
 To inspect changes without creating anything, add `--dry-run` to `cluster up`,
-`env apply`, `platform install`, or `gateway pf-setup`.
+`platform install`, or `gateway pf-setup`, and run `oasys plan` for a project.
 
 ### Internal identity mail
 
@@ -205,6 +363,7 @@ notification on errors with:
 ```bash
 oasys watch
 oasys watch --level error -n my-namespace
+oasys watch --file oasys.hcl   # only this project's namespace
 ```
 
 The [CRI runbook](docs/oasys-cri/RUNBOOK.md) covers full prerequisites,
@@ -337,7 +496,8 @@ Kubernetes state, volumes, and images.
 | [CRI runbook](docs/oasys-cri/RUNBOOK.md) | installation, operations, SSO, runners, and multi-OS pods |
 | [CRI decisions](docs/oasys-cri/DECISIONS.md) | architectural invariants and trade-offs |
 | [CRI blueprint](docs/oasys-cri/BLUEPRINT.md) | historical implementation plan and acceptance criteria |
-| [Example manifest](examples/oasys.yaml) | complete project configuration |
+| [HCL example](examples/hcl/oasys.hcl) | recommended project configuration |
+| [YAML example](examples/oasys.yaml) | legacy-compatible project configuration |
 
 The internal control-plane state is stored in `~/.oasys/state/oasys.lilia`. It
 does not contain application data; that data remains in the backends provisioned

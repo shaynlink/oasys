@@ -58,6 +58,17 @@ impl OasysPaths {
         self.root.join("state")
     }
 
+    /// Oasys-generated project secrets. Each file is written with mode 0600.
+    pub fn secrets_dir(&self) -> PathBuf {
+        self.root.join("secrets")
+    }
+
+    pub fn generated_secret_file(&self, namespace: &str, name: &str) -> PathBuf {
+        self.secrets_dir()
+            .join(namespace)
+            .join(format!("{name}.json"))
+    }
+
     pub fn lilia_db_file(&self) -> PathBuf {
         self.state_dir().join("oasys.lilia")
     }
@@ -77,6 +88,7 @@ impl OasysPaths {
             self.pki_dir(),
             self.pki_dir().join("certs"),
             self.state_dir(),
+            self.secrets_dir(),
             self.root.join("manifests"),
             self.cache_dir(),
             self.cache_dir().join("oci"),

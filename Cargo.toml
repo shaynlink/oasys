@@ -41,6 +41,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["client-legacy", "server-auto", "http1", "http2"] }
+hcl = { package = "hcl-rs", version = "0.20" }
 ipnet = "2.12"
 k8s-openapi.workspace = true
 kube.workspace = true
@@ -55,13 +56,14 @@ pem = "3.0"
 rand = "0.9"
 rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1.12"
 serde.workspace = true
 serde_json = "1.0"
 serde_yaml_ng = "0.10"
 sha2 = "0.10"
 tar = "0.4"
+tempfile = "3"
 thiserror.workspace = true
 time = "0.3"
 tokio.workspace = true
@@ -70,4 +72,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 x509-parser = "0.16"
 
 [dev-dependencies]
-tempfile = "3"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

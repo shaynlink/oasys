@@ -1,23 +1,21 @@
-use crate::config::Manifest;
-use crate::dns::DnsStore;
+use crate::config::{DevConfig, Manifest, RunnerConfig, WorkloadConfig};
 use crate::internal_db::{InternalDb, SPACE_ENVIRONMENTS};
-use crate::kube_client::OasysKubeClient;
-use crate::network::{render_network_manifests, without_cilium_policies};
-use crate::pki::{init_root_ca, issue_domain_cert};
-use crate::platform::{PlatformComponent, PlatformInstallOptions, install_platform, run_helm};
-use crate::platform_shared::ensure_platform_secrets;
-use crate::provision::{print_provision_plan, provision_backends};
+use crate::network::render_network_manifests;
+use crate::pki::{current_domain_cert, ensure_domain_cert};
+use crate::platform::PlatformComponent;
 use crate::services::{
-    ProjectServiceCredentials, ensure_service_credentials, render_k8s_credentials_secret,
-    render_postgres_provisioning_sql, render_redis_acl,
+    ProjectServiceCredentials, ensure_service_credentials, preview_service_credentials,
+    render_k8s_credentials_secret, render_postgres_provisioning_sql, render_redis_acl,
 };
 use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
 use anyhow::{Context, Result};
-use serde::Serialize;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct EnvironmentStateRecord {
     project: String,
     environment: String,
@@ -27,15 +25,380 @@ struct EnvironmentStateRecord {
     network_mode: crate::config::NetworkMode,
 }
 
-#[derive(Debug, Clone)]
 pub struct RenderedBundle {
     pub output_dir: PathBuf,
     pub files: Vec<PathBuf>,
+    pub(crate) rendered: Vec<RenderedFile>,
     pub credentials: ProjectServiceCredentials,
 }
 
-/// Renders all Kubernetes manifests, network policies, TLS certificates, CoreDNS rules,
-/// and strict Postgres/Redis provisioning scripts for an environment.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct GeneratedProjectSecret {
+    values: BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
+struct AppSecretDocument<'a> {
+    #[serde(rename = "apiVersion")]
+    api_version: &'static str,
+    kind: &'static str,
+    metadata: AppSecretMetadata<'a>,
+    #[serde(rename = "type")]
+    secret_type: &'static str,
+    /// Base64 values: unlike `stringData`, Server-Side Apply owns each key and can withdraw it.
+    data: BTreeMap<&'a str, String>,
+}
+
+#[derive(Serialize)]
+struct AppSecretMetadata<'a> {
+    name: String,
+    namespace: &'a str,
+    labels: BTreeMap<&'static str, &'a str>,
+}
+
+fn app_secret_resource_name(name: &str) -> String {
+    format!("oasys-app-{name}")
+}
+
+pub(crate) fn read_env_file(path: &Path) -> Result<BTreeMap<String, String>> {
+    let raw = fs::read_to_string(path).with_context(|| {
+        format!(
+            "Lecture du fichier de secrets impossible: {}",
+            path.display()
+        )
+    })?;
+    let mut values = BTreeMap::new();
+    for (line_number, raw_line) in raw.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let (key, value) = line.split_once('=').ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}:{}: entrée .env invalide",
+                path.display(),
+                line_number + 1
+            )
+        })?;
+        let key = key.trim();
+        if key.is_empty() {
+            anyhow::bail!(
+                "{}:{}: nom de variable vide",
+                path.display(),
+                line_number + 1
+            );
+        }
+        let value = value.trim();
+        let value = if value.len() >= 2
+            && ((value.starts_with('\"') && value.ends_with('\"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            &value[1..value.len() - 1]
+        } else {
+            value
+        };
+        values.insert(key.to_string(), value.to_string());
+    }
+    Ok(values)
+}
+
+/// Stands for a value `oasys apply` will generate.
+pub(crate) const PENDING_VALUE: &str = "a-generer-par-oasys-apply";
+
+/// Whether resolving a project may generate and record what it lacks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    Generate,
+    Placeholder,
+}
+
+/// Local material a project's manifests embed: credentials, application secrets, certificates.
+pub(crate) struct ProjectInputs {
+    pub credentials: ProjectServiceCredentials,
+    secrets: Vec<(String, BTreeMap<String, String>)>,
+    tls: Option<TlsMaterial>,
+}
+
+struct TlsMaterial {
+    ca_pem: String,
+    cert_pem: String,
+    key_pem: String,
+}
+
+/// One generated file; `secret` ones are written with mode 0600.
+pub(crate) struct RenderedFile {
+    pub name: String,
+    pub contents: String,
+    secret: bool,
+}
+
+impl ProjectInputs {
+    /// Generates and records whatever the project still lacks.
+    pub(crate) fn ensure(paths: &OasysPaths, manifest: &Manifest) -> Result<Self> {
+        let credentials = ensure_service_credentials(paths, manifest)?;
+        let tls = if manifest.domain.tls {
+            let (primary, extra) = certificate_names(manifest);
+            let (cert_pem, key_pem) = ensure_domain_cert(paths, &primary, &extra)?;
+            Some(TlsMaterial {
+                ca_pem: fs::read_to_string(paths.root_ca_cert())?,
+                cert_pem,
+                key_pem,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            credentials,
+            secrets: project_secrets(paths, manifest, Missing::Generate)?,
+            tls,
+        })
+    }
+
+    /// Reads the same material without creating anything: a missing value stays `PENDING_VALUE`.
+    pub(crate) fn preview(
+        paths: &OasysPaths,
+        manifest: &Manifest,
+        state: Option<&InternalDb>,
+    ) -> Result<Self> {
+        let pending = || PENDING_VALUE.to_string();
+        let tls = if manifest.domain.tls {
+            let (primary, extra) = certificate_names(manifest);
+            let ca = paths.root_ca_cert();
+            let (cert_pem, key_pem) = current_domain_cert(paths, &primary, &extra)?
+                .unwrap_or_else(|| (pending(), pending()));
+            Some(TlsMaterial {
+                ca_pem: if ca.exists() {
+                    fs::read_to_string(ca)?
+                } else {
+                    pending()
+                },
+                cert_pem,
+                key_pem,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            credentials: preview_service_credentials(state, manifest, PENDING_VALUE)?,
+            secrets: project_secrets(paths, manifest, Missing::Placeholder)?,
+            tls,
+        })
+    }
+}
+
+fn certificate_names(manifest: &Manifest) -> (String, Vec<String>) {
+    let primary = manifest.fqdn();
+    let extra = manifest
+        .all_routes()
+        .into_iter()
+        .filter(|route| route != &primary)
+        .collect();
+    (primary, extra)
+}
+
+/// Values of every application secret, never emitted to output. Generated keys live in the local
+/// control-plane state so re-rendering never rotates application encryption material.
+fn project_secrets(
+    paths: &OasysPaths,
+    manifest: &Manifest,
+    missing: Missing,
+) -> Result<Vec<(String, BTreeMap<String, String>)>> {
+    let namespace = manifest.namespace();
+    let mut resolved = Vec::new();
+    for secret in &manifest.secrets {
+        let imported = match secret.env_file_path() {
+            Some(path) if !secret.keys.is_empty() => read_env_file(&path)?,
+            _ => BTreeMap::new(),
+        };
+        let state_path = paths.generated_secret_file(&namespace, &secret.name);
+        let mut generated: GeneratedProjectSecret = if state_path.exists() {
+            serde_json::from_str(&fs::read_to_string(&state_path).with_context(|| {
+                format!(
+                    "Lecture du secret généré impossible: {}",
+                    state_path.display()
+                )
+            })?)
+            .with_context(|| format!("Secret généré invalide: {}", state_path.display()))?
+        } else {
+            GeneratedProjectSecret::default()
+        };
+        let mut values = BTreeMap::new();
+
+        for key in &secret.keys {
+            let value = imported.get(key).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "secret {}: clé requise {} absente de {}",
+                    secret.name,
+                    key,
+                    secret.from_env_file.as_deref().unwrap_or(".env")
+                )
+            })?;
+            values.insert(key.clone(), value.clone());
+        }
+        let known = generated.values.len();
+        for key in &secret.generate {
+            let value = match missing {
+                Missing::Generate => generated
+                    .values
+                    .entry(key.clone())
+                    .or_insert_with(|| crate::services::random_secret(43))
+                    .clone(),
+                Missing::Placeholder => generated
+                    .values
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| PENDING_VALUE.to_string()),
+            };
+            values.insert(key.clone(), value);
+        }
+        if generated.values.len() > known {
+            write_secret_file(&state_path, &serde_json::to_string(&generated)?)?;
+        }
+        resolved.push((secret.name.clone(), values));
+    }
+    Ok(resolved)
+}
+
+/// Renders the Kubernetes Secret of each application secret, generating missing values.
+pub(crate) fn render_project_secrets(
+    paths: &OasysPaths,
+    manifest: &Manifest,
+) -> Result<Vec<(String, String)>> {
+    project_secrets(paths, manifest, Missing::Generate)?
+        .iter()
+        .map(|(name, values)| Ok((name.clone(), render_app_secret(manifest, name, values)?)))
+        .collect()
+}
+
+fn render_app_secret(
+    manifest: &Manifest,
+    name: &str,
+    values: &BTreeMap<String, String>,
+) -> Result<String> {
+    let labels = BTreeMap::from([
+        ("oasys.dev/project", manifest.project.as_str()),
+        ("oasys.dev/environment", manifest.environment.as_str()),
+        ("oasys.dev/secret", name),
+    ]);
+    Ok(serde_yaml_ng::to_string(&AppSecretDocument {
+        api_version: "v1",
+        kind: "Secret",
+        metadata: AppSecretMetadata {
+            name: app_secret_resource_name(name),
+            namespace: &manifest.namespace(),
+            labels,
+        },
+        secret_type: "Opaque",
+        data: values
+            .iter()
+            .map(|(key, value)| {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(value);
+                (key.as_str(), encoded)
+            })
+            .collect(),
+    })?)
+}
+
+/// Compiles a manifest and its local material into the files of the environment, in the order
+/// Kubernetes needs them. Writes nothing.
+pub(crate) fn render_files(
+    manifest: &Manifest,
+    inputs: &ProjectInputs,
+) -> Result<Vec<RenderedFile>> {
+    let ns = manifest.namespace();
+    let creds = &inputs.credentials;
+    let mut files = Vec::new();
+    let mut add = |name: &str, contents: String, secret: bool| {
+        files.push(RenderedFile {
+            name: name.to_string(),
+            contents,
+            secret,
+        });
+    };
+
+    // Namespace + NetworkPolicy + CiliumNetworkPolicy
+    add("01-network.yaml", render_network_manifests(manifest), false);
+    if let Some(tls) = &inputs.tls {
+        add(
+            "02-ca-bundle.yaml",
+            render_ca_configmap(&ns, &tls.ca_pem),
+            false,
+        );
+        add(
+            "03-tls-secret.yaml",
+            render_tls_secret(&ns, "oasys-tls", &tls.cert_pem, &tls.key_pem),
+            true,
+        );
+    }
+    if let Some(yaml) = render_k8s_credentials_secret(creds) {
+        add("04-service-credentials.yaml", yaml, true);
+    }
+    for (name, values) in &inputs.secrets {
+        add(
+            &format!("04-app-secret-{}.yaml", app_secret_resource_name(name)),
+            render_app_secret(manifest, name, values)?,
+            true,
+        );
+    }
+    if let Some(pg) = &creds.postgres {
+        add(
+            "provision-postgres.sql",
+            render_postgres_provisioning_sql(pg),
+            true,
+        );
+    }
+    if let Some(redis) = &creds.redis {
+        add("provision-redis.acl", render_redis_acl(redis), true);
+    }
+    // Project-scoped Dapr components and OpenFeature source
+    if creds.dapr.is_some() {
+        add(
+            "06-dapr-components.yaml",
+            render_project_dapr_components(manifest),
+            false,
+        );
+    }
+    if creds.openfeature.is_some() {
+        add(
+            "06-openfeature-source.yaml",
+            render_project_openfeature_source(manifest),
+            false,
+        );
+    }
+    if !manifest.workloads.is_empty() {
+        add(
+            "05-workloads.yaml",
+            render_workloads_yaml(manifest, creds),
+            false,
+        );
+    }
+    // Scale sets ARC (valeurs Helm)
+    for runner in &manifest.ci.runners {
+        add(
+            &runner_values_file(runner),
+            serde_json::to_string_pretty(&crate::ci_runners::scale_set_values(runner))?,
+            false,
+        );
+    }
+    add(
+        "coredns-rewrite.conf",
+        render_coredns_snippet(manifest),
+        false,
+    );
+    add(LOAD_TEST_FILE, render_project_k6_job(manifest), false);
+    Ok(files)
+}
+
+/// Load test launched on demand, never by `oasys apply`.
+pub(crate) const LOAD_TEST_FILE: &str = "k6-loadtest.yaml";
+
+pub(crate) fn runner_values_file(runner: &RunnerConfig) -> String {
+    format!("ci-runner-{}.values.json", runner.name)
+}
+
+/// Writes the files of an environment, generating the credentials, secrets and certificates it
+/// lacks, and records it in the internal database.
 pub fn render_environment(
     paths: &OasysPaths,
     manifest: &Manifest,
@@ -43,126 +406,41 @@ pub fn render_environment(
 ) -> Result<RenderedBundle> {
     paths.ensure_layout()?;
     let ns = manifest.namespace();
-    let out_dir = out_override
+    let output_dir = out_override
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| paths.manifests_dir(&ns));
-
+    let inputs = ProjectInputs::ensure(paths, manifest)?;
+    let rendered = render_files(manifest, &inputs)?;
     let mut files = Vec::new();
-
-    // 1. Strict Postgres & Valkey credentials on the shared platform backends
-    //    (installed once by `oasys platform install`, see `required_platform_components`)
-    let creds = ensure_service_credentials(paths, manifest)?;
-
-    // 2. Network isolation (Namespace + NetworkPolicy + CiliumNetworkPolicy)
-    let net_path = out_dir.join("01-network.yaml");
-    write_file_ensuring_parent(&net_path, &render_network_manifests(manifest))?;
-    files.push(net_path);
-
-    // 3. PKI / CA bundle + TLS Secret
-    if manifest.domain.tls {
-        if !paths.root_ca_cert().exists() || !paths.root_ca_key().exists() {
-            init_root_ca(paths, false)?;
+    for file in &rendered {
+        let path = output_dir.join(&file.name);
+        if file.secret {
+            write_secret_file(&path, &file.contents)?;
+        } else {
+            write_file_ensuring_parent(&path, &file.contents)?;
         }
-        let routes = manifest.all_routes();
-        let primary = manifest.fqdn();
-        let extra: Vec<String> = routes.into_iter().filter(|r| r != &primary).collect();
-        let issued = issue_domain_cert(paths, &primary, &extra)?;
-
-        let ca_pem = fs::read_to_string(paths.root_ca_cert())?;
-        let cert_pem = fs::read_to_string(&issued.fullchain_pem)?;
-        let key_pem = fs::read_to_string(&issued.key_pem)?;
-
-        let ca_cm_path = out_dir.join("02-ca-bundle.yaml");
-        write_file_ensuring_parent(&ca_cm_path, &render_ca_configmap(&ns, &ca_pem))?;
-        files.push(ca_cm_path);
-
-        let tls_secret_path = out_dir.join("03-tls-secret.yaml");
-        write_secret_file(
-            &tls_secret_path,
-            &render_tls_secret(&ns, "oasys-tls", &cert_pem, &key_pem),
-        )?;
-        files.push(tls_secret_path);
+        files.push(path);
     }
 
-    // 4. Write service credentials Secret & provisioning scripts
-    if let Some(secret_yaml) = render_k8s_credentials_secret(&creds) {
-        let sec_path = out_dir.join("04-service-credentials.yaml");
-        write_secret_file(&sec_path, &secret_yaml)?;
-        files.push(sec_path);
-    }
-    if let Some(pg) = &creds.postgres {
-        let sql_path = out_dir.join("provision-postgres.sql");
-        write_secret_file(&sql_path, &render_postgres_provisioning_sql(pg))?;
-        files.push(sql_path);
-    }
-    if let Some(redis) = &creds.redis {
-        let acl_path = out_dir.join("provision-redis.acl");
-        write_secret_file(&acl_path, &render_redis_acl(redis))?;
-        files.push(acl_path);
-    }
-
-    // 4b. Dapr components and OpenFeature source (project-scoped CRs)
-    if manifest.services.dapr.as_ref().is_some_and(|d| d.enabled) {
-        let dapr_path = out_dir.join("06-dapr-components.yaml");
-        write_file_ensuring_parent(&dapr_path, &render_project_dapr_components(manifest))?;
-        files.push(dapr_path);
-    }
-    if manifest
-        .services
-        .openfeature
-        .as_ref()
-        .is_some_and(|f| f.enabled)
-    {
-        let flags_path = out_dir.join("06-openfeature-source.yaml");
-        write_file_ensuring_parent(&flags_path, &render_project_openfeature_source(manifest))?;
-        files.push(flags_path);
-    }
-
-    // 5. Workloads + Services + Ingress
-    if !manifest.workloads.is_empty() {
-        let workloads_yaml = render_workloads_yaml(manifest, &creds);
-        let wl_path = out_dir.join("05-workloads.yaml");
-        write_file_ensuring_parent(&wl_path, &workloads_yaml)?;
-        files.push(wl_path);
-    }
-
-    // 5b. Scale sets ARC (valeurs Helm, installées par `apply_environment`)
-    for runner in &manifest.ci.runners {
-        let values_path = out_dir.join(format!("ci-runner-{}.values.json", runner.name));
-        let values = serde_json::to_string_pretty(&crate::ci_runners::scale_set_values(runner))?;
-        write_file_ensuring_parent(&values_path, &values)?;
-        files.push(values_path);
-    }
-
-    // 6. CoreDNS internal sync rules + k6 load-test Job template
-    let coredns_path = out_dir.join("coredns-rewrite.conf");
-    write_file_ensuring_parent(&coredns_path, &render_coredns_snippet(manifest))?;
-    files.push(coredns_path);
-
-    let k6_path = out_dir.join("k6-loadtest.yaml");
-    write_file_ensuring_parent(&k6_path, &render_project_k6_job(manifest))?;
-    files.push(k6_path);
-
-    // 7. Persist environment state in internal LiliaDB
+    let record = EnvironmentStateRecord {
+        project: manifest.project.clone(),
+        environment: manifest.environment.clone(),
+        namespace: ns.clone(),
+        fqdn: manifest.fqdn(),
+        tls: manifest.domain.tls,
+        network_mode: manifest.network.mode,
+    };
     let db = InternalDb::open(paths)?;
-    db.put_json(
-        SPACE_ENVIRONMENTS,
-        &ns,
-        &EnvironmentStateRecord {
-            project: manifest.project.clone(),
-            environment: manifest.environment.clone(),
-            namespace: ns.clone(),
-            fqdn: manifest.fqdn(),
-            tls: manifest.domain.tls,
-            network_mode: manifest.network.mode,
-        },
-    )?;
-    db.record_audit("env_render", &ns)?;
+    if db.get_json(SPACE_ENVIRONMENTS, &ns)?.as_ref() != Some(&record) {
+        db.put_json(SPACE_ENVIRONMENTS, &ns, &record)?;
+        db.record_audit("env_render", &ns)?;
+    }
 
     Ok(RenderedBundle {
-        output_dir: out_dir,
+        output_dir,
         files,
-        credentials: creds,
+        rendered,
+        credentials: inputs.credentials,
     })
 }
 
@@ -192,109 +470,6 @@ pub fn required_platform_components(manifest: &Manifest) -> Vec<PlatformComponen
         components.push(PlatformComponent::ActionsRunnerController);
     }
     components
-}
-
-/// Ensures the shared backends exist, provisions the project on them (PostgreSQL role + database,
-/// Valkey ACL user), Server-Side Applies the rendered manifests via kube-rs and registers routes in
-/// the local DNS store.
-pub fn apply_environment(paths: &OasysPaths, manifest: &Manifest, dry_run: bool) -> Result<()> {
-    let required = required_platform_components(manifest);
-    if !required.is_empty() {
-        install_platform(
-            paths,
-            &required,
-            &PlatformInstallOptions {
-                cluster: None,
-                tld: manifest.domain.tld.trim_start_matches('.').to_string(),
-                ignore_budget: false,
-                upgrade_requested: false,
-                storage_class: crate::platform::LOCAL_PATH_STORAGE_CLASS.to_string(),
-            },
-            dry_run,
-        )?;
-    }
-
-    let bundle = render_environment(paths, manifest, None)?;
-    let valkey_admin_password = ensure_platform_secrets(paths)?.valkey_admin;
-    let k8s_files: Vec<&PathBuf> = bundle
-        .files
-        .iter()
-        .filter(|p| {
-            p.extension().is_some_and(|e| e == "yaml")
-                && p.file_name().is_none_or(|n| n != "k6-loadtest.yaml")
-        })
-        .collect();
-
-    let runner_installs: Vec<Vec<String>> = manifest
-        .ci
-        .runners
-        .iter()
-        .map(|runner| {
-            let values = bundle
-                .output_dir
-                .join(format!("ci-runner-{}.values.json", runner.name));
-            crate::ci_runners::helm_install_args(manifest, runner, &values)
-        })
-        .collect();
-
-    if dry_run {
-        println!("Bundle généré dans {}", bundle.output_dir.display());
-        print_provision_plan(&bundle.credentials, &valkey_admin_password);
-        for f in &k8s_files {
-            println!("  kubectl apply --server-side -f {}", f.display());
-        }
-        println!("  # CiliumNetworkPolicy écartées si le cluster ne sert pas cilium.io");
-        for args in &runner_installs {
-            run_helm(args, true)?;
-        }
-        for route in manifest.all_routes() {
-            println!("  dns register {route} -> 127.0.0.1");
-        }
-        return Ok(());
-    }
-
-    for route in manifest.all_routes() {
-        DnsStore::upsert_to_db(paths, &route, "127.0.0.1")?;
-    }
-
-    let client = OasysKubeClient::connect(None)?;
-    provision_backends(&client, &bundle.credentials, &valkey_admin_password)?;
-    InternalDb::open(paths)?.record_audit("env_provision", &manifest.namespace())?;
-    // Sans Cilium (`oasys cri`), oasys-net applique les NetworkPolicy standard.
-    let cilium = client.serves_api_group("cilium.io")?;
-    if !cilium {
-        println!("  cluster sans Cilium : CiliumNetworkPolicy écartées, NetworkPolicy appliquées");
-    }
-    for f in k8s_files {
-        let rendered = fs::read_to_string(f)
-            .with_context(|| format!("Lecture de {} impossible", f.display()))?;
-        let yaml = if cilium {
-            rendered
-        } else {
-            without_cilium_policies(&rendered)
-        };
-        for label in client
-            .apply_yaml_str(&yaml)
-            .with_context(|| format!("Application de {} impossible", f.display()))?
-        {
-            println!("  applied {label}");
-        }
-    }
-    for (runner, args) in manifest.ci.runners.iter().zip(&runner_installs) {
-        let namespace = manifest.namespace();
-        if !client.resource_exists("v1", "Secret", &runner.secret, Some(&namespace))? {
-            anyhow::bail!(
-                "runner {} : le Secret {} est absent du namespace {} — crée-le toi-même \
-                 (GitHub App recommandée, voir docs/oasys-cri/RUNBOOK.md), Oasys ne le saisit jamais",
-                runner.name,
-                runner.secret,
-                namespace
-            );
-        }
-        run_helm(args, false)?;
-    }
-
-    Ok(())
 }
 
 pub(crate) fn indent_block(text: &str, spaces: usize) -> String {
@@ -342,10 +517,31 @@ fn render_workloads_yaml(
     let mut all_tls_hosts = Vec::new();
 
     for w in &manifest.workloads {
-        let env_from = if has_creds {
-            "          envFrom:\n            - secretRef:\n                name: oasys-service-credentials\n"
+        if let Some(dev) = &w.dev {
+            docs.push(render_dev_supervisor_configmap(&ns, w, dev));
+        }
+        let mut secret_refs = Vec::new();
+        if has_creds {
+            secret_refs.push("oasys-service-credentials".to_string());
+        }
+        secret_refs.extend(
+            w.env_from
+                .iter()
+                .map(|reference| reference.strip_prefix("secret.").unwrap_or(reference))
+                .map(app_secret_resource_name),
+        );
+        let env_from = if secret_refs.is_empty() {
+            String::new()
         } else {
-            ""
+            format!(
+                "          envFrom:\n{}",
+                secret_refs
+                    .iter()
+                    .map(|name| format!("            - secretRef:\n                name: {name}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n"
+            )
         };
 
         let mut env_entries = vec![
@@ -362,18 +558,139 @@ fn render_workloads_yaml(
             "            - name: MIMIR_URL\n              value: http://oasys-mimir.oasys-observability.svc.cluster.local:8080/prometheus".to_string(),
             "            - name: PROMETHEUS_REMOTE_WRITE_URL\n              value: http://oasys-prometheus.oasys-observability.svc.cluster.local:9090/api/v1/write".to_string(),
         ];
+        for (name, value) in &w.env {
+            let value = value.replace('\\', "\\\\").replace('\"', "\\\"");
+            env_entries.push(format!(
+                "            - name: {name}\n              value: \"{value}\""
+            ));
+        }
 
-        let (ca_mount, ca_vol) = if manifest.domain.tls {
-            env_entries.push("            - name: SSL_CERT_FILE\n              value: /etc/oasys/ca/oasys-root-ca.crt".to_string());
-            env_entries.push("            - name: NODE_EXTRA_CA_CERTS\n              value: /etc/oasys/ca/oasys-root-ca.crt".to_string());
-            env_entries.push("            - name: REQUESTS_CA_BUNDLE\n              value: /etc/oasys/ca/oasys-root-ca.crt".to_string());
-            (
-                "          volumeMounts:\n            - name: oasys-ca\n              mountPath: /etc/oasys/ca\n              readOnly: true\n",
-                "      volumes:\n        - name: oasys-ca\n          configMap:\n            name: oasys-ca-bundle\n",
-            )
+        let mut mounts = Vec::new();
+        let mut volumes = Vec::new();
+        if manifest.domain.tls {
+            for name in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"] {
+                if !w.env.contains_key(name) {
+                    env_entries.push(format!(
+                        "            - name: {name}\n              value: /etc/oasys/ca/oasys-root-ca.crt"
+                    ));
+                }
+            }
+            mounts.push("            - name: oasys-ca\n              mountPath: /etc/oasys/ca\n              readOnly: true".to_string());
+            volumes.push(
+                "        - name: oasys-ca\n          configMap:\n            name: oasys-ca-bundle"
+                    .to_string(),
+            );
+        }
+        if let Some(dev) = &w.dev {
+            mounts.push("            - name: oasys-workspace\n              mountPath: /workspace\n              readOnly: true".to_string());
+            mounts.push("            - name: oasys-dev\n              mountPath: /oasys-dev\n              readOnly: true".to_string());
+            volumes.push(format!(
+                "        - name: oasys-workspace\n          hostPath:\n            path: /var/lib/oasys/hostpaths/{ns}\n            type: Directory"
+            ));
+            volumes.push(format!(
+                "        - name: oasys-dev\n          configMap:\n            name: oasys-dev-{}\n            defaultMode: 365",
+                w.name
+            ));
+            for cache in &dev.caches {
+                mounts.push(format!(
+                    "            - name: oasys-cache-{}\n              mountPath: {}",
+                    cache.name, cache.mount_path
+                ));
+                volumes.push(format!(
+                    "        - name: oasys-cache-{}\n          emptyDir: {{}}",
+                    cache.name
+                ));
+            }
+        }
+        let mounts_block = if mounts.is_empty() {
+            String::new()
         } else {
-            ("", "")
+            format!("          volumeMounts:\n{}\n", mounts.join("\n"))
         };
+        let volumes_block = if volumes.is_empty() {
+            String::new()
+        } else {
+            format!("      volumes:\n{}\n", volumes.join("\n"))
+        };
+        let ca_mount = mounts_block;
+        let ca_vol = volumes_block;
+        let dev_command = if w.dev.is_some() {
+            "          command: [\"/bin/sh\", \"/oasys-dev/entrypoint.sh\"]\n"
+        } else {
+            ""
+        };
+        let resources_block = w.resources.as_ref().map_or_else(String::new, |resources| {
+            let defaults =
+                render_resource_quantities(resources.cpu.as_deref(), resources.memory.as_deref());
+            let requests = resources.requests.as_ref().map_or_else(
+                || defaults.clone(),
+                |values| {
+                    render_resource_quantities(values.cpu.as_deref(), values.memory.as_deref())
+                },
+            );
+            let limits = resources.limits.as_ref().map_or_else(
+                || defaults.clone(),
+                |values| {
+                    render_resource_quantities(values.cpu.as_deref(), values.memory.as_deref())
+                },
+            );
+            if requests.is_empty() && limits.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "          resources:\n            requests:\n{requests}\n            limits:\n{limits}\n"
+                )
+            }
+        });
+        let strategy_block = w.strategy.as_ref().map_or_else(String::new, |strategy| {
+            let mut rolling = String::new();
+            if let Some(max_surge) = strategy.max_surge {
+                rolling.push_str(&format!("      maxSurge: {max_surge}\n"));
+            }
+            if let Some(max_unavailable) = strategy.max_unavailable {
+                rolling.push_str(&format!("      maxUnavailable: {max_unavailable}\n"));
+            }
+            if rolling.is_empty() {
+                String::new()
+            } else {
+                format!("  strategy:\n    type: RollingUpdate\n    rollingUpdate:\n{rolling}")
+            }
+        });
+        let readiness_block = w.readiness.as_ref().map_or_else(String::new, |readiness| {
+            format!(
+                "          readinessProbe:\n            httpGet:\n              path: {}\n              port: {}\n            periodSeconds: {}\n            timeoutSeconds: {}\n",
+                yaml_string(&readiness.path),
+                readiness.port.unwrap_or(w.port),
+                readiness.period_seconds,
+                readiness.timeout_seconds,
+            )
+        });
+        let service_ports = std::iter::once(w.port)
+            .chain(w.ports.iter().copied())
+            .enumerate()
+            .map(|(index, port)| {
+                let name = if index == 0 {
+                    "http".to_string()
+                } else {
+                    format!("port-{port}")
+                };
+                (name, port)
+            })
+            .collect::<Vec<_>>();
+        let container_ports_block = service_ports
+            .iter()
+            .map(|(name, port)| {
+                format!("            - name: {name}\n              containerPort: {port}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let service_ports_block = service_ports
+            .iter()
+            .map(|(name, port)| {
+                format!("    - name: {name}\n      port: {port}\n      targetPort: {port}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         let env_block = format!("          env:\n{}\n", env_entries.join("\n"));
 
         let mut annotations = String::new();
@@ -407,14 +724,18 @@ fn render_workloads_yaml(
         };
 
         docs.push(format!(
-            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  replicas: {replicas}\n  selector:\n    matchLabels:\n      app: {name}\n  template:\n    metadata:\n      labels:\n        app: {name}\n        oasys.dev/project: {project}\n        oasys.dev/environment: {env_name}\n{annotations_block}    spec:\n      containers:\n        - name: {name}\n          image: {image}\n          ports:\n            - containerPort: {port}\n{env_block}{env_from}{ca_mount}{ca_vol}---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  selector:\n    app: {name}\n  ports:\n    - port: {port}\n      targetPort: {port}",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  replicas: {replicas}\n{strategy_block}  selector:\n    matchLabels:\n      app: {name}\n  template:\n    metadata:\n      labels:\n        app: {name}\n        oasys.dev/project: {project}\n        oasys.dev/environment: {env_name}\n{annotations_block}    spec:\n      containers:\n        - name: {name}\n          image: {image}\n{dev_command}{resources_block}          ports:\n{container_ports_block}\n{readiness_block}{env_block}{env_from}{ca_mount}{ca_vol}---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  selector:\n    app: {name}\n  ports:\n{service_ports_block}",
             name = w.name,
             project = manifest.project,
             env_name = manifest.environment,
             replicas = w.replicas,
             image = w.image,
-            port = w.port,
-            annotations_block = annotations_block
+            annotations_block = annotations_block,
+            resources_block = resources_block,
+            strategy_block = strategy_block,
+            readiness_block = readiness_block,
+            container_ports_block = container_ports_block,
+            service_ports_block = service_ports_block,
         ));
 
         for host in &w.routes {
@@ -424,6 +745,36 @@ fn render_workloads_yaml(
                 w.name, w.port
             ));
         }
+    }
+
+    for router in &manifest.routers {
+        let raw_body = if router.kind.preserves_raw_body() {
+            "\n    oasys.dev/preserve-raw-body: \"true\""
+        } else {
+            ""
+        };
+        let tls_section = if manifest.domain.tls {
+            format!(
+                "  tls:\n    - hosts:\n        - {}\n      secretName: oasys-tls\n",
+                router.host
+            )
+        } else {
+            String::new()
+        };
+        docs.push(format!(
+            "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: oasys-router-{name}\n  namespace: {ns}\n  annotations:\n    oasys.dev/route-kind: \"{kind}\"{raw_body}\nspec:\n{tls_section}  rules:\n    - host: {host}\n      http:\n        paths:\n          - path: {path}\n            pathType: Prefix\n            backend:\n              service:\n                name: {service}\n                port:\n                  number: {port}",
+            name = router.name,
+            kind = router.kind.as_str(),
+            host = router.host,
+            path = yaml_string(&router.path),
+            service = router.service,
+            port = manifest
+                .workloads
+                .iter()
+                .find(|workload| workload.name == router.service)
+                .expect("validated router service")
+                .port,
+        ));
     }
 
     if !ingress_rules.is_empty() {
@@ -442,6 +793,89 @@ fn render_workloads_yaml(
     }
 
     docs.join("\n---\n")
+}
+
+fn shell_quote(argument: &str) -> String {
+    format!("'{}'", argument.replace('\'', r"'\''"))
+}
+
+fn yaml_string(value: &str) -> String {
+    serde_json::to_string(value).expect("a string always serializes to JSON")
+}
+
+fn render_resource_quantities(cpu: Option<&str>, memory: Option<&str>) -> String {
+    [("cpu", cpu), ("memory", memory)]
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|value| (name, yaml_string(value))))
+        .map(|(name, value)| format!("              {name}: {value}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn shell_command(command: &[String]) -> String {
+    command
+        .iter()
+        .map(|argument| shell_quote(argument))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn render_dev_supervisor_configmap(ns: &str, workload: &WorkloadConfig, dev: &DevConfig) -> String {
+    let watch_paths = if dev.watch.is_empty() {
+        vec![".".to_string()]
+    } else {
+        dev.watch.clone()
+    };
+    let find_paths = watch_paths
+        .iter()
+        .map(|path| shell_quote(path))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut lines = vec![
+        "#!/bin/sh".to_string(),
+        "set -eu".to_string(),
+        format!("cd /workspace/{}", dev.sync.trim_start_matches("./")),
+    ];
+    if !dev.install.is_empty() {
+        lines.push(shell_command(&dev.install));
+    }
+    let build = if dev.build.is_empty() {
+        "true".to_string()
+    } else {
+        shell_command(&dev.build)
+    };
+    let migrate = if dev.migrate.is_empty() {
+        "true".to_string()
+    } else {
+        shell_command(&dev.migrate)
+    };
+    lines.extend([
+        format!("fingerprint() {{ find {find_paths} -type f -printf '%p %s %T@\\n' 2>/dev/null | sort | sha256sum; }}"),
+        "child=".to_string(),
+        "stop_child() { if [ -n \"$child\" ]; then kill -TERM \"$child\" 2>/dev/null || true; wait \"$child\" 2>/dev/null || true; child=; fi; }".to_string(),
+        "trap 'stop_child; exit 0' TERM INT".to_string(),
+        "built=".to_string(),
+        "while true; do".to_string(),
+        "  current=\"$(fingerprint)\"".to_string(),
+        "  if [ \"$current\" != \"$built\" ]; then".to_string(),
+        format!("    if {build}; then"),
+        format!("      if {migrate}; then"),
+        "        stop_child".to_string(),
+        format!("        {} &", shell_command(&dev.run)),
+        "        child=$!".to_string(),
+        "        built=$current".to_string(),
+        "      else echo '[oasys dev] migration failed; keeping the last healthy process' >&2; fi".to_string(),
+        "    else echo '[oasys dev] build failed; keeping the last healthy process' >&2; fi".to_string(),
+        "  fi".to_string(),
+        "  if [ -n \"$child\" ] && ! kill -0 \"$child\" 2>/dev/null; then wait \"$child\" || true; child=; built=; fi".to_string(),
+        "  sleep 1".to_string(),
+        "done".to_string(),
+    ]);
+    format!(
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: oasys-dev-{}\n  namespace: {ns}\ndata:\n  entrypoint.sh: |\n{}\n",
+        workload.name,
+        indent_block(&lines.join("\n"), 4)
+    )
 }
 
 fn render_project_dapr_components(manifest: &Manifest) -> String {
@@ -684,6 +1118,120 @@ workloads:
     }
 
     #[test]
+    fn generated_project_secrets_are_stable_and_workloads_reference_them() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let paths = OasysPaths {
+            root: std::env::temp_dir().join(format!("oasys-secrets-{nanos}")),
+        };
+        let manifest = Manifest::from_hcl(
+            r#"
+project "disblock" {
+  environment = "dev"
+  domain = "disblock.test"
+}
+
+secret "app" {
+  generate = ["ENCRYPTION_KEY"]
+}
+
+app "api" {
+  image = "example/api"
+  port = 8080
+  ports = [8081]
+  env_from = ["secret.app"]
+  resources {
+    requests {
+      cpu = "500m"
+      memory = "512Mi"
+    }
+    limits {
+      cpu = "4"
+      memory = "3Gi"
+    }
+  }
+  strategy {
+    max_surge = 0
+    max_unavailable = 1
+  }
+  readiness {
+    path = "/health"
+  }
+  dev {
+    sync = "."
+    caches = [{ name = "build", mount_path = "/cache" }]
+    run = ["/cache/api"]
+  }
+}
+
+router "discord-interactions" {
+  kind = "interaction"
+  host = "interactions.disblock.test"
+  service = "api"
+  path = "/interactions"
+}
+"#,
+        )
+        .unwrap();
+        let first = render_project_secrets(&paths, &manifest).unwrap();
+        let second = render_project_secrets(&paths, &manifest).unwrap();
+        assert_eq!(first, second, "generated secret must not rotate on render");
+        assert_eq!(
+            first[0].0, "app",
+            "nom déclaré, attendu par `watch secrets`"
+        );
+        assert!(first[0].1.contains("name: oasys-app-app"));
+        let stored = paths.generated_secret_file(&manifest.namespace(), "app");
+        assert!(stored.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(stored).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let workload = render_workloads_yaml(
+            &manifest,
+            &crate::services::ProjectServiceCredentials {
+                namespace: manifest.namespace(),
+                platform_postgres_admin_password: String::new(),
+                postgres: None,
+                redis: None,
+                nats: None,
+                kafka: None,
+                dapr: None,
+                openfeature: None,
+            },
+        );
+        assert!(workload.contains("name: oasys-app-app"));
+        assert!(
+            workload.contains("resources:\n            requests:\n              cpu: \"500m\"")
+        );
+        assert!(
+            workload.contains("limits:\n              cpu: \"4\"\n              memory: \"3Gi\"")
+        );
+        assert!(workload.contains("maxSurge: 0"));
+        assert!(
+            workload
+                .contains("readinessProbe:\n            httpGet:\n              path: \"/health\"")
+        );
+        assert!(workload.contains("name: oasys-cache-build\n              mountPath: /cache"));
+        assert!(workload.contains("name: port-8081\n              containerPort: 8081"));
+        assert!(workload.contains("name: port-8081\n      port: 8081\n      targetPort: 8081"));
+        assert!(workload.contains("name: oasys-router-discord-interactions"));
+        assert!(workload.contains("oasys.dev/route-kind: \"interaction\""));
+        assert!(workload.contains("oasys.dev/preserve-raw-body: \"true\""));
+        assert!(workload.contains("name: oasys-workspace"));
+        assert!(workload.contains("path: /var/lib/oasys/hostpaths/disblock-dev"));
+        assert!(workload.contains("kind: ConfigMap\nmetadata:\n  name: oasys-dev-api"));
+        assert!(workload.contains("command: [\"/bin/sh\", \"/oasys-dev/entrypoint.sh\"]"));
+    }
+
+    #[test]
     fn renders_opt_in_metrics_and_profiles_for_workloads() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -797,5 +1345,24 @@ workloads:
         assert!(creds.contains("FLAGD_PORT"));
 
         let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn a_shell_receives_the_declared_arguments() {
+        let arguments = [
+            "%s\\n",
+            r#"pnpm@$(node -p 'require("./package.json").version')"#,
+            r"it's \ $HOME",
+        ]
+        .map(str::to_string);
+        let command = [vec!["printf".to_string()], arguments.to_vec()].concat();
+        let output = std::process::Command::new("sh")
+            .args(["-c", &shell_command(&command)])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{}\n{}\n", arguments[1], arguments[2])
+        );
     }
 }

@@ -336,6 +336,14 @@ pub fn ensure_postgres_admin_password(db: &InternalDb) -> Result<String> {
     Ok(password)
 }
 
+/// Administration password of the shared Valkey as already recorded, without generating it.
+pub fn recorded_valkey_admin_password(db: &InternalDb) -> Result<Option<String>> {
+    Ok(db
+        .get_json::<PlatformSecrets>(SPACE_PLATFORM_META, META_PLATFORM_SECRETS)?
+        .map(|secrets| secrets.valkey_admin)
+        .filter(|password| !password.is_empty()))
+}
+
 /// Loads every shared-backend credential, generating and persisting the missing ones.
 pub fn ensure_platform_secrets(paths: &OasysPaths) -> Result<PlatformSecrets> {
     let db = InternalDb::open(paths)?;

@@ -1,3 +1,4 @@
+mod branch;
 mod cache;
 mod ci_runners;
 mod cli;
@@ -6,6 +7,7 @@ mod config;
 mod cri_cluster;
 mod cri_infra;
 mod cri_pki;
+mod dev;
 mod device;
 mod dns;
 mod doctor;
@@ -23,28 +25,34 @@ mod platform_shared;
 mod platform_values;
 mod pocket_id;
 mod provision;
+mod reconcile;
 mod render;
 mod service;
 mod services;
 mod stack;
 mod state;
 mod telemetry;
+mod tunnel;
 mod upgrade;
 mod vm_images;
 mod watch;
 mod watch_alerts;
 mod watch_logs;
+mod watch_secrets;
 mod watch_state;
 
 use anyhow::{Result, bail};
 use clap::{Parser, ValueEnum};
 use cli::{
-    AuthCommand, CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand, DeviceCommand,
-    DnsCommand, EnvCommand, GatewayCommand, GrafanaCommand, NetworkCommand, PlatformCommand,
-    ServiceCommand, StackCommand, StateCommand, VmCommand, VmImageBuild, VmImageCommand,
+    AuthCommand, BranchCommand, CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand,
+    DevArgs, DeviceCommand, DnsCommand, EnvCommand, GatewayCommand, GrafanaCommand, NetworkCommand,
+    PlatformCommand, ServiceCommand, StackCommand, StateCommand, TunnelCommand, VmCommand,
+    VmImageBuild, VmImageCommand, WatchCommand,
 };
 use cluster::ClusterSpec;
-use config::{ConfigError, Manifest, default_manifest_template, normalize_tld};
+use config::{
+    ConfigError, Manifest, default_hcl_template, default_manifest_template, normalize_tld,
+};
 use dns::DnsStore;
 use gateway::GatewayOptions;
 use grafana::{GRAFANA_NAMESPACE, GrafanaBuildRecord, GrafanaBuildSpec, GrafanaDeploySpec};
@@ -65,12 +73,14 @@ use stack::{
     apply_component, build_component, component_spec, render_component,
 };
 use state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
+use std::process::ExitCode;
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     // oci-client (oasys-image) active rustls avec aws-lc-rs et kube avec ring : face à deux
-    // fournisseurs, rustls n'en choisit aucun et panique. ring, celui du reste d'Oasys, est
-    // installé explicitement ; l'erreur signale seulement un fournisseur déjà installé.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // fournisseurs, rustls n'en choisit aucun et panique. aws-lc-rs, qui prend en charge les
+    // algorithmes post-quantiques, est installé explicitement ; l'erreur signale seulement un
+    // fournisseur déjà installé.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Traces des bibliothèques (hyper, h2, tonic, kube) sur stderr, filtrées par RUST_LOG : la
     // sortie normale de la CLI reste inchangée tant que RUST_LOG n'est pas positionné. La cible
     // `sqlite` (journal global de SQLite relayé par liliadb) signale chaque instruction en échec,
@@ -90,8 +100,105 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let cmd_tag = command_name(&cli.command);
     let res = run_cli(cli);
-    telemetry::emit_control_plane_span(cmd_tag, start.elapsed().as_millis(), res.is_ok());
-    res
+    let pending = matches!(&res, Err(error) if error.is::<reconcile::PendingChanges>());
+    let succeeded = res.is_ok() || pending;
+    telemetry::emit_control_plane_span(cmd_tag, start.elapsed().as_millis(), succeeded);
+    if pending {
+        return Ok(ExitCode::from(2));
+    }
+    res.map(|()| ExitCode::SUCCESS)
+}
+
+/// `oasys branch split`: writes the manifest of an environment reserved to the current worktree.
+fn split_branch(
+    paths: &OasysPaths,
+    file: &std::path::Path,
+    name: Option<&str>,
+    output: &std::path::Path,
+    force: bool,
+    import_secrets: bool,
+) -> Result<()> {
+    let manifest = Manifest::load(file)?;
+    let project_dir = file.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let branch = branch::git_branch(project_dir, name)?;
+    let siblings = branch::local_branches(project_dir);
+    let plan = branch::split(&manifest, &branch, &siblings, &paths.secrets_dir())?;
+    if output.exists() && !force {
+        bail!(
+            "{} existe déjà (utilise --force pour le régénérer)",
+            output.display()
+        );
+    }
+    let body = branch::render(&plan, file, &branch)?;
+    write_file_ensuring_parent(output, &body)?;
+    println!(
+        "Worktree isolé: branche={branch} environnement={} namespace={} domaine={}",
+        plan.manifest.environment,
+        plan.manifest.namespace(),
+        plan.manifest.fqdn()
+    );
+    for port in &plan.ports {
+        println!(
+            "  127.0.0.1:{} -> {}/{}",
+            port.host_port, port.service, port.target_port
+        );
+    }
+    if !plan.removed.is_empty() {
+        println!("Retiré de cet environnement:");
+        for what in &plan.removed {
+            println!("  - {what}");
+        }
+    }
+
+    let workloads = manifest
+        .workloads
+        .iter()
+        .map(|workload| workload.name.clone())
+        .collect::<Vec<_>>();
+    for secret in &plan.secrets {
+        secret.prepare()?;
+        if import_secrets {
+            let source = Some(secret.source.clone())
+                .filter(|path| path.exists())
+                .or_else(|| branch::main_checkout_file(project_dir, &secret.source))
+                .filter(|path| path.exists());
+            let Some(source) = source else {
+                bail!(
+                    "secret {}: {} est absent de ce worktree et du checkout principal",
+                    secret.name,
+                    secret.source.display()
+                );
+            };
+            for key in secret.import(&source, &workloads)? {
+                println!(
+                    "  secret {}: {key} désigne une base externe, non copiée",
+                    secret.name
+                );
+            }
+        }
+        let missing = secret.missing()?;
+        if !missing.is_empty() {
+            println!(
+                "Secret {} à compléter ({}) dans {}{}",
+                secret.name,
+                missing.join(", "),
+                secret.file.display(),
+                if import_secrets {
+                    ""
+                } else {
+                    ", ou relance avec --force --import-secrets pour copier ceux du projet"
+                }
+            );
+        }
+    }
+    if !branch::ignored_by_git(project_dir, output) {
+        println!(
+            "{} n'est pas ignoré par Git: ajoute-le au .gitignore",
+            output.display()
+        );
+    }
+    println!("Lance: oasys dev --file {}", output.display());
+    Ok(())
 }
 
 fn command_name(cmd: &Command) -> &'static str {
@@ -99,6 +206,12 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Doctor(_) => "doctor",
         Command::Init(_) => "init",
         Command::Validate(_) => "validate",
+        Command::Plan(_) => "plan",
+        Command::Apply(_) => "apply",
+        Command::Dev(_) => "dev",
+        Command::Tunnel { .. } => "tunnel",
+        Command::Watch(_) => "watch",
+        Command::Branch { .. } => "branch",
         Command::Ca { .. } => "ca",
         Command::Device { .. } => "device",
         Command::Login { .. } => "login",
@@ -117,7 +230,6 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Service { .. } => "service",
         Command::Upgrade { .. } => "upgrade",
         Command::Vm { .. } => "vm",
-        Command::Watch(_) => "watch",
     }
 }
 
@@ -154,7 +266,15 @@ fn run_cli(cli: Cli) -> Result<()> {
                     args.file.display()
                 );
             }
-            let body = default_manifest_template(&project, &tld);
+            let body = if args
+                .file
+                .extension()
+                .is_some_and(|extension| extension == "hcl")
+            {
+                default_hcl_template(&project, &tld)
+            } else {
+                default_manifest_template(&project, &tld)
+            };
             write_file_ensuring_parent(&args.file, &body)?;
             println!(
                 "Oasys initialisé (home: {}, manifeste: {})",
@@ -173,6 +293,61 @@ fn run_cli(cli: Cli) -> Result<()> {
                 manifest.network.mode
             );
         }
+        Command::Plan(args) => {
+            let plan = reconcile::plan(&paths, &Manifest::load(&args.file)?)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                println!("{plan}");
+            }
+            if args.check && !plan.changes.is_empty() {
+                return Err(reconcile::PendingChanges.into());
+            }
+        }
+        Command::Apply(args) => {
+            reconcile::apply(&paths, &Manifest::load(&args.file)?, args.prune)?;
+        }
+        Command::Dev(DevArgs {
+            file,
+            once,
+            sync_only,
+            poll_ms,
+        }) => {
+            let manifest = Manifest::load(&file)?;
+            let project_dir = file.parent().unwrap_or_else(|| std::path::Path::new("."));
+            dev::run(
+                &paths,
+                &manifest,
+                project_dir,
+                dev::DevOptions {
+                    once,
+                    sync_only,
+                    poll_interval: std::time::Duration::from_millis(poll_ms.max(100)),
+                },
+            )?;
+        }
+        Command::Tunnel { action } => match action {
+            TunnelCommand::Quick { name, file } => {
+                let manifest = Manifest::load(&file)?;
+                tunnel::run_quick(&manifest, &name)?;
+            }
+        },
+        Command::Branch { action } => match action {
+            BranchCommand::Split {
+                file,
+                name,
+                output,
+                force,
+                import_secrets,
+            } => split_branch(
+                &paths,
+                &file,
+                name.as_deref(),
+                &output,
+                force,
+                import_secrets,
+            )?,
+        },
         Command::Ca { action } => match action {
             CaCommand::Init { force } => {
                 let cert = pki::init_root_ca(&paths, force)?;
@@ -353,7 +528,11 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             EnvCommand::Apply { file, dry_run } => {
                 let manifest = Manifest::load(&file)?;
-                render::apply_environment(&paths, &manifest, dry_run)?;
+                if dry_run {
+                    println!("{}", reconcile::plan(&paths, &manifest)?);
+                } else {
+                    reconcile::apply(&paths, &manifest, false)?;
+                }
             }
             EnvCommand::PlanServices { file, write_env } => {
                 let manifest = Manifest::load(&file)?;
@@ -904,19 +1083,35 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?,
             CriCommand::Status => cri_cluster::status(&paths)?,
         },
-        Command::Watch(args) => watch::watch(
-            &paths,
-            watch::WatchOptions {
-                filter: watch_logs::LogFilter {
-                    namespaces: args.namespace,
-                    sources: args.source,
-                },
-                level: args.level,
-                history: args.tail,
-                interval: std::time::Duration::from_secs(args.interval),
-                notify: !args.no_notify,
-            },
-        )?,
+        Command::Watch(args) => match args.action {
+            Some(WatchCommand::Secrets { file, poll_ms }) => {
+                let manifest = Manifest::load(&file)?;
+                watch_secrets::watch_secrets(
+                    &paths,
+                    &manifest,
+                    std::time::Duration::from_millis(poll_ms.max(100)),
+                )?;
+            }
+            None => {
+                let mut namespaces = args.namespace;
+                if let Some(file) = &args.file {
+                    namespaces.push(Manifest::load(file)?.namespace());
+                }
+                watch::watch(
+                    &paths,
+                    watch::WatchOptions {
+                        filter: watch_logs::LogFilter {
+                            namespaces,
+                            sources: args.source,
+                        },
+                        level: args.level,
+                        history: args.tail,
+                        interval: std::time::Duration::from_secs(args.interval),
+                        notify: !args.no_notify,
+                    },
+                )?;
+            }
+        },
         Command::Service { action } => match action {
             ServiceCommand::Install {
                 enable_darwin_runtime,

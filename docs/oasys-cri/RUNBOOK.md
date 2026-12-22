@@ -220,7 +220,7 @@ défaut, fichier creux).
    PAT (`github_token`). Oasys ne saisit jamais ce secret, il le référence.
 2. Déclare les runners dans `oasys.yaml` (voir `examples/oasys.yaml`, section `ci.runners`) ;
    modes `linux-dind`, `linux-kubernetes`, `macos`, `windows`, `darwin`.
-3. `oasys env apply -f oasys.yaml` installe le contrôleur ARC (namespace `arc-systems`) puis
+3. `oasys apply -f oasys.yaml` installe le contrôleur ARC (namespace `arc-systems`) puis
    une scale set par runner (`runs-on: <name>`).
 - **Dépôt public** : exige l'approbation des workflows des forks (Settings → Actions →
   « Require approval for all outside collaborators ») ; un fork pourrait sinon exécuter du

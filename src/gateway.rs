@@ -8,7 +8,7 @@ use crate::state::OasysPaths;
 use anyhow::{Context, Result};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use rustls::crypto::ring;
+use rustls::crypto::aws_lc_rs;
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{RootCertStore, ServerConfig};
@@ -96,7 +96,7 @@ impl OasysCertResolver {
             return Some(Arc::clone(found));
         }
 
-        ensure_domain_cert(&self.paths, &clean).ok()?;
+        ensure_domain_cert(&self.paths, &clean, &[]).ok()?;
         let cert_dir = self.paths.domain_cert_dir(&clean);
         let certified =
             load_certified_key(&cert_dir.join("fullchain.pem"), &cert_dir.join("key.pem")).ok()?;
@@ -138,7 +138,7 @@ fn load_certified_key(
         other => anyhow::bail!("Format de clé privée non supporté: {other}"),
     };
 
-    CertifiedKey::from_der(certs, key_der, &ring::default_provider())
+    CertifiedKey::from_der(certs, key_der, &aws_lc_rs::default_provider())
         .map_err(|e| anyhow::anyhow!("Chargement CertifiedKey impossible: {e}"))
 }
 
@@ -171,7 +171,7 @@ impl GatewayTls {
         resolver: &Arc<OasysCertResolver>,
         device_trust: Option<DeviceTrust>,
     ) -> Result<ServerConfig> {
-        let provider = Arc::new(ring::default_provider());
+        let provider = Arc::new(aws_lc_rs::default_provider());
         let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()?;
         let mut config = match device_trust {

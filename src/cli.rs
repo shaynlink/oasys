@@ -20,10 +20,26 @@ pub struct Cli {
 pub enum Command {
     /// Diagnostique le Mac M3 Max, apple/container, Cilium/K8s, DNS et PKI
     Doctor(DoctorArgs),
-    /// Initialise ~/.oasys et génère un fichier oasys.yaml dans le dossier cible
+    /// Initialise ~/.oasys et génère un manifeste Oasys dans le dossier cible
     Init(InitArgs),
-    /// Valide un manifeste oasys.yaml
+    /// Valide un manifeste oasys.hcl ou oasys.yaml
     Validate(ManifestFileArg),
+    /// Compare un manifeste au cluster, sans rien modifier ni sur le cluster ni dans ~/.oasys
+    Plan(PlanArgs),
+    /// Applique les différences annoncées par `oasys plan` ; relancé, ne change plus rien
+    Apply(ApplyArgs),
+    /// Applique puis synchronise les sources déclarées dans les blocs dev
+    Dev(DevArgs),
+    /// Expose explicitement des routes webhook/interaction avec un tunnel temporaire
+    Tunnel {
+        #[command(subcommand)]
+        action: TunnelCommand,
+    },
+    /// Isole un worktree Git dans son propre environnement de développement
+    Branch {
+        #[command(subcommand)]
+        action: BranchCommand,
+    },
     /// Gestion de la Root CA locale et des certificats TLS SAN
     Ca {
         #[command(subcommand)]
@@ -138,7 +154,13 @@ pub enum Command {
 }
 
 #[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct WatchArgs {
+    #[command(subcommand)]
+    pub action: Option<WatchCommand>,
+    /// Ne suit que le namespace du projet décrit par ce manifeste (oasys.hcl ou oasys.yaml)
+    #[arg(short, long)]
+    pub file: Option<PathBuf>,
     /// Ne suit que les pods de ce namespace (répétable) ; exclut les journaux d'infrastructure
     #[arg(short, long)]
     pub namespace: Vec<String>,
@@ -326,9 +348,94 @@ pub struct InitArgs {
 
 #[derive(Debug, Args)]
 pub struct ManifestFileArg {
-    /// Chemin vers oasys.yaml
+    /// Chemin vers oasys.hcl ou oasys.yaml
     #[arg(short, long, default_value = "oasys.yaml")]
     pub file: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct PlanArgs {
+    /// Chemin vers oasys.hcl ou oasys.yaml
+    #[arg(short, long, default_value = "oasys.yaml")]
+    pub file: PathBuf,
+    /// Sortie JSON, sans aucune valeur de secret
+    #[arg(long)]
+    pub json: bool,
+    /// Termine avec le code 2 s'il reste des changements à appliquer
+    #[arg(long)]
+    pub check: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ApplyArgs {
+    /// Chemin vers oasys.hcl ou oasys.yaml
+    #[arg(short, long, default_value = "oasys.yaml")]
+    pub file: PathBuf,
+    /// Supprime aussi les objets du projet absents du manifeste ; jamais une base ni ses données
+    #[arg(long)]
+    pub prune: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DevArgs {
+    /// Chemin vers oasys.hcl ou oasys.yaml
+    #[arg(short, long, default_value = "oasys.yaml")]
+    pub file: PathBuf,
+    /// Synchronise et applique une seule fois, sans rester en surveillance
+    #[arg(long)]
+    pub once: bool,
+    /// Synchronise seulement les sources, sans appliquer les ressources Kubernetes
+    #[arg(long)]
+    pub sync_only: bool,
+    /// Intervalle de scrutation des sources, en millisecondes
+    #[arg(long, default_value_t = 500)]
+    pub poll_ms: u64,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BranchCommand {
+    /// Génère un manifeste local isolé pour la branche Git courante
+    Split {
+        /// Chemin vers le manifeste source oasys.hcl ou oasys.yaml
+        #[arg(short, long, default_value = "oasys.yaml")]
+        file: PathBuf,
+        /// Nom de branche à utiliser au lieu de détecter le worktree Git courant
+        #[arg(long)]
+        name: Option<String>,
+        /// Manifeste local généré (non suivi par Git recommandé)
+        #[arg(short, long, default_value = "oasys.branch.yaml")]
+        output: PathBuf,
+        /// Écrase le manifeste local isolé existant
+        #[arg(long)]
+        force: bool,
+        /// Copie les clés de secrets déclarées depuis le .env du projet (celui du worktree, sinon
+        /// du checkout principal) ; jamais l'adresse d'une base externe
+        #[arg(long)]
+        import_secrets: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TunnelCommand {
+    /// Crée un Quick Tunnel Cloudflare temporaire vers un seul service local exposé
+    Quick {
+        /// Nom du bloc `tunnel` dans le manifeste
+        name: String,
+        /// Chemin vers oasys.hcl ou oasys.yaml
+        #[arg(short, long, default_value = "oasys.yaml")]
+        file: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WatchCommand {
+    /// Recharge les secrets importés d'un fichier .env et ne redémarre que leurs workloads
+    Secrets {
+        #[arg(short, long, default_value = "oasys.yaml")]
+        file: PathBuf,
+        #[arg(long, default_value_t = 500)]
+        poll_ms: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -512,7 +619,7 @@ pub enum EnvCommand {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
-    /// Provisionne le projet sur Postgres/Valkey partagés, applique l'environnement (ou --dry-run) et met à jour DNS + TLS
+    /// Équivalent d'`oasys apply`, ou d'`oasys plan` avec --dry-run
     Apply {
         #[arg(short, long, default_value = "oasys.yaml")]
         file: PathBuf,

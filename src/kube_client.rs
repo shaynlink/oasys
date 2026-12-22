@@ -1,9 +1,12 @@
 use anyhow::{Context, Result, bail};
+use base64::Engine;
+use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Node, Pod, Secret, Service};
 use k8s_openapi::api::networking::v1::{Ingress, IngressBackend};
 use k8s_openapi::api::storage::v1::StorageClass;
 use kube::api::{
-    Api, AttachParams, DynamicObject, GroupVersionKind, ListParams, Patch, PatchParams,
+    Api, AttachParams, DeleteParams, DynamicObject, GroupVersionKind, ListParams, Patch,
+    PatchParams,
 };
 use kube::config::{Config, KubeConfigOptions};
 use kube::discovery::{ApiCapabilities, ApiResource, Discovery, Scope};
@@ -17,6 +20,25 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
+
+/// Owner of the fields Oasys applies.
+const FIELD_MANAGER: &str = "oasys";
+
+/// API endpoint and identity of the object a document describes.
+struct ObjectTarget {
+    api: Api<DynamicObject>,
+    name: String,
+    label: String,
+}
+
+/// Helm release as recorded in the cluster.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HelmRelease {
+    pub name: String,
+    pub chart_version: String,
+    /// Values supplied at install time, without the chart's defaults.
+    pub values: Value,
+}
 
 /// Lightweight summary of a Kubernetes Pod fetched natively via `kube-rs`.
 #[derive(Debug, Clone)]
@@ -207,52 +229,122 @@ impl OasysKubeClient {
 
     /// Parses and Server-Side Applies multi-document YAML content.
     pub fn apply_yaml_str(&self, raw: &str) -> Result<Vec<String>> {
-        let docs = parse_yaml_documents(raw)?;
-        let mut applied = Vec::new();
-        for doc in docs {
-            let api_version = doc
-                .get("apiVersion")
-                .and_then(Value::as_str)
-                .context("Manifeste YAML sans `apiVersion`")?;
-            let kind = doc
-                .get("kind")
-                .and_then(Value::as_str)
-                .context("Manifeste YAML sans `kind`")?;
-            let name = doc
-                .pointer("/metadata/name")
-                .and_then(Value::as_str)
-                .with_context(|| format!("Manifeste {kind} sans `metadata.name`"))?
-                .to_string();
-            let namespace = doc
-                .pointer("/metadata/namespace")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+        parse_yaml_documents(raw)?
+            .iter()
+            .map(|doc| self.apply_object(doc))
+            .collect()
+    }
 
-            let gvk = parse_gvk(api_version, kind)?;
-            let (ar, caps) = self.resolve_gvk(&gvk)?;
-            let client = self.client.clone();
-            let patch_params = PatchParams::apply("oasys").force();
+    /// Server-Side Applies one object (`fieldManager=oasys`, `force=true`) and returns its label.
+    pub fn apply_object(&self, doc: &Value) -> Result<String> {
+        let target = self.target(doc)?;
+        let params = PatchParams::apply(FIELD_MANAGER).force();
+        self.rt
+            .block_on(target.api.patch(&target.name, &params, &Patch::Apply(doc)))
+            .with_context(|| format!("SSA échoué pour {}", target.label))?;
+        Ok(target.label)
+    }
 
-            let label = match caps.scope {
-                Scope::Namespaced => {
-                    let ns = namespace.unwrap_or_else(|| "default".to_string());
-                    let api: Api<DynamicObject> = Api::namespaced_with(client, &ns, &ar);
-                    self.rt
-                        .block_on(api.patch(&name, &patch_params, &Patch::Apply(&doc)))
-                        .with_context(|| format!("SSA échoué pour {kind}/{name} (ns={ns})"))?;
-                    format!("{}/{} (ns={ns})", kind.to_ascii_lowercase(), name)
-                }
-                Scope::Cluster => {
-                    let api: Api<DynamicObject> = Api::all_with(client, &ar);
-                    self.rt
-                        .block_on(api.patch(&name, &patch_params, &Patch::Apply(&doc)))
-                        .with_context(|| format!("SSA échoué pour {kind}/{name} (cluster)"))?;
-                    format!("{}/{}", kind.to_ascii_lowercase(), name)
-                }
-            };
-            applied.push(label);
+    /// The object the cluster would hold after `apply_object`. The API server admits, defaults and
+    /// validates it without persisting anything (`dryRun=All`).
+    pub fn preview_object(&self, doc: &Value) -> Result<Value> {
+        let target = self.target(doc)?;
+        let params = PatchParams::apply(FIELD_MANAGER).force().dry_run();
+        let preview = self
+            .rt
+            .block_on(target.api.patch(&target.name, &params, &Patch::Apply(doc)))
+            .with_context(|| format!("Essai à blanc refusé pour {}", target.label))?;
+        serde_json::to_value(preview).context("Objet Kubernetes illisible")
+    }
+
+    /// Current state of the object a document describes, `None` while it does not exist.
+    pub fn live_object(&self, doc: &Value) -> Result<Option<Value>> {
+        let target = self.target(doc)?;
+        self.rt
+            .block_on(target.api.get_opt(&target.name))
+            .with_context(|| format!("Lecture de {} impossible", target.label))?
+            .map(|live| serde_json::to_value(live).context("Objet Kubernetes illisible"))
+            .transpose()
+    }
+
+    /// Names of the namespace's objects of one kind matching a label selector.
+    pub fn labelled_names(
+        &self,
+        api_version: &str,
+        kind: &str,
+        namespace: &str,
+        selector: &str,
+    ) -> Result<Vec<String>> {
+        let (resource, _) = self.resolve_gvk(&parse_gvk(api_version, kind)?)?;
+        let api: Api<DynamicObject> =
+            Api::namespaced_with(self.client.clone(), namespace, &resource);
+        let list = self
+            .rt
+            .block_on(api.list_metadata(&ListParams::default().labels(selector)))
+            .with_context(|| format!("Listage {kind} impossible (ns={namespace})"))?;
+        Ok(list.items.iter().map(|object| object.name_any()).collect())
+    }
+
+    /// Deletes one namespaced object; an object already gone is not an error.
+    pub fn delete_object(
+        &self,
+        api_version: &str,
+        kind: &str,
+        namespace: &str,
+        name: &str,
+    ) -> Result<()> {
+        let (resource, _) = self.resolve_gvk(&parse_gvk(api_version, kind)?)?;
+        let api: Api<DynamicObject> =
+            Api::namespaced_with(self.client.clone(), namespace, &resource);
+        match self
+            .rt
+            .block_on(api.delete(name, &DeleteParams::background()))
+        {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(status)) if status.code == 404 => Ok(()),
+            Err(error) => Err(error).with_context(|| {
+                format!("Suppression de {kind}/{name} impossible (ns={namespace})")
+            }),
         }
-        Ok(applied)
+    }
+
+    /// Helm releases currently deployed in a namespace, read from Helm's own Secrets.
+    pub fn helm_releases(&self, namespace: &str) -> Result<Vec<HelmRelease>> {
+        let api: Api<Secret> = Api::namespaced(self.client.clone(), namespace);
+        let params = ListParams::default().labels("owner=helm,status=deployed");
+        self.rt
+            .block_on(api.list(&params))
+            .with_context(|| format!("Lecture des releases Helm impossible (ns={namespace})"))?
+            .items
+            .iter()
+            .map(|secret| {
+                decode_helm_release(secret)
+                    .with_context(|| format!("Release Helm {} illisible", secret.name_any()))
+            })
+            .collect()
+    }
+
+    fn target(&self, doc: &Value) -> Result<ObjectTarget> {
+        let field = |pointer: &str| doc.pointer(pointer).and_then(Value::as_str);
+        let api_version = field("/apiVersion").context("Manifeste YAML sans `apiVersion`")?;
+        let kind = field("/kind").context("Manifeste YAML sans `kind`")?;
+        let name = field("/metadata/name")
+            .with_context(|| format!("Manifeste {kind} sans `metadata.name`"))?
+            .to_string();
+        let (resource, caps) = self.resolve_gvk(&parse_gvk(api_version, kind)?)?;
+        let client = self.client.clone();
+        let short = format!("{}/{name}", kind.to_ascii_lowercase());
+        let (api, label) = match caps.scope {
+            Scope::Namespaced => {
+                let ns = field("/metadata/namespace").unwrap_or("default");
+                (
+                    Api::namespaced_with(client, ns, &resource),
+                    format!("{short} (ns={ns})"),
+                )
+            }
+            Scope::Cluster => (Api::all_with(client, &resource), short),
+        };
+        Ok(ObjectTarget { api, name, label })
     }
 
     /// Returns the UID of the `kube-system` namespace (stable cluster identity).
@@ -331,6 +423,20 @@ impl OasysKubeClient {
             });
         }
         Ok(out)
+    }
+
+    /// Triggers a rolling restart without changing a workload's desired spec.
+    pub fn restart_deployment(&self, namespace: &str, name: &str, marker: &str) -> Result<()> {
+        let api: Api<Deployment> = Api::namespaced(self.client.clone(), namespace);
+        let patch = serde_json::json!({
+            "spec": { "template": { "metadata": { "annotations": {
+                "oasys.dev/secrets-reloaded-at": marker
+            }}}}
+        });
+        self.rt
+            .block_on(api.patch(name, &PatchParams::default(), &Patch::Merge(&patch)))
+            .with_context(|| format!("Redémarrage du Deployment {namespace}/{name} impossible"))?;
+        Ok(())
     }
 
     /// Name of a Ready pod matching a label selector (`None` while there is none).
@@ -673,6 +779,29 @@ fn resolve_ingress_backend(
     Some((svc.name.clone(), port))
 }
 
+/// Helm stores a release as base64(gzip(JSON)) in the `release` key of a Secret.
+fn decode_helm_release(secret: &Secret) -> Result<HelmRelease> {
+    let encoded = secret
+        .data
+        .as_ref()
+        .and_then(|data| data.get("release"))
+        .context("clé `release` absente")?;
+    let compressed = base64::engine::general_purpose::STANDARD.decode(&encoded.0)?;
+    let release: Value = serde_json::from_reader(flate2::read::GzDecoder::new(&compressed[..]))?;
+    let text = |pointer: &str| {
+        release
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .with_context(|| format!("champ {pointer} absent"))
+    };
+    Ok(HelmRelease {
+        name: text("/name")?,
+        chart_version: text("/chart/metadata/version")?,
+        values: release.get("config").cloned().unwrap_or(Value::Null),
+    })
+}
+
 /// Parses Kubernetes `apiVersion` + `kind` into a `GroupVersionKind`.
 pub fn parse_gvk(api_version: &str, kind: &str) -> Result<GroupVersionKind> {
     let trimmed_ver = api_version.trim();
@@ -723,6 +852,31 @@ mod tests {
         assert!(!pod_is_ready(&pod("False", false)));
         assert!(!pod_is_ready(&pod("True", true)));
         assert!(!pod_is_ready(&Pod::default()));
+    }
+
+    #[test]
+    fn helm_releases_are_read_from_their_secret() {
+        let release = serde_json::json!({
+            "name": "ci-linux",
+            "config": { "maxRunners": 2 },
+            "chart": { "metadata": { "version": "0.15.1" } },
+        });
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gzip, release.to_string().as_bytes()).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(gzip.finish().unwrap());
+        let mut secret = Secret::default();
+        assert!(decode_helm_release(&secret).is_err());
+        secret.data = Some(
+            [(
+                "release".to_string(),
+                k8s_openapi::ByteString(encoded.into_bytes()),
+            )]
+            .into(),
+        );
+        let decoded = decode_helm_release(&secret).unwrap();
+        assert_eq!(decoded.name, "ci-linux");
+        assert_eq!(decoded.chart_version, "0.15.1");
+        assert_eq!(decoded.values["maxRunners"], 2);
     }
 
     #[test]
