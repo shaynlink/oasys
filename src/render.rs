@@ -1,4 +1,4 @@
-use crate::config::Manifest;
+use crate::config::{DevConfig, Manifest, WorkloadConfig};
 use crate::dns::DnsStore;
 use crate::internal_db::{InternalDb, SPACE_ENVIRONMENTS};
 use crate::kube_client::OasysKubeClient;
@@ -491,6 +491,9 @@ fn render_workloads_yaml(
     let mut all_tls_hosts = Vec::new();
 
     for w in &manifest.workloads {
+        if let Some(dev) = &w.dev {
+            docs.push(render_dev_supervisor_configmap(&ns, w, dev));
+        }
         let mut secret_refs = Vec::new();
         if has_creds {
             secret_refs.push("oasys-service-credentials".to_string());
@@ -544,8 +547,13 @@ fn render_workloads_yaml(
         }
         if w.dev.is_some() {
             mounts.push("            - name: oasys-workspace\n              mountPath: /workspace\n              readOnly: true".to_string());
+            mounts.push("            - name: oasys-dev\n              mountPath: /oasys-dev\n              readOnly: true".to_string());
             volumes.push(format!(
                 "        - name: oasys-workspace\n          hostPath:\n            path: /var/lib/oasys/hostpaths/{ns}\n            type: Directory"
+            ));
+            volumes.push(format!(
+                "        - name: oasys-dev\n          configMap:\n            name: oasys-dev-{}\n            defaultMode: 0555",
+                w.name
             ));
         }
         let mounts_block = if mounts.is_empty() {
@@ -560,6 +568,11 @@ fn render_workloads_yaml(
         };
         let ca_mount = mounts_block;
         let ca_vol = volumes_block;
+        let dev_command = if w.dev.is_some() {
+            "          command: [\"/bin/sh\", \"/oasys-dev/entrypoint.sh\"]\n"
+        } else {
+            ""
+        };
         let env_block = format!("          env:\n{}\n", env_entries.join("\n"));
 
         let mut annotations = String::new();
@@ -593,7 +606,7 @@ fn render_workloads_yaml(
         };
 
         docs.push(format!(
-            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  replicas: {replicas}\n  selector:\n    matchLabels:\n      app: {name}\n  template:\n    metadata:\n      labels:\n        app: {name}\n        oasys.dev/project: {project}\n        oasys.dev/environment: {env_name}\n{annotations_block}    spec:\n      containers:\n        - name: {name}\n          image: {image}\n          ports:\n            - containerPort: {port}\n{env_block}{env_from}{ca_mount}{ca_vol}---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  selector:\n    app: {name}\n  ports:\n    - port: {port}\n      targetPort: {port}",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  replicas: {replicas}\n  selector:\n    matchLabels:\n      app: {name}\n  template:\n    metadata:\n      labels:\n        app: {name}\n        oasys.dev/project: {project}\n        oasys.dev/environment: {env_name}\n{annotations_block}    spec:\n      containers:\n        - name: {name}\n          image: {image}\n{dev_command}          ports:\n            - containerPort: {port}\n{env_block}{env_from}{ca_mount}{ca_vol}---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  selector:\n    app: {name}\n  ports:\n    - port: {port}\n      targetPort: {port}",
             name = w.name,
             project = manifest.project,
             env_name = manifest.environment,
@@ -628,6 +641,37 @@ fn render_workloads_yaml(
     }
 
     docs.join("\n---\n")
+}
+
+fn shell_quote(argument: &str) -> String {
+    format!("'{}'", argument.replace('\'', "'\\\"'\\\"'"))
+}
+
+fn shell_command(command: &[String]) -> String {
+    command
+        .iter()
+        .map(|argument| shell_quote(argument))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn render_dev_supervisor_configmap(ns: &str, workload: &WorkloadConfig, dev: &DevConfig) -> String {
+    let mut lines = vec![
+        "#!/bin/sh".to_string(),
+        "set -eu".to_string(),
+        format!("cd /workspace/{}", dev.sync.trim_start_matches("./")),
+    ];
+    for command in [&dev.install, &dev.build, &dev.migrate] {
+        if !command.is_empty() {
+            lines.push(shell_command(command));
+        }
+    }
+    lines.push(format!("exec {}", shell_command(&dev.run)));
+    format!(
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: oasys-dev-{}\n  namespace: {ns}\ndata:\n  entrypoint.sh: |\n{}\n",
+        workload.name,
+        indent_block(&lines.join("\n"), 4)
+    )
 }
 
 fn render_project_dapr_components(manifest: &Manifest) -> String {
@@ -932,6 +976,8 @@ app "api" {
         assert!(workload.contains("name: oasys-app-app"));
         assert!(workload.contains("name: oasys-workspace"));
         assert!(workload.contains("path: /var/lib/oasys/hostpaths/disblock-dev"));
+        assert!(workload.contains("kind: ConfigMap\nmetadata:\n  name: oasys-dev-api"));
+        assert!(workload.contains("command: [\"/bin/sh\", \"/oasys-dev/entrypoint.sh\"]"));
     }
 
     #[test]
