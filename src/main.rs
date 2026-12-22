@@ -33,6 +33,7 @@ mod telemetry;
 mod tunnel;
 mod upgrade;
 mod vm_images;
+mod watch;
 
 use anyhow::{Result, bail};
 use clap::{Parser, ValueEnum};
@@ -40,7 +41,7 @@ use cli::{
     AuthCommand, CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand, DevArgs,
     DeviceCommand, DnsCommand, EnvCommand, GatewayCommand, GrafanaCommand, NetworkCommand,
     PlatformCommand, ServiceCommand, StackCommand, StateCommand, TunnelCommand, VmCommand,
-    VmImageBuild, VmImageCommand,
+    VmImageBuild, VmImageCommand, WatchCommand,
 };
 use cluster::ClusterSpec;
 use config::{
@@ -103,6 +104,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Validate(_) => "validate",
         Command::Dev(_) => "dev",
         Command::Tunnel { .. } => "tunnel",
+        Command::Watch { .. } => "watch",
         Command::Ca { .. } => "ca",
         Command::Device { .. } => "device",
         Command::Login { .. } => "login",
@@ -207,6 +209,16 @@ fn run_cli(cli: Cli) -> Result<()> {
             TunnelCommand::Quick { name, file } => {
                 let manifest = Manifest::load(&file)?;
                 tunnel::run_quick(&manifest, &name)?;
+            }
+        },
+        Command::Watch { action } => match action {
+            WatchCommand::Secrets { file, poll_ms } => {
+                let manifest = Manifest::load(&file)?;
+                watch::watch_secrets(
+                    &paths,
+                    &manifest,
+                    std::time::Duration::from_millis(poll_ms.max(100)),
+                )?;
             }
         },
         Command::Ca { action } => match action {

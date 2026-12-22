@@ -192,6 +192,19 @@ The listener is reachable only at `http://127.0.0.1:18081`; it produces no
 Ingress, DNS record, or tunnel route. Keep application-specific administrator
 token provisioning outside Oasys.
 
+### Watching imported secrets
+
+Use a separate foreground watcher when values in a declared `from_env_file`
+change:
+
+```bash
+oasys watch secrets --file oasys.hcl
+```
+
+It hashes only declared source files, server-side applies only the affected
+Kubernetes Secrets, and rolls only deployments that use them through
+`env_from`. Generated secret values never rotate during this operation.
+
 - PostgreSQL: role `u_<project>_<environment>`, database
   `db_<project>_<environment>`, connection limit, and extensions;
 - Valkey: ACL user `u_<project>_<environment>` restricted to

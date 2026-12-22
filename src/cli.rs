@@ -31,6 +31,11 @@ pub enum Command {
         #[command(subcommand)]
         action: TunnelCommand,
     },
+    /// Observe project resources; `watch secrets` reloads declared app secrets
+    Watch {
+        #[command(subcommand)]
+        action: WatchCommand,
+    },
     /// Gestion de la Root CA locale et des certificats TLS SAN
     Ca {
         #[command(subcommand)]
@@ -338,6 +343,17 @@ pub enum TunnelCommand {
         /// Chemin vers oasys.hcl ou oasys.yaml
         #[arg(short, long, default_value = "oasys.yaml")]
         file: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WatchCommand {
+    /// Watches imported env files and restarts only workloads consuming changed secrets
+    Secrets {
+        #[arg(short, long, default_value = "oasys.yaml")]
+        file: PathBuf,
+        #[arg(long, default_value_t = 500)]
+        poll_ms: u64,
     },
 }
 

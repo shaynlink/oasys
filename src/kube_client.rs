@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Node, Pod, Secret, Service};
 use k8s_openapi::api::networking::v1::{Ingress, IngressBackend};
 use k8s_openapi::api::storage::v1::StorageClass;
@@ -331,6 +332,20 @@ impl OasysKubeClient {
             });
         }
         Ok(out)
+    }
+
+    /// Triggers a rolling restart without changing a workload's desired spec.
+    pub fn restart_deployment(&self, namespace: &str, name: &str, marker: &str) -> Result<()> {
+        let api: Api<Deployment> = Api::namespaced(self.client.clone(), namespace);
+        let patch = serde_json::json!({
+            "spec": { "template": { "metadata": { "annotations": {
+                "oasys.dev/secrets-reloaded-at": marker
+            }}}}
+        });
+        self.rt
+            .block_on(api.patch(name, &PatchParams::default(), &Patch::Merge(&patch)))
+            .with_context(|| format!("Redémarrage du Deployment {namespace}/{name} impossible"))?;
+        Ok(())
     }
 
     /// Name of a Ready pod matching a label selector (`None` while there is none).

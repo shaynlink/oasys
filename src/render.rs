@@ -109,7 +109,7 @@ fn read_env_file(path: &Path) -> Result<BTreeMap<String, String>> {
 /// Resolves application secrets without emitting any secret value to output.
 /// Generated keys live in the local control-plane state so re-rendering never
 /// rotates application encryption material.
-fn render_project_secrets(
+pub(crate) fn render_project_secrets(
     paths: &OasysPaths,
     manifest: &Manifest,
 ) -> Result<Vec<(String, String)>> {
