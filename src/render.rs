@@ -1,6 +1,6 @@
 use crate::config::Manifest;
 use crate::dns::DnsStore;
-use crate::internal_db::{InternalDb, SPACE_ENVIRONMENTS};
+use crate::internal_db::{InternalDb, SPACE_ENVIRONMENTS, SPACE_PROJECT_SECRETS};
 use crate::kube_client::OasysKubeClient;
 use crate::network::{render_network_manifests, without_cilium_policies};
 use crate::pki::{init_root_ca, issue_domain_cert};
@@ -13,7 +13,8 @@ use crate::services::{
 };
 use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -32,6 +33,142 @@ pub struct RenderedBundle {
     pub output_dir: PathBuf,
     pub files: Vec<PathBuf>,
     pub credentials: ProjectServiceCredentials,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct GeneratedProjectSecret {
+    values: BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
+struct AppSecretDocument<'a> {
+    #[serde(rename = "apiVersion")]
+    api_version: &'static str,
+    kind: &'static str,
+    metadata: AppSecretMetadata<'a>,
+    #[serde(rename = "type")]
+    secret_type: &'static str,
+    #[serde(rename = "stringData")]
+    string_data: &'a BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
+struct AppSecretMetadata<'a> {
+    name: String,
+    namespace: &'a str,
+    labels: BTreeMap<&'static str, &'a str>,
+}
+
+fn app_secret_resource_name(name: &str) -> String {
+    format!("oasys-app-{name}")
+}
+
+fn read_env_file(path: &Path) -> Result<BTreeMap<String, String>> {
+    let raw = fs::read_to_string(path).with_context(|| {
+        format!(
+            "Lecture du fichier de secrets impossible: {}",
+            path.display()
+        )
+    })?;
+    let mut values = BTreeMap::new();
+    for (line_number, raw_line) in raw.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let (key, value) = line.split_once('=').ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}:{}: entrée .env invalide",
+                path.display(),
+                line_number + 1
+            )
+        })?;
+        let key = key.trim();
+        if key.is_empty() {
+            anyhow::bail!(
+                "{}:{}: nom de variable vide",
+                path.display(),
+                line_number + 1
+            );
+        }
+        let value = value.trim();
+        let value = if value.len() >= 2
+            && ((value.starts_with('\"') && value.ends_with('\"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            &value[1..value.len() - 1]
+        } else {
+            value
+        };
+        values.insert(key.to_string(), value.to_string());
+    }
+    Ok(values)
+}
+
+/// Resolves application secrets without emitting any secret value to output.
+/// Generated keys live in the local control-plane state so re-rendering never
+/// rotates application encryption material.
+fn render_project_secrets(
+    paths: &OasysPaths,
+    manifest: &Manifest,
+) -> Result<Vec<(String, String)>> {
+    let db = InternalDb::open(paths)?;
+    let namespace = manifest.namespace();
+    let mut rendered = Vec::new();
+
+    for secret in &manifest.secrets {
+        let imported = match secret.env_file_path() {
+            Some(path) => read_env_file(&path)?,
+            None => BTreeMap::new(),
+        };
+        let state_id = format!("{namespace}/{}", secret.name);
+        let mut generated: GeneratedProjectSecret = db
+            .get_json(SPACE_PROJECT_SECRETS, &state_id)?
+            .unwrap_or_default();
+        let mut values = BTreeMap::new();
+
+        for key in &secret.keys {
+            let value = imported.get(key).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "secret {}: clé requise {} absente de {}",
+                    secret.name,
+                    key,
+                    secret.from_env_file.as_deref().unwrap_or(".env")
+                )
+            })?;
+            values.insert(key.clone(), value.clone());
+        }
+        for key in &secret.generate {
+            let value = generated
+                .values
+                .entry(key.clone())
+                .or_insert_with(|| crate::services::random_secret(43));
+            values.insert(key.clone(), value.clone());
+        }
+        if !secret.generate.is_empty() {
+            db.put_json(SPACE_PROJECT_SECRETS, &state_id, &generated)?;
+        }
+
+        let resource_name = app_secret_resource_name(&secret.name);
+        let mut labels = BTreeMap::new();
+        labels.insert("oasys.dev/project", manifest.project.as_str());
+        labels.insert("oasys.dev/environment", manifest.environment.as_str());
+        labels.insert("oasys.dev/secret", secret.name.as_str());
+        let document = AppSecretDocument {
+            api_version: "v1",
+            kind: "Secret",
+            metadata: AppSecretMetadata {
+                name: resource_name.clone(),
+                namespace: &namespace,
+                labels,
+            },
+            secret_type: "Opaque",
+            string_data: &values,
+        };
+        rendered.push((resource_name, serde_yaml_ng::to_string(&document)?));
+    }
+    Ok(rendered)
 }
 
 /// Renders all Kubernetes manifests, network policies, TLS certificates, CoreDNS rules,
@@ -88,6 +225,11 @@ pub fn render_environment(
     if let Some(secret_yaml) = render_k8s_credentials_secret(&creds) {
         let sec_path = out_dir.join("04-service-credentials.yaml");
         write_secret_file(&sec_path, &secret_yaml)?;
+        files.push(sec_path);
+    }
+    for (name, yaml) in render_project_secrets(paths, manifest)? {
+        let sec_path = out_dir.join(format!("04-app-secret-{name}.yaml"));
+        write_secret_file(&sec_path, &yaml)?;
         files.push(sec_path);
     }
     if let Some(pg) = &creds.postgres {
@@ -342,10 +484,28 @@ fn render_workloads_yaml(
     let mut all_tls_hosts = Vec::new();
 
     for w in &manifest.workloads {
-        let env_from = if has_creds {
-            "          envFrom:\n            - secretRef:\n                name: oasys-service-credentials\n"
+        let mut secret_refs = Vec::new();
+        if has_creds {
+            secret_refs.push("oasys-service-credentials".to_string());
+        }
+        secret_refs.extend(
+            w.env_from
+                .iter()
+                .map(|reference| reference.strip_prefix("secret.").unwrap_or(reference))
+                .map(app_secret_resource_name),
+        );
+        let env_from = if secret_refs.is_empty() {
+            String::new()
         } else {
-            ""
+            format!(
+                "          envFrom:\n{}",
+                secret_refs
+                    .iter()
+                    .map(|name| format!("            - secretRef:\n                name: {name}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n"
+            )
         };
 
         let mut env_entries = vec![
@@ -681,6 +841,55 @@ workloads:
         }
 
         let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn generated_project_secrets_are_stable_and_workloads_reference_them() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let paths = OasysPaths {
+            root: std::env::temp_dir().join(format!("oasys-secrets-{nanos}")),
+        };
+        let manifest = Manifest::from_hcl(
+            r#"
+project "disblock" {
+  environment = "dev"
+  domain = "disblock.test"
+}
+
+secret "app" {
+  generate = ["ENCRYPTION_KEY"]
+}
+
+app "api" {
+  image = "example/api"
+  port = 8080
+  env_from = ["secret.app"]
+}
+"#,
+        )
+        .unwrap();
+        let first = render_project_secrets(&paths, &manifest).unwrap();
+        let second = render_project_secrets(&paths, &manifest).unwrap();
+        assert_eq!(first, second, "generated secret must not rotate on render");
+        assert!(first[0].1.contains("name: oasys-app-app"));
+
+        let workload = render_workloads_yaml(
+            &manifest,
+            &crate::services::ProjectServiceCredentials {
+                namespace: manifest.namespace(),
+                platform_postgres_admin_password: String::new(),
+                postgres: None,
+                redis: None,
+                nats: None,
+                kafka: None,
+                dapr: None,
+                openfeature: None,
+            },
+        );
+        assert!(workload.contains("name: oasys-app-app"));
     }
 
     #[test]

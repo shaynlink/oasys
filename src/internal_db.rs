@@ -12,6 +12,7 @@ pub const SPACE_DNS_RECORDS: &str = "dns_records";
 pub const SPACE_SERVICE_BINDINGS: &str = "service_bindings";
 pub const SPACE_PLATFORM_META: &str = "platform_meta";
 pub const SPACE_ENVIRONMENTS: &str = "environments";
+pub const SPACE_PROJECT_SECRETS: &str = "project_secrets";
 pub const SPACE_AUDIT_LOG: &str = "audit_log";
 
 /// Embedded LiliaDB control-plane store (`~/.oasys/state/oasys.lilia`).

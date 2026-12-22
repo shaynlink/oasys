@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 /// Validation and parsing errors for Oasys project manifests.
@@ -80,6 +80,8 @@ pub struct Manifest {
     pub cache: CacheConfig,
     #[serde(default)]
     pub workloads: Vec<WorkloadConfig>,
+    #[serde(default)]
+    pub secrets: Vec<SecretConfig>,
     #[serde(default)]
     pub ci: CiConfig,
 }
@@ -335,10 +337,37 @@ pub struct WorkloadConfig {
     pub replicas: u32,
     #[serde(default)]
     pub routes: Vec<String>,
+    /// Named Oasys application Secrets injected into this workload.
+    #[serde(default)]
+    pub env_from: Vec<String>,
     /// Metrics are opt-in: a workload is not scraped unless it exposes a
     /// Prometheus-compatible endpoint.
     #[serde(default)]
     pub metrics: Option<WorkloadMetricsConfig>,
+}
+
+/// Project secret material imported from a local env file or generated once by Oasys.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretConfig {
+    pub name: String,
+    #[serde(default)]
+    pub from_env_file: Option<String>,
+    #[serde(default)]
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub generate: Vec<String>,
+    #[serde(skip)]
+    source_dir: Option<PathBuf>,
+}
+
+impl SecretConfig {
+    pub(crate) fn env_file_path(&self) -> Option<PathBuf> {
+        self.from_env_file.as_ref().map(|file| {
+            self.source_dir
+                .as_ref()
+                .map_or_else(|| PathBuf::from(file), |dir| dir.join(file))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -379,17 +408,24 @@ impl Manifest {
         let path = resolve_manifest_path(path)?;
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("Lecture de {} impossible", path.display()))?;
-        let manifest = match path.extension().and_then(|extension| extension.to_str()) {
+        let mut manifest = match path.extension().and_then(|extension| extension.to_str()) {
             Some("hcl") => Self::from_hcl(&raw)
                 .with_context(|| format!("HCL invalide dans {}", path.display()))?,
             _ => serde_yaml_ng::from_str(&raw)
                 .with_context(|| format!("YAML invalide dans {}", path.display()))?,
         };
+        let source_dir = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        for secret in &mut manifest.secrets {
+            secret.source_dir = Some(source_dir.clone());
+        }
         manifest.validate()?;
         Ok(manifest)
     }
 
-    fn from_hcl(raw: &str) -> Result<Self> {
+    pub(crate) fn from_hcl(raw: &str) -> Result<Self> {
         let document: Value = hcl::from_str(raw)?;
         let root = document
             .as_object()
@@ -441,7 +477,24 @@ impl Manifest {
                     port: app.port,
                     replicas: app.replicas.unwrap_or_else(default_one),
                     routes,
+                    env_from: app.env_from,
                     metrics: app.metrics,
+                });
+            }
+        }
+
+        let mut secrets = Vec::new();
+        if let Some(entries) = root.get("secret").and_then(Value::as_object) {
+            for (name, value) in entries {
+                let secret: HclSecret = serde_json::from_value(value.clone()).map_err(|error| {
+                    ConfigError::InvalidHcl(format!("secret {name:?}: {error}"))
+                })?;
+                secrets.push(SecretConfig {
+                    name: name.clone(),
+                    from_env_file: secret.from_env_file,
+                    keys: secret.keys,
+                    generate: secret.generate,
+                    source_dir: None,
                 });
             }
         }
@@ -459,6 +512,7 @@ impl Manifest {
             },
             cache: CacheConfig::default(),
             workloads,
+            secrets,
             ci: CiConfig::default(),
         })
     }
@@ -577,6 +631,40 @@ impl Manifest {
             }
         }
 
+        let mut secret_names = HashSet::new();
+        for secret in &self.secrets {
+            validate_identifier("secrets.name", &secret.name, 62)?;
+            if !secret_names.insert(secret.name.as_str()) {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "nom de secret dupliqué: {:?}",
+                    secret.name
+                )));
+            }
+            if secret.keys.is_empty() && secret.generate.is_empty() {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "secret {:?}: keys ou generate est requis",
+                    secret.name
+                )));
+            }
+            if !secret.keys.is_empty() && secret.from_env_file.is_none() {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "secret {:?}: from_env_file est requis avec keys",
+                    secret.name
+                )));
+            }
+        }
+        for workload in &self.workloads {
+            for secret in &workload.env_from {
+                let name = secret.strip_prefix("secret.").unwrap_or(secret);
+                if !secret_names.contains(name) {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "workload {:?}: secret {:?} inconnu",
+                        workload.name, secret
+                    )));
+                }
+            }
+        }
+
         let mut runner_names = HashSet::new();
         for runner in &self.ci.runners {
             runner.validate()?;
@@ -600,7 +688,19 @@ struct HclApp {
     #[serde(default)]
     routes: Vec<String>,
     #[serde(default)]
+    env_from: Vec<String>,
+    #[serde(default)]
     metrics: Option<WorkloadMetricsConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HclSecret {
+    #[serde(default)]
+    from_env_file: Option<String>,
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(default)]
+    generate: Vec<String>,
 }
 
 fn resolve_manifest_path(path: &Path) -> Result<std::path::PathBuf> {
@@ -1017,6 +1117,12 @@ app "api" {
     sync = "."
   }
 }
+
+secret "app" {
+  from_env_file = ".env"
+  keys          = ["DISCORD_CLIENT_ID"]
+  generate      = ["ENCRYPTION_KEY"]
+}
 "#;
 
         let manifest = Manifest::from_hcl(hcl).expect("HCL valide");
@@ -1035,6 +1141,8 @@ app "api" {
             manifest.workloads[0].routes,
             ["api.disblock.oasys", "hooks.disblock.oasys"]
         );
+        assert_eq!(manifest.secrets[0].name, "app");
+        assert_eq!(manifest.secrets[0].generate, ["ENCRYPTION_KEY"]);
     }
 
     #[test]

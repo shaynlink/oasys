@@ -125,6 +125,23 @@ keys for each project/environment. `env apply` installs the shared backends the
 manifest needs, updates the DNS routes, waits for PostgreSQL and Valkey to be
 ready, then provisions the project on them before applying its manifests:
 
+```hcl
+secret "app" {
+  from_env_file = ".env"
+  keys          = ["DISCORD_CLIENT_ID", "DISCORD_CLIENT_SECRET"]
+  generate      = ["ENCRYPTION_KEY"]
+}
+
+app "api" {
+  image    = "example/api:dev"
+  port     = 8080
+  env_from = ["secret.app"]
+}
+```
+
+Oasys imports only the named keys. Generated values are retained in its local
+control-plane state and are not printed in plans, logs, or command output.
+
 - PostgreSQL: role `u_<project>_<environment>`, database
   `db_<project>_<environment>`, connection limit, and extensions;
 - Valkey: ACL user `u_<project>_<environment>` restricted to
