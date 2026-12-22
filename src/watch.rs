@@ -11,6 +11,55 @@ use std::fs;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Watches the project's pods and prints only state changes.
+pub fn watch_workloads(
+    paths: &OasysPaths,
+    manifest: &Manifest,
+    poll_interval: Duration,
+) -> Result<()> {
+    let client =
+        OasysKubeClient::connect_kubeconfig(&paths.root.join("cri/kubeconfig"), "oasys-cri")?;
+    let mut previous = workload_snapshot(&client, manifest)?;
+    print_workloads(&previous);
+    println!("[watch] surveillance active; Ctrl-C arrête la surveillance");
+    loop {
+        thread::sleep(poll_interval);
+        let next = workload_snapshot(&client, manifest)?;
+        if next != previous {
+            print_workloads(&next);
+            previous = next;
+        }
+    }
+}
+
+fn workload_snapshot(
+    client: &OasysKubeClient,
+    manifest: &Manifest,
+) -> Result<BTreeMap<String, String>> {
+    client
+        .list_pods(&manifest.namespace())?
+        .into_iter()
+        .map(|pod| {
+            Ok((
+                pod.name,
+                format!(
+                    "{} {}/{} restarts={}",
+                    pod.phase, pod.ready_containers, pod.total_containers, pod.restarts
+                ),
+            ))
+        })
+        .collect()
+}
+
+fn print_workloads(snapshot: &BTreeMap<String, String>) {
+    if snapshot.is_empty() {
+        println!("[watch] aucun pod dans le namespace");
+    }
+    for (name, status) in snapshot {
+        println!("[watch] {name}: {status}");
+    }
+}
+
 pub fn watch_secrets(
     paths: &OasysPaths,
     manifest: &Manifest,

@@ -32,10 +32,7 @@ pub enum Command {
         action: TunnelCommand,
     },
     /// Observe project resources; `watch secrets` reloads declared app secrets
-    Watch {
-        #[command(subcommand)]
-        action: WatchCommand,
-    },
+    Watch(WatchArgs),
     /// Gestion de la Root CA locale et des certificats TLS SAN
     Ca {
         #[command(subcommand)]
@@ -355,6 +352,18 @@ pub enum WatchCommand {
         #[arg(long, default_value_t = 500)]
         poll_ms: u64,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct WatchArgs {
+    /// Path to the project manifest when watching pods
+    #[arg(short, long, default_value = "oasys.yaml")]
+    pub file: PathBuf,
+    /// Poll interval for pod status, in milliseconds
+    #[arg(long, default_value_t = 1000)]
+    pub poll_ms: u64,
+    #[command(subcommand)]
+    pub action: Option<WatchCommand>,
 }
 
 #[derive(Debug, Subcommand)]

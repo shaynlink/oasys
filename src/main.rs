@@ -104,7 +104,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Validate(_) => "validate",
         Command::Dev(_) => "dev",
         Command::Tunnel { .. } => "tunnel",
-        Command::Watch { .. } => "watch",
+        Command::Watch(_) => "watch",
         Command::Ca { .. } => "ca",
         Command::Device { .. } => "device",
         Command::Login { .. } => "login",
@@ -211,13 +211,21 @@ fn run_cli(cli: Cli) -> Result<()> {
                 tunnel::run_quick(&manifest, &name)?;
             }
         },
-        Command::Watch { action } => match action {
-            WatchCommand::Secrets { file, poll_ms } => {
+        Command::Watch(args) => match args.action {
+            Some(WatchCommand::Secrets { file, poll_ms }) => {
                 let manifest = Manifest::load(&file)?;
                 watch::watch_secrets(
                     &paths,
                     &manifest,
                     std::time::Duration::from_millis(poll_ms.max(100)),
+                )?;
+            }
+            None => {
+                let manifest = Manifest::load(&args.file)?;
+                watch::watch_workloads(
+                    &paths,
+                    &manifest,
+                    std::time::Duration::from_millis(args.poll_ms.max(100)),
                 )?;
             }
         },
