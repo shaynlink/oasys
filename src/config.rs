@@ -340,10 +340,32 @@ pub struct WorkloadConfig {
     /// Named Oasys application Secrets injected into this workload.
     #[serde(default)]
     pub env_from: Vec<String>,
+    /// Development loop configuration, interpreted by `oasys dev`.
+    #[serde(default)]
+    pub dev: Option<DevConfig>,
     /// Metrics are opt-in: a workload is not scraped unless it exposes a
     /// Prometheus-compatible endpoint.
     #[serde(default)]
     pub metrics: Option<WorkloadMetricsConfig>,
+}
+
+/// Commands and paths Oasys needs to run a workload's development loop.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DevConfig {
+    /// Source directory relative to the project manifest.
+    pub sync: String,
+    #[serde(default)]
+    pub watch: Vec<String>,
+    #[serde(default)]
+    pub ignore: Vec<String>,
+    #[serde(default)]
+    pub install: Vec<String>,
+    #[serde(default)]
+    pub build: Vec<String>,
+    #[serde(default)]
+    pub migrate: Vec<String>,
+    /// Long-running command started after a successful build and migration.
+    pub run: Vec<String>,
 }
 
 /// Project secret material imported from a local env file or generated once by Oasys.
@@ -478,6 +500,7 @@ impl Manifest {
                     replicas: app.replicas.unwrap_or_else(default_one),
                     routes,
                     env_from: app.env_from,
+                    dev: app.dev,
                     metrics: app.metrics,
                 });
             }
@@ -629,6 +652,37 @@ impl Manifest {
             for route in &w.routes {
                 validate_dns_name(route)?;
             }
+            if let Some(dev) = &w.dev {
+                if dev.sync.trim().is_empty() {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "workload {:?}: dev.sync est requis",
+                        w.name
+                    )));
+                }
+                if dev
+                    .run
+                    .first()
+                    .is_none_or(|command| command.trim().is_empty())
+                {
+                    return Err(ConfigError::InvalidHcl(format!(
+                        "workload {:?}: dev.run est requis",
+                        w.name
+                    )));
+                }
+                for (field, command) in [
+                    ("install", &dev.install),
+                    ("build", &dev.build),
+                    ("migrate", &dev.migrate),
+                    ("run", &dev.run),
+                ] {
+                    if command.iter().any(|argument| argument.contains('\0')) {
+                        return Err(ConfigError::InvalidHcl(format!(
+                            "workload {:?}: dev.{field} contient un NUL",
+                            w.name
+                        )));
+                    }
+                }
+            }
         }
 
         let mut secret_names = HashSet::new();
@@ -689,6 +743,8 @@ struct HclApp {
     routes: Vec<String>,
     #[serde(default)]
     env_from: Vec<String>,
+    #[serde(default)]
+    dev: Option<DevConfig>,
     #[serde(default)]
     metrics: Option<WorkloadMetricsConfig>,
 }
@@ -1115,6 +1171,7 @@ app "api" {
   # This is intentionally ignored by the v1 renderer until `oasys dev` owns it.
   dev {
     sync = "."
+    run  = ["/cache/disblock-server"]
   }
 }
 
@@ -1143,6 +1200,10 @@ secret "app" {
         );
         assert_eq!(manifest.secrets[0].name, "app");
         assert_eq!(manifest.secrets[0].generate, ["ENCRYPTION_KEY"]);
+        assert_eq!(
+            manifest.workloads[0].dev.as_ref().unwrap().run[0],
+            "/cache/disblock-server"
+        );
     }
 
     #[test]
