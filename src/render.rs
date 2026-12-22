@@ -1,6 +1,6 @@
 use crate::config::Manifest;
 use crate::dns::DnsStore;
-use crate::internal_db::{InternalDb, SPACE_ENVIRONMENTS, SPACE_PROJECT_SECRETS};
+use crate::internal_db::{InternalDb, SPACE_ENVIRONMENTS};
 use crate::kube_client::OasysKubeClient;
 use crate::network::{render_network_manifests, without_cilium_policies};
 use crate::pki::{init_root_ca, issue_domain_cert};
@@ -122,10 +122,18 @@ fn render_project_secrets(
             Some(path) => read_env_file(&path)?,
             None => BTreeMap::new(),
         };
-        let state_id = format!("{namespace}/{}", secret.name);
-        let mut generated: GeneratedProjectSecret = db
-            .get_json(SPACE_PROJECT_SECRETS, &state_id)?
-            .unwrap_or_default();
+        let state_path = paths.generated_secret_file(&namespace, &secret.name);
+        let mut generated = if state_path.exists() {
+            serde_json::from_str(&fs::read_to_string(&state_path).with_context(|| {
+                format!(
+                    "Lecture du secret généré impossible: {}",
+                    state_path.display()
+                )
+            })?)
+            .with_context(|| format!("Secret généré invalide: {}", state_path.display()))?
+        } else {
+            GeneratedProjectSecret::default()
+        };
         let mut values = BTreeMap::new();
 
         for key in &secret.keys {
@@ -147,7 +155,7 @@ fn render_project_secrets(
             values.insert(key.clone(), value.clone());
         }
         if !secret.generate.is_empty() {
-            db.put_json(SPACE_PROJECT_SECRETS, &state_id, &generated)?;
+            write_secret_file(&state_path, &serde_json::to_string(&generated)?)?;
         }
 
         let resource_name = app_secret_resource_name(&secret.name);
@@ -875,6 +883,16 @@ app "api" {
         let second = render_project_secrets(&paths, &manifest).unwrap();
         assert_eq!(first, second, "generated secret must not rotate on render");
         assert!(first[0].1.contains("name: oasys-app-app"));
+        let stored = paths.generated_secret_file(&manifest.namespace(), "app");
+        assert!(stored.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(stored).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
 
         let workload = render_workloads_yaml(
             &manifest,

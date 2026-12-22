@@ -139,8 +139,9 @@ app "api" {
 }
 ```
 
-Oasys imports only the named keys. Generated values are retained in its local
-control-plane state and are not printed in plans, logs, or command output.
+Oasys imports only the named keys. Generated values are retained in dedicated
+`~/.oasys/secrets` files with mode `0600`; they are not printed in plans, logs,
+or command output.
 
 - PostgreSQL: role `u_<project>_<environment>`, database
   `db_<project>_<environment>`, connection limit, and extensions;
