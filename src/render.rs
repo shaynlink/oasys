@@ -542,16 +542,20 @@ fn render_workloads_yaml(
         let mut mounts = Vec::new();
         let mut volumes = Vec::new();
         if manifest.domain.tls {
-            env_entries.push("            - name: SSL_CERT_FILE\n              value: /etc/oasys/ca/oasys-root-ca.crt".to_string());
-            env_entries.push("            - name: NODE_EXTRA_CA_CERTS\n              value: /etc/oasys/ca/oasys-root-ca.crt".to_string());
-            env_entries.push("            - name: REQUESTS_CA_BUNDLE\n              value: /etc/oasys/ca/oasys-root-ca.crt".to_string());
+            for name in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"] {
+                if !w.env.contains_key(name) {
+                    env_entries.push(format!(
+                        "            - name: {name}\n              value: /etc/oasys/ca/oasys-root-ca.crt"
+                    ));
+                }
+            }
             mounts.push("            - name: oasys-ca\n              mountPath: /etc/oasys/ca\n              readOnly: true".to_string());
             volumes.push(
                 "        - name: oasys-ca\n          configMap:\n            name: oasys-ca-bundle"
                     .to_string(),
             );
         }
-        if w.dev.is_some() {
+        if let Some(dev) = &w.dev {
             mounts.push("            - name: oasys-workspace\n              mountPath: /workspace\n              readOnly: true".to_string());
             mounts.push("            - name: oasys-dev\n              mountPath: /oasys-dev\n              readOnly: true".to_string());
             volumes.push(format!(
@@ -561,6 +565,16 @@ fn render_workloads_yaml(
                 "        - name: oasys-dev\n          configMap:\n            name: oasys-dev-{}\n            defaultMode: 0555",
                 w.name
             ));
+            for cache in &dev.caches {
+                mounts.push(format!(
+                    "            - name: oasys-cache-{}\n              mountPath: {}",
+                    cache.name, cache.mount_path
+                ));
+                volumes.push(format!(
+                    "        - name: oasys-cache-{}\n          emptyDir: {{}}",
+                    cache.name
+                ));
+            }
         }
         let mounts_block = if mounts.is_empty() {
             String::new()
@@ -580,22 +594,50 @@ fn render_workloads_yaml(
             ""
         };
         let resources_block = w.resources.as_ref().map_or_else(String::new, |resources| {
-            let quantities = [
-                ("cpu", resources.cpu.as_deref()),
-                ("memory", resources.memory.as_deref()),
-            ]
-            .into_iter()
-            .filter_map(|(name, value)| value.map(|value| (name, yaml_string(value))))
-            .map(|(name, value)| format!("              {name}: {value}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-            if quantities.is_empty() {
+            let defaults =
+                render_resource_quantities(resources.cpu.as_deref(), resources.memory.as_deref());
+            let requests = resources.requests.as_ref().map_or_else(
+                || defaults.clone(),
+                |values| {
+                    render_resource_quantities(values.cpu.as_deref(), values.memory.as_deref())
+                },
+            );
+            let limits = resources.limits.as_ref().map_or_else(
+                || defaults.clone(),
+                |values| {
+                    render_resource_quantities(values.cpu.as_deref(), values.memory.as_deref())
+                },
+            );
+            if requests.is_empty() && limits.is_empty() {
                 String::new()
             } else {
                 format!(
-                    "          resources:\n            requests:\n{quantities}\n            limits:\n{quantities}\n"
+                    "          resources:\n            requests:\n{requests}\n            limits:\n{limits}\n"
                 )
             }
+        });
+        let strategy_block = w.strategy.as_ref().map_or_else(String::new, |strategy| {
+            let mut rolling = String::new();
+            if let Some(max_surge) = strategy.max_surge {
+                rolling.push_str(&format!("      maxSurge: {max_surge}\n"));
+            }
+            if let Some(max_unavailable) = strategy.max_unavailable {
+                rolling.push_str(&format!("      maxUnavailable: {max_unavailable}\n"));
+            }
+            if rolling.is_empty() {
+                String::new()
+            } else {
+                format!("  strategy:\n    type: RollingUpdate\n    rollingUpdate:\n{rolling}")
+            }
+        });
+        let readiness_block = w.readiness.as_ref().map_or_else(String::new, |readiness| {
+            format!(
+                "          readinessProbe:\n            httpGet:\n              path: {}\n              port: {}\n            periodSeconds: {}\n            timeoutSeconds: {}\n",
+                yaml_string(&readiness.path),
+                readiness.port.unwrap_or(w.port),
+                readiness.period_seconds,
+                readiness.timeout_seconds,
+            )
         });
         let env_block = format!("          env:\n{}\n", env_entries.join("\n"));
 
@@ -630,7 +672,7 @@ fn render_workloads_yaml(
         };
 
         docs.push(format!(
-            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  replicas: {replicas}\n  selector:\n    matchLabels:\n      app: {name}\n  template:\n    metadata:\n      labels:\n        app: {name}\n        oasys.dev/project: {project}\n        oasys.dev/environment: {env_name}\n{annotations_block}    spec:\n      containers:\n        - name: {name}\n          image: {image}\n{dev_command}{resources_block}          ports:\n            - containerPort: {port}\n{env_block}{env_from}{ca_mount}{ca_vol}---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  selector:\n    app: {name}\n  ports:\n    - port: {port}\n      targetPort: {port}",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  replicas: {replicas}\n{strategy_block}  selector:\n    matchLabels:\n      app: {name}\n  template:\n    metadata:\n      labels:\n        app: {name}\n        oasys.dev/project: {project}\n        oasys.dev/environment: {env_name}\n{annotations_block}    spec:\n      containers:\n        - name: {name}\n          image: {image}\n{dev_command}{resources_block}          ports:\n            - containerPort: {port}\n{readiness_block}{env_block}{env_from}{ca_mount}{ca_vol}---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  selector:\n    app: {name}\n  ports:\n    - port: {port}\n      targetPort: {port}",
             name = w.name,
             project = manifest.project,
             env_name = manifest.environment,
@@ -639,6 +681,8 @@ fn render_workloads_yaml(
             port = w.port,
             annotations_block = annotations_block,
             resources_block = resources_block,
+            strategy_block = strategy_block,
+            readiness_block = readiness_block,
         ));
 
         for host in &w.routes {
@@ -674,6 +718,15 @@ fn shell_quote(argument: &str) -> String {
 
 fn yaml_string(value: &str) -> String {
     serde_json::to_string(value).expect("a string always serializes to JSON")
+}
+
+fn render_resource_quantities(cpu: Option<&str>, memory: Option<&str>) -> String {
+    [("cpu", cpu), ("memory", memory)]
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|value| (name, yaml_string(value))))
+        .map(|(name, value)| format!("              {name}: {value}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn shell_command(command: &[String]) -> String {
@@ -1006,11 +1059,25 @@ app "api" {
   port = 8080
   env_from = ["secret.app"]
   resources {
-    cpu = "500m"
-    memory = "512Mi"
+    requests {
+      cpu = "500m"
+      memory = "512Mi"
+    }
+    limits {
+      cpu = "4"
+      memory = "3Gi"
+    }
+  }
+  strategy {
+    max_surge = 0
+    max_unavailable = 1
+  }
+  readiness {
+    path = "/health"
   }
   dev {
     sync = "."
+    caches = [{ name = "build", mount_path = "/cache" }]
     run = ["/cache/api"]
   }
 }
@@ -1049,7 +1116,15 @@ app "api" {
         assert!(
             workload.contains("resources:\n            requests:\n              cpu: \"500m\"")
         );
-        assert!(workload.contains("memory: \"512Mi\""));
+        assert!(
+            workload.contains("limits:\n              cpu: \"4\"\n              memory: \"3Gi\"")
+        );
+        assert!(workload.contains("maxSurge: 0"));
+        assert!(
+            workload
+                .contains("readinessProbe:\n            httpGet:\n              path: \"/health\"")
+        );
+        assert!(workload.contains("name: oasys-cache-build\n              mountPath: /cache"));
         assert!(workload.contains("name: oasys-workspace"));
         assert!(workload.contains("path: /var/lib/oasys/hostpaths/disblock-dev"));
         assert!(workload.contains("kind: ConfigMap\nmetadata:\n  name: oasys-dev-api"));

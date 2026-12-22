@@ -345,6 +345,12 @@ pub struct WorkloadConfig {
     /// CPU and memory allocated to the workload container.
     #[serde(default)]
     pub resources: Option<WorkloadResources>,
+    /// Rolling-update settings. `max_surge = 0` prevents duplicate webhook consumers.
+    #[serde(default)]
+    pub strategy: Option<WorkloadStrategy>,
+    /// HTTP readiness check evaluated by Kubernetes before routing traffic.
+    #[serde(default)]
+    pub readiness: Option<WorkloadReadinessConfig>,
     /// Development loop configuration, interpreted by `oasys dev`.
     #[serde(default)]
     pub dev: Option<DevConfig>,
@@ -356,10 +362,43 @@ pub struct WorkloadConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkloadResources {
+    /// Shorthand applied to both requests and limits when the explicit sections
+    /// below are omitted.
     #[serde(default)]
     pub cpu: Option<String>,
     #[serde(default)]
     pub memory: Option<String>,
+    #[serde(default)]
+    pub requests: Option<WorkloadResourceQuantities>,
+    #[serde(default)]
+    pub limits: Option<WorkloadResourceQuantities>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct WorkloadResourceQuantities {
+    #[serde(default)]
+    pub cpu: Option<String>,
+    #[serde(default)]
+    pub memory: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkloadStrategy {
+    #[serde(default)]
+    pub max_surge: Option<u32>,
+    #[serde(default)]
+    pub max_unavailable: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkloadReadinessConfig {
+    pub path: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default = "default_probe_period_seconds")]
+    pub period_seconds: u32,
+    #[serde(default = "default_probe_timeout_seconds")]
+    pub timeout_seconds: u32,
 }
 
 /// Commands and paths Oasys needs to run a workload's development loop.
@@ -377,8 +416,17 @@ pub struct DevConfig {
     pub build: Vec<String>,
     #[serde(default)]
     pub migrate: Vec<String>,
+    /// Per-pod writable caches. Source workspaces stay read-only.
+    #[serde(default)]
+    pub caches: Vec<DevCacheConfig>,
     /// Long-running command started after a successful build and migration.
     pub run: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DevCacheConfig {
+    pub name: String,
+    pub mount_path: String,
 }
 
 /// Project secret material imported from a local env file or generated once by Oasys.
@@ -427,6 +475,14 @@ fn default_one() -> u32 {
 
 fn default_metrics_path() -> String {
     "/metrics".into()
+}
+
+fn default_probe_period_seconds() -> u32 {
+    5
+}
+
+fn default_probe_timeout_seconds() -> u32 {
+    5
 }
 
 fn default_pg_conn_limit() -> u32 {
@@ -515,6 +571,8 @@ impl Manifest {
                     env_from: app.env_from,
                     env: app.env,
                     resources: app.resources,
+                    strategy: app.strategy,
+                    readiness: app.readiness,
                     dev: app.dev,
                     metrics: app.metrics,
                 });
@@ -697,6 +755,40 @@ impl Manifest {
                         )));
                     }
                 }
+                let mut cache_names = HashSet::new();
+                let mut cache_mounts = HashSet::new();
+                for cache in &dev.caches {
+                    validate_identifier("workloads.dev.caches.name", &cache.name, 50)?;
+                    if !cache_names.insert(cache.name.as_str()) {
+                        return Err(ConfigError::InvalidHcl(format!(
+                            "workload {:?}: cache {:?} est dupliqué",
+                            w.name, cache.name
+                        )));
+                    }
+                    if !cache.mount_path.starts_with('/')
+                        || matches!(
+                            cache.mount_path.as_str(),
+                            "/workspace" | "/oasys-dev" | "/etc/oasys/ca"
+                        )
+                        || !cache_mounts.insert(cache.mount_path.as_str())
+                    {
+                        return Err(ConfigError::InvalidHcl(format!(
+                            "workload {:?}: cache.mount_path invalide ou dupliqué: {:?}",
+                            w.name, cache.mount_path
+                        )));
+                    }
+                }
+            }
+            if let Some(readiness) = &w.readiness
+                && (readiness.path.trim().is_empty()
+                    || readiness.port == Some(0)
+                    || readiness.period_seconds == 0
+                    || readiness.timeout_seconds == 0)
+            {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "workload {:?}: readiness invalide",
+                    w.name
+                )));
             }
         }
 
@@ -762,6 +854,10 @@ struct HclApp {
     env: BTreeMap<String, String>,
     #[serde(default)]
     resources: Option<WorkloadResources>,
+    #[serde(default)]
+    strategy: Option<WorkloadStrategy>,
+    #[serde(default)]
+    readiness: Option<WorkloadReadinessConfig>,
     #[serde(default)]
     dev: Option<DevConfig>,
     #[serde(default)]
@@ -1188,13 +1284,28 @@ app "api" {
   routes = ["api.disblock.oasys"]
 
   resources {
-    cpu    = "1"
-    memory = "1Gi"
+    requests {
+      cpu    = "500m"
+      memory = "1Gi"
+    }
+    limits {
+      cpu    = "6"
+      memory = "6Gi"
+    }
   }
 
-  # This is intentionally ignored by the v1 renderer until `oasys dev` owns it.
+  strategy {
+    max_surge       = 0
+    max_unavailable = 1
+  }
+
+  readiness {
+    path = "/api/health"
+  }
+
   dev {
     sync = "."
+    caches = [{ name = "cargo", mount_path = "/cache" }]
     run  = ["/cache/disblock-server"]
   }
 }
@@ -1229,9 +1340,20 @@ secret "app" {
                 .resources
                 .as_ref()
                 .unwrap()
+                .limits
+                .as_ref()
+                .unwrap()
                 .memory
                 .as_deref(),
-            Some("1Gi")
+            Some("6Gi")
+        );
+        assert_eq!(
+            manifest.workloads[0].readiness.as_ref().unwrap().path,
+            "/api/health"
+        );
+        assert_eq!(
+            manifest.workloads[0].dev.as_ref().unwrap().caches[0].mount_path,
+            "/cache"
         );
         assert_eq!(
             manifest.workloads[0].dev.as_ref().unwrap().run[0],
