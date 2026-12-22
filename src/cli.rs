@@ -31,8 +31,6 @@ pub enum Command {
         #[command(subcommand)]
         action: TunnelCommand,
     },
-    /// Observe project resources; `watch secrets` reloads declared app secrets
-    Watch(WatchArgs),
     /// Isole un worktree Git dans son propre environnement de développement
     Branch {
         #[command(subcommand)]
@@ -117,6 +115,8 @@ pub enum Command {
         #[command(subcommand)]
         action: CriCommand,
     },
+    /// Suit en direct l'état du cluster, les métriques et les journaux ; notifie les erreurs
+    Watch(WatchArgs),
     /// Agents launchd qui gardent registre, cluster et gateway en marche (redémarrage inclus)
     Service {
         #[command(subcommand)]
@@ -147,6 +147,35 @@ pub enum Command {
         #[command(subcommand)]
         action: VmCommand,
     },
+}
+
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct WatchArgs {
+    #[command(subcommand)]
+    pub action: Option<WatchCommand>,
+    /// Ne suit que le namespace du projet décrit par ce manifeste (oasys.hcl ou oasys.yaml)
+    #[arg(short, long)]
+    pub file: Option<PathBuf>,
+    /// Ne suit que les pods de ce namespace (répétable) ; exclut les journaux d'infrastructure
+    #[arg(short, long)]
+    pub namespace: Vec<String>,
+    /// Ne suit que les sources dont le nom contient ce texte, ex. dex ou oasys-cri (répétable)
+    #[arg(short, long)]
+    pub source: Vec<String>,
+    /// Niveau minimal affiché ; « debug » ajoute les lignes d'information du kubelet et du
+    /// control plane
+    #[arg(short, long, value_enum, default_value = "info")]
+    pub level: crate::watch_logs::Level,
+    /// Dernières lignes de chaque source affichées au lancement
+    #[arg(long, default_value_t = 3)]
+    pub tail: usize,
+    /// Secondes entre deux relevés d'état et de métriques
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(1..))]
+    pub interval: u64,
+    /// N'envoie pas de notification macOS
+    #[arg(long)]
+    pub no_notify: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -369,25 +398,13 @@ pub enum TunnelCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum WatchCommand {
-    /// Watches imported env files and restarts only workloads consuming changed secrets
+    /// Recharge les secrets importés d'un fichier .env et ne redémarre que leurs workloads
     Secrets {
         #[arg(short, long, default_value = "oasys.yaml")]
         file: PathBuf,
         #[arg(long, default_value_t = 500)]
         poll_ms: u64,
     },
-}
-
-#[derive(Debug, Args)]
-pub struct WatchArgs {
-    /// Path to the project manifest when watching pods
-    #[arg(short, long, default_value = "oasys.yaml")]
-    pub file: PathBuf,
-    /// Poll interval for pod status, in milliseconds
-    #[arg(long, default_value_t = 1000)]
-    pub poll_ms: u64,
-    #[command(subcommand)]
-    pub action: Option<WatchCommand>,
 }
 
 #[derive(Debug, Subcommand)]

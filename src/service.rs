@@ -44,7 +44,7 @@ impl Agent {
         }
     }
 
-    fn log_name(self) -> &'static str {
+    pub fn log_name(self) -> &'static str {
         match self {
             Agent::Registry => "registry",
             Agent::Cluster => "cluster",
@@ -407,18 +407,25 @@ pub fn parse_print(output: &str) -> AgentState {
     state
 }
 
+/// État d'un agent, `None` s'il n'est pas chargé par launchd.
+pub fn agent_state(agent: Agent) -> Result<Option<AgentState>> {
+    let output = launchctl(&["print", &format!("{}/{}", domain(), agent.label())])?;
+    Ok(output
+        .status
+        .success()
+        .then(|| parse_print(&String::from_utf8_lossy(&output.stdout))))
+}
+
 pub fn status(paths: &OasysPaths) -> Result<()> {
     for agent in Agent::ALL {
         if !installed(agent) {
             println!("  {:<20} non installé", agent.label());
             continue;
         }
-        let output = launchctl(&["print", &format!("{}/{}", domain(), agent.label())])?;
-        if !output.status.success() {
+        let Some(state) = agent_state(agent)? else {
             println!("  {:<20} installé, non chargé", agent.label());
             continue;
-        }
-        let state = parse_print(&String::from_utf8_lossy(&output.stdout));
+        };
         let pid = state
             .pid
             .map(|pid| format!(" pid {pid}"))

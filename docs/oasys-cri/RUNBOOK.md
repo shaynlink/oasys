@@ -39,6 +39,7 @@
 ## Déboguer
 | Quoi | Où |
 |---|---|
+| Tout, en direct | `oasys watch` (état, métriques, journaux, notifications d'erreur) |
 | Démons hôtes | `~/.oasys/cri/logs/{oasys-vmd,oasys-cri,oasys-csi}.log` |
 | Control plane, kubelet | `~/.oasys/cri/logs/{oasys-cp,oasys-node}.log` |
 | Conteneurs | `~/.oasys/cri/pod-logs/<ns>_<pod>_<uid>/` (format CRI) |
@@ -47,6 +48,18 @@
 | CRI direct | `crictl -r unix://$HOME/.oasys/cri/run/cri.sock pods` |
 | Métriques | `curl 127.0.0.1:9465/metrics` |
 | eBPF d'un pod | annotation `oasys.dev/ebpf: gadget`, puis `ig` contre `tcp://<ip-du-pod>:7474` |
+
+`oasys watch` garde un panneau d'état en bas du terminal (API, nœud, pods, démons, CPU/RAM) et fait
+défiler les journaux au-dessus. Les journaux sont lus sur le disque du Mac : ils continuent quand
+l'API est injoignable. Une notification macOS part quand un démon ou agent s'arrête, quand l'API ou
+le nœud tombe, quand un pod échoue ou redémarre, et sur chaque nouvelle erreur des journaux (une même
+erreur n'est pas répétée avant 10 min, les rafales sont regroupées).
+```bash
+oasys watch                             # tout, à partir du niveau info
+oasys watch --level error               # erreurs seulement
+oasys watch -n oasys-auth -s dex        # un namespace, une source
+oasys watch --level debug --no-notify   # avec le détail du kubelet, sans notification
+```
 
 Pannes courantes :
 - **`oasys-vmd` quitte au démarrage** : binaire non signé avec l'entitlement de virtualisation
@@ -100,6 +113,9 @@ Une hibernation du Mac (batterie vide) arrête les VM : oasys-vmd les voit arrê
 `oasys cri run` redémarre tout le cluster (journal : « VM d'infrastructure arrêtée »). Les pods
 de Job (`restartPolicy: Never`) dont la VM a disparu restent bloqués : les supprimer, le Job les
 recrée.
+
+Quand macOS tue la VM d'un seul pod, oasys-cri le voit en 10 s et passe son sandbox à NOTREADY : le
+kubelet recrée le pod. Ses emptyDir repartent vides, comme après toute recréation du sandbox.
 
 1. Mac toujours éveillé, relancé après une coupure de courant :
    ```bash

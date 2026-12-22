@@ -521,9 +521,9 @@ impl Runtime {
         Ok(())
     }
 
-    /// Réaligne l'état persisté sur les VM réelles au démarrage (I5).
-    pub async fn recover(self: &Arc<Self>) -> Result<()> {
-        let vms = self
+    /// VM de pods connues d'oasys-vmd et leur état réel.
+    async fn observe_vms(&self) -> Result<Vec<VmObservation>> {
+        Ok(self
             .vmd
             .list_vms(HashMap::from([(VM_LABEL.to_string(), "true".to_string())]))
             .await?
@@ -535,7 +535,57 @@ impl Runtime {
                     running: vm.state == proto::VmState::Running as i32,
                 })
             })
-            .collect::<Vec<_>>();
+            .collect())
+    }
+
+    /// Passe NOTREADY les sandboxes dont la VM s'est arrêtée sans `StopPodSandbox` (processus
+    /// Virtualization tué par macOS, par exemple). Sans cela, le kubelet recrée sans fin les
+    /// conteneurs dans une VM morte au lieu de recréer le pod. Renvoie les sandboxes perdues.
+    pub async fn retire_lost_sandboxes(&self) -> Result<Vec<String>> {
+        // Les sandboxes sont lues avant les VM : une VM démarrée entre les deux n'est pas perdue.
+        let sandboxes = self.state.sandboxes()?;
+        let candidates = reconcile(&sandboxes, &[], &self.observe_vms().await?).mark_not_ready;
+        let mut lost = Vec::new();
+        for id in candidates {
+            let _guard = self.lock(&id).await;
+            // Un arrêt ou une suppression a pu se terminer pendant l'attente du verrou.
+            let Some(mut record) = self.state.sandbox(&id)? else {
+                continue;
+            };
+            let vms = self.observe_vms().await?;
+            if reconcile(std::slice::from_ref(&record), &[], &vms)
+                .mark_not_ready
+                .is_empty()
+            {
+                continue;
+            }
+            for container in self.state.containers()?.into_iter().filter(|c| {
+                c.sandbox_id == id
+                    && matches!(c.state, ContainerState::Running | ContainerState::Created)
+            }) {
+                let updated = self.state.update_container(&container.id, |c| {
+                    c.state = ContainerState::Exited;
+                    c.finished_at_ns = now_ns();
+                    c.exit_code = 255;
+                    c.reason = "Unknown".into();
+                    c.message = "VM du pod arrêtée de façon inattendue".into();
+                })?;
+                if let Some(updated) = updated {
+                    self.emit(&updated, cri::ContainerEventType::ContainerStoppedEvent);
+                }
+            }
+            self.ipam.release(&id)?;
+            record.state = SandboxState::NotReady;
+            self.state.put_sandbox(&record)?;
+            tracing::warn!(sandbox = %id, pod = %format!("{}/{}", record.namespace, record.name), "VM du pod arrêtée de façon inattendue, sandbox à recréer");
+            lost.push(id);
+        }
+        Ok(lost)
+    }
+
+    /// Réaligne l'état persisté sur les VM réelles au démarrage (I5).
+    pub async fn recover(self: &Arc<Self>) -> Result<()> {
+        let vms = self.observe_vms().await?;
         let plan = reconcile(&self.state.sandboxes()?, &self.state.containers()?, &vms);
         for id in &plan.delete_vms {
             tracing::info!(vm = %id, "VM orpheline supprimée");

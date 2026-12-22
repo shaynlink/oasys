@@ -35,6 +35,10 @@ mod tunnel;
 mod upgrade;
 mod vm_images;
 mod watch;
+mod watch_alerts;
+mod watch_logs;
+mod watch_secrets;
+mod watch_state;
 
 use anyhow::{Result, bail};
 use clap::{Parser, ValueEnum};
@@ -211,24 +215,6 @@ fn run_cli(cli: Cli) -> Result<()> {
             TunnelCommand::Quick { name, file } => {
                 let manifest = Manifest::load(&file)?;
                 tunnel::run_quick(&manifest, &name)?;
-            }
-        },
-        Command::Watch(args) => match args.action {
-            Some(WatchCommand::Secrets { file, poll_ms }) => {
-                let manifest = Manifest::load(&file)?;
-                watch::watch_secrets(
-                    &paths,
-                    &manifest,
-                    std::time::Duration::from_millis(poll_ms.max(100)),
-                )?;
-            }
-            None => {
-                let manifest = Manifest::load(&args.file)?;
-                watch::watch_workloads(
-                    &paths,
-                    &manifest,
-                    std::time::Duration::from_millis(args.poll_ms.max(100)),
-                )?;
             }
         },
         Command::Branch { action } => match action {
@@ -1000,6 +986,35 @@ fn run_cli(cli: Cli) -> Result<()> {
                 },
             )?,
             CriCommand::Status => cri_cluster::status(&paths)?,
+        },
+        Command::Watch(args) => match args.action {
+            Some(WatchCommand::Secrets { file, poll_ms }) => {
+                let manifest = Manifest::load(&file)?;
+                watch_secrets::watch_secrets(
+                    &paths,
+                    &manifest,
+                    std::time::Duration::from_millis(poll_ms.max(100)),
+                )?;
+            }
+            None => {
+                let mut namespaces = args.namespace;
+                if let Some(file) = &args.file {
+                    namespaces.push(Manifest::load(file)?.namespace());
+                }
+                watch::watch(
+                    &paths,
+                    watch::WatchOptions {
+                        filter: watch_logs::LogFilter {
+                            namespaces,
+                            sources: args.source,
+                        },
+                        level: args.level,
+                        history: args.tail,
+                        interval: std::time::Duration::from_secs(args.interval),
+                        notify: !args.no_notify,
+                    },
+                )?;
+            }
         },
         Command::Service { action } => match action {
             ServiceCommand::Install {
