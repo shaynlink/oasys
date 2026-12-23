@@ -47,16 +47,21 @@ public enum VirtualizationProcesses {
         }
         guard count > 0 else { return [] }
         var result = Set<Int32>()
-        var name = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        // `proc_name` tronque à 31 caractères : seul le chemin identifie le processus.
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         for pid in pids.prefix(Int(count)) where pid > 0 {
-            let length = proc_name(pid, &name, UInt32(name.count))
+            let length = proc_pidpath(pid, &path, UInt32(path.count))
             guard length > 0 else { continue }
-            let decoded = name.prefix(Int(length)).map { UInt8(bitPattern: $0) }
-            if String(decoding: decoded, as: UTF8.self) == processName {
+            let decoded = String(decoding: path.prefix(Int(length)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            if isVirtualMachine(executable: decoded) {
                 result.insert(pid)
             }
         }
         return result
+    }
+
+    static func isVirtualMachine(executable: String) -> Bool {
+        executable.hasSuffix("/\(processName)")
     }
 
     /// Empreinte mémoire physique et énergie cumulée (nJ) du processus XPC d'une VM.

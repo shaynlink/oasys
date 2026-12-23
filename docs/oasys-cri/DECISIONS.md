@@ -306,3 +306,27 @@ mémoire vides), et `stats/summary` prenait CPU et mémoire chez cAdvisor (zéro
 L'API CRI ne transporte que des entiers : le temps CPU est en secondes entières (comme chez
 containerd), `rate()` est grossier pour un conteneur presque inactif. Les descripteurs sont lus
 une fois au démarrage du kubelet.
+
+## ADR-018 — Mémoire inutilisée des VM Linux rendue à macOS
+### Contexte
+Une page touchée par l'invité reste engagée côté Mac même après sa libération dans Linux : un pod
+limité à 6 Gi gardait 6 Gio après une compilation, pour moins de 0,5 Gio utiles. Vider le cache de
+l'invité ne suffit pas (empreinte inchangée), seul un ballon virtio rend les pages.
+### Décision
+- Chaque VM Linux reçoit un ballon virtio (extension `VZInstanceExtension` de Containerization).
+- oasys-vmd compare toutes les 30 s l'empreinte du processus de la VM à la mémoire utile de ses
+  conteneurs (cgroups : usage moins cache inactif). La cible est cette mémoire utile, plus 192 MiB
+  pour le système et 1/8 de la mémoire de la VM.
+- Il n'agit que si 256 MiB au moins sont à gagner et si la VM est calme : moins d'un cœur utilisé et
+  mémoire utile stable (64 MiB) entre deux relevés.
+- Le ballon est gonflé 20 s au plus, puis entièrement dégonflé. La VM garde donc sa limite : l'hôte
+  n'engage de nouveau la mémoire qu'à l'usage. Une seule VM est traitée à la fois, puis laissée au
+  repos 10 min (1 h si elle n'a presque rien rendu).
+- `--memory-reclaim-interval 0` désactive la récupération.
+### Conséquences
+- Une VM vide son cache de fichiers inactif : les premières relectures repassent par le disque.
+- Le cache actif compte comme utile (l'API de vminitd ne le distingue pas de la mémoire partagée,
+  dont dépend PostgreSQL) : le gain reste inférieur au maximum théorique.
+- Le noyau reprend des pages au ballon s'il manque de mémoire pendant la récupération.
+- Le processus d'une VM est reconnu par son chemin : `proc_name` tronque son nom à 31 caractères, si
+  bien que l'empreinte et l'énergie des pods n'étaient jamais mesurées.

@@ -4,6 +4,7 @@ import ContainerizationOCI
 import Foundation
 import Logging
 import Synchronization
+import Virtualization
 
 /// Points de montage fixes dans les VM.
 public enum GuestPaths {
@@ -84,13 +85,14 @@ public struct ContainerizationMachineFactory: MachineFactory {
 
         let bootLogDirectory = stateDirectory.appendingPathComponent("boot")
         try FileManager.default.createDirectory(at: bootLogDirectory, withIntermediateDirectories: true)
-        let configuration = VMConfiguration(
+        var configuration = VMConfiguration(
             cpus: Int(spec.cpus),
             memoryInBytes: spec.memoryMib * 1024 * 1024,
             interfaces: try spec.nics.map { try network.interface(for: $0) },
             mountsByID: mountsByID,
             bootLog: .file(path: bootLogDirectory.appendingPathComponent("\(spec.id).boot.log"), append: false)
         )
+        configuration.extensions = [MemoryBalloonExtension()]
         let instance = try manager.create(config: StandardVMConfig(configuration: configuration))
         return ContainerizationMachine(spec: spec, instance: instance, hostStateDirectory: vmState, logger: logger)
     }
@@ -136,6 +138,24 @@ public final class ContainerizationMachine: Machine {
             if !spec.dnsServers.isEmpty {
                 try await agent.configureDNS(
                     config: DNS(nameservers: spec.dnsServers, searchDomains: spec.dnsSearch), location: "/run")
+            }
+        }
+    }
+
+    public func setMemoryTarget(_ bytes: UInt64) async throws {
+        guard let vz = instance as? VZVirtualMachineInstance else {
+            throw VmdError.unsupported("ballon mémoire hors Virtualization.framework")
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            vz.vmQueue.async {
+                guard
+                    let balloon = vz.vzVirtualMachine.memoryBalloonDevices.first
+                        as? VZVirtioTraditionalMemoryBalloonDevice
+                else {
+                    return continuation.resume(throwing: VmdError.failedPrecondition("VM sans ballon mémoire"))
+                }
+                balloon.targetVirtualMachineMemorySize = bytes
+                continuation.resume()
             }
         }
     }

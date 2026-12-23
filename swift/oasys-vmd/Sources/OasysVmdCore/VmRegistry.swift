@@ -130,6 +130,16 @@ public actor VmRegistry {
         return (vm.machine, vm.spec)
     }
 
+    /// VM Linux démarrées, avec la mémoire qui leur est attribuée.
+    func runningLinuxMachines() async -> [String: (machine: any Machine, memoryBytes: UInt64)] {
+        for id in vms.keys {
+            await refresh(id)
+        }
+        return vms
+            .filter { $0.value.state == .running && $0.value.machine.guestOS == .linux }
+            .mapValues { ($0.machine, $0.spec.memoryMib << 20) }
+    }
+
     /// Une VM « running » que l'hyperviseur a arrêtée passe à `stopped` : elle n'est plus
     /// utilisable et doit être supprimée puis recréée.
     private func refresh(_ id: String) async {

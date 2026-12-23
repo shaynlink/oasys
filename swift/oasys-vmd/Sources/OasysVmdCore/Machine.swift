@@ -18,6 +18,8 @@ public protocol Machine: Sendable {
     func attachedDisk(_ id: String) -> AttachedFilesystem?
     /// PID hôte du processus XPC Virtualization qui exécute la VM, s'il est connu.
     var hostPid: Int32? { get }
+    /// Mémoire laissée à l'invité (ballon virtio) ; au plus celle du `VmSpec`.
+    func setMemoryTarget(_ bytes: UInt64) async throws
     /// Dossier hôte propre à la VM, visible en lecture seule dans la VM sous `GuestPaths.vmState`.
     var hostStateDirectory: URL { get }
     /// Système de l'invité : Linux (vminitd) ou macOS/Windows (`oasys-guest-agent`).
@@ -33,6 +35,10 @@ public protocol MachineFactory: Sendable {
 
 extension Machine {
     public var guestOS: Oasys_Vmd_V1_GuestOs { .linux }
+
+    public func setMemoryTarget(_ bytes: UInt64) async throws {
+        throw VmdError.unsupported("ballon mémoire hors invité Linux")
+    }
 
     public func guestAgentEndpoint() throws -> GuestAgentEndpoint {
         throw VmdError.unsupported("agent oasys-guest-agent sur un invité Linux (vminitd)")

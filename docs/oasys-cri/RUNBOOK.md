@@ -106,6 +106,14 @@ Pannes courantes :
   `~/.oasys/cri/infra`. Après un crash, le superviseur détecte cette erreur, effectue ce même
   nettoyage et recrée le cluster. Les volumes, la base kine et les images ne sont jamais effacés.
 
+### Mémoire des pod-VM
+oasys-vmd rend à macOS la mémoire que les VM Linux calmes n'utilisent plus (ADR-018). Chaque
+récupération est journalisée :
+
+```bash
+grep 'rendus à macOS' ~/.oasys/cri/logs/oasys-vmd.log
+```
+
 ## Infra permanente (launchd)
 Registre, cluster et gateway tournent en agents launchd de ta session : relancés s'ils tombent,
 redémarrés à l'ouverture de session. Avec FileVault, rien ne tourne avant le déverrouillage.
