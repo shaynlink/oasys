@@ -21,7 +21,17 @@ struct Project {
 }
 
 impl Project {
+    /// A project whose current context leads to the cluster of `oasys cri`.
     fn new() -> Self {
+        let project = Self::on_unknown_cluster();
+        fs::create_dir_all(project.home().join("cri")).expect("home");
+        project
+            .cluster
+            .write_kubeconfig(&project.home().join("cri/kubeconfig"));
+        project
+    }
+
+    fn on_unknown_cluster() -> Self {
         let cluster = FakeCluster::start();
         let dir = tempfile::tempdir().expect("tempdir");
         cluster.write_kubeconfig(&dir.path().join("kubeconfig"));
@@ -122,6 +132,7 @@ fn text(output: &Output) -> String {
 #[test]
 fn a_plan_changes_neither_the_cluster_nor_the_local_state() {
     let project = Project::new();
+    let before = project.home_files();
     let output = project.run(&project.main(), &["plan", "--check"]);
     let shown = text(&output);
     assert_eq!(output.status.code(), Some(2), "{shown}");
@@ -136,7 +147,7 @@ fn a_plan_changes_neither_the_cluster_nor_the_local_state() {
     }
     assert!(!shown.contains(CLIENT_SECRET));
     assert!(project.cluster.take_writes().is_empty());
-    assert!(!project.home().exists(), "plan a créé un état local");
+    assert_eq!(project.home_files(), before, "plan a créé un état local");
 
     project.ok(&project.main(), &["apply"]);
     project.cluster.take_writes();
@@ -150,6 +161,33 @@ fn a_plan_changes_neither_the_cluster_nor_the_local_state() {
     project.ok(&project.main(), &["env", "apply", "--dry-run"]);
     assert_eq!(project.home_files(), before);
     assert!(project.cluster.take_writes().is_empty());
+}
+
+#[test]
+fn a_cluster_foreign_to_oasys_is_refused_until_trusted() {
+    let project = Project::on_unknown_cluster();
+    for args in [&["plan"][..], &["apply"], &["env", "apply"]] {
+        let refused = project.run(&project.main(), args);
+        assert!(!refused.status.success(), "{args:?}");
+        let shown = text(&refused);
+        assert!(shown.contains("oasys cluster trust fake"), "{shown}");
+    }
+    assert!(!project.home().exists(), "un refus a créé un état local");
+    assert!(project.cluster.take_writes().is_empty());
+    assert!(
+        project
+            .cluster
+            .state()
+            .objects
+            .keys()
+            .all(|path| !path.contains(DEV))
+    );
+
+    let unknown = project.run(&project.main(), &["cluster", "trust", "absent"]);
+    assert!(!unknown.status.success());
+    project.ok(&project.main(), &["cluster", "trust", "fake"]);
+    project.ok(&project.main(), &["apply"]);
+    project.ok(&project.main(), &["plan", "--check"]);
 }
 
 #[test]

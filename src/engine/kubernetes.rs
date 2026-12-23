@@ -1,15 +1,17 @@
-//! Environments run by a Kubernetes cluster: `oasys cri`, or the one of the current context.
+//! Environments run by the Kubernetes cluster of the current context, which must be Oasys's own.
 
 use super::{Engine, ObserveRequest, Observers, PortForwards, ProjectPlan};
 use crate::config::Manifest;
 use crate::cri_infra::CriLayout;
 use crate::kube_client::OasysKubeClient;
+use crate::kube_target::project_context;
 use crate::reconcile;
 use crate::render::render_project_secrets;
 use crate::state::OasysPaths;
 use crate::watch_logs::LogFollower;
 use crate::watch_state::Poller;
 use anyhow::{Context, Result, bail};
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
@@ -17,25 +19,34 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct KubernetesEngine<'a> {
     paths: &'a OasysPaths,
+    /// Checked once: a context switched meanwhile does not divert a running command.
+    context: OnceCell<String>,
 }
 
 impl<'a> KubernetesEngine<'a> {
     pub fn new(paths: &'a OasysPaths) -> Self {
-        Self { paths }
+        Self {
+            paths,
+            context: OnceCell::new(),
+        }
     }
 
-    fn kubeconfig(&self) -> PathBuf {
-        self.paths.root.join("cri/kubeconfig")
+    fn context(&self) -> Result<&str> {
+        if let Some(context) = self.context.get() {
+            return Ok(context);
+        }
+        let context = project_context(self.paths)?;
+        Ok(self.context.get_or_init(|| context))
     }
 }
 
 impl Engine for KubernetesEngine<'_> {
     fn plan(&self, manifest: &Manifest) -> Result<ProjectPlan> {
-        reconcile::plan(self.paths, manifest)
+        reconcile::plan(self.paths, self.context()?, manifest)
     }
 
     fn apply(&self, manifest: &Manifest, prune: bool) -> Result<()> {
-        reconcile::apply(self.paths, manifest, prune)
+        reconcile::apply(self.paths, self.context()?, manifest, prune)
     }
 
     /// The only host directory pods may mount.
@@ -58,10 +69,12 @@ impl Engine for KubernetesEngine<'_> {
         else {
             return Ok(forwards);
         };
+        let context = self.context()?;
         for port in &local.expose_ports {
             let child = Command::new("kubectl")
-                .env("KUBECONFIG", self.kubeconfig())
                 .args([
+                    "--context",
+                    context,
                     "-n",
                     &manifest.namespace(),
                     "port-forward",
@@ -87,7 +100,7 @@ impl Engine for KubernetesEngine<'_> {
     }
 
     fn reload_secrets(&self, manifest: &Manifest, changed: &BTreeSet<&str>) -> Result<()> {
-        let client = OasysKubeClient::connect_kubeconfig(&self.kubeconfig(), "oasys-cri")?;
+        let client = OasysKubeClient::connect(Some(self.context()?))?;
         for (name, yaml) in render_project_secrets(self.paths, manifest)? {
             if changed.contains(name.as_str()) {
                 client.apply_yaml_str(&yaml)?;

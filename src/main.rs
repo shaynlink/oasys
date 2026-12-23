@@ -17,6 +17,7 @@ mod gateway_http;
 mod grafana;
 mod internal_db;
 mod kube_client;
+mod kube_target;
 mod login;
 mod network;
 mod pki;
@@ -513,7 +514,13 @@ fn run_cli(cli: Cli) -> Result<()> {
                 cluster.as_deref(),
                 dry_run,
             )?,
-            ClusterCommand::Down { name, dry_run } => cluster::cluster_down(&name, dry_run)?,
+            ClusterCommand::Down { name, dry_run } => {
+                cluster::cluster_down(&paths, &name, dry_run)?
+            }
+            ClusterCommand::Trust { context } => {
+                let server = kube_target::trust(&paths, &context)?;
+                println!("Cluster « {context} » ({server}) reconnu par Oasys.");
+            }
             ClusterCommand::Status => cluster::cluster_status()?,
         },
         Command::Env { action } => match action {

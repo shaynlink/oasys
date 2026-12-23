@@ -206,6 +206,7 @@ pub fn helm_install_args(
     manifest: &Manifest,
     runner: &RunnerConfig,
     values: &std::path::Path,
+    context: &str,
 ) -> Vec<String> {
     vec![
         "upgrade".into(),
@@ -214,6 +215,8 @@ pub fn helm_install_args(
         format!("{ARC_CHARTS}/{SCALE_SET_CHART}"),
         "--namespace".into(),
         manifest.namespace(),
+        "--kube-context".into(),
+        context.into(),
         "--create-namespace".into(),
         "--version".into(),
         ARC_VERSION.into(),

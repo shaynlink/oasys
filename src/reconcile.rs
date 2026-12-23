@@ -67,9 +67,9 @@ enum ObjectState {
     Current,
 }
 
-/// Compares the manifest with the cluster without changing either side.
-pub fn plan(paths: &OasysPaths, manifest: &Manifest) -> Result<ProjectPlan> {
-    let client = OasysKubeClient::connect(None)?;
+/// Compares the manifest with the cluster of a kubeconfig context without changing either side.
+pub fn plan(paths: &OasysPaths, context: &str, manifest: &Manifest) -> Result<ProjectPlan> {
+    let client = OasysKubeClient::connect(Some(context))?;
     let state = InternalDb::snapshot(paths)?;
     let inputs = ProjectInputs::preview(paths, manifest, state.as_ref())?;
     let mut plan = ProjectPlan {
@@ -148,8 +148,8 @@ pub fn plan(paths: &OasysPaths, manifest: &Manifest) -> Result<ProjectPlan> {
 
 /// Carries out what `plan` announces, and only that. Objects the manifest no longer declares are
 /// deleted on request (`prune`); databases and Valkey keys never are.
-pub fn apply(paths: &OasysPaths, manifest: &Manifest, prune: bool) -> Result<()> {
-    let client = OasysKubeClient::connect(None)?;
+pub fn apply(paths: &OasysPaths, context: &str, manifest: &Manifest, prune: bool) -> Result<()> {
+    let client = OasysKubeClient::connect(Some(context))?;
     let namespace = manifest.namespace();
     let mut changed = 0;
     let mut report = |line: String| {
@@ -164,7 +164,7 @@ pub fn apply(paths: &OasysPaths, manifest: &Manifest, prune: bool) -> Result<()>
             paths,
             &required,
             &PlatformInstallOptions {
-                cluster: None,
+                cluster: Some(context.to_string()),
                 tld: manifest.domain.tld.trim_start_matches('.').to_string(),
                 ignore_budget: false,
                 upgrade_requested: false,
@@ -221,14 +221,14 @@ pub fn apply(paths: &OasysPaths, manifest: &Manifest, prune: bool) -> Result<()>
             );
         }
         let file = bundle.output_dir.join(runner_values_file(runner));
-        run_helm(&helm_install_args(manifest, runner, &file), false)?;
+        run_helm(&helm_install_args(manifest, runner, &file, context), false)?;
         report(format!("~ helm/{name}"));
     }
 
     let orphans = orphans(&client, manifest, &documents, &releases)?;
     let kept = if prune {
         for orphan in &orphans {
-            orphan.delete(&client, &namespace)?;
+            orphan.delete(&client, context, &namespace)?;
             report(format!("- {}", orphan.resource()));
         }
         0
@@ -458,7 +458,7 @@ impl Orphan {
         }
     }
 
-    fn delete(&self, client: &OasysKubeClient, namespace: &str) -> Result<()> {
+    fn delete(&self, client: &OasysKubeClient, context: &str, namespace: &str) -> Result<()> {
         match self {
             Orphan::Object {
                 api_version,
@@ -466,7 +466,14 @@ impl Orphan {
                 name,
             } => client.delete_object(api_version, kind, namespace, name),
             Orphan::Release(name) => {
-                let args = ["uninstall", name, "--namespace", namespace];
+                let args = [
+                    "uninstall",
+                    name,
+                    "--namespace",
+                    namespace,
+                    "--kube-context",
+                    context,
+                ];
                 run_helm(&args.map(str::to_string), false)
             }
         }

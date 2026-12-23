@@ -605,6 +605,12 @@ pub enum ClusterCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Autorise les environnements de projet sur un cluster que tu as créé pour Oasys
+    /// (`cluster up` le fait déjà)
+    Trust {
+        /// Contexte du kubeconfig
+        context: String,
+    },
     /// Affiche l'état du runtime container et des clusters k8s
     Status,
 }

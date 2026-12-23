@@ -160,6 +160,19 @@ Objects that carry the project's labels but left the manifest are listed, and
 deleted only with `oasys apply --prune`. A database is never deleted. `oasys env
 apply` and `oasys env apply --dry-run` remain as aliases of `apply` and `plan`.
 
+### Which cluster receives an environment
+
+`plan`, `apply`, `dev`, and `watch secrets` use the current kubeconfig context,
+and refuse to send anything unless it leads to a cluster Oasys knows: the one of
+`oasys cri`, or one created by `oasys cluster up`. Clusters are recognised by
+their address and certificate authority, so a production context can never be
+used by accident, whatever its name. Clusters created by an older version of
+`oasys cluster up` must be recorded once:
+
+```bash
+oasys cluster trust oasys-dev
+```
+
 ### Application secrets
 
 ```hcl
