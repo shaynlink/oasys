@@ -10,6 +10,7 @@ use crate::services::{
 use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
 use anyhow::{Context, Result};
 use base64::Engine;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -197,6 +198,12 @@ fn certificate_names(manifest: &Manifest) -> (String, Vec<String>) {
     (primary, extra)
 }
 
+/// 256 random bits in standard base64: the form encryption libraries expect of a key, also usable as
+/// an opaque token.
+fn random_key() -> String {
+    base64::engine::general_purpose::STANDARD.encode(rand::rng().random::<[u8; 32]>())
+}
+
 /// Values of every application secret, never emitted to output. Generated keys live in the local
 /// control-plane state so re-rendering never rotates application encryption material.
 fn project_secrets(
@@ -242,7 +249,7 @@ fn project_secrets(
                 Missing::Generate => generated
                     .values
                     .entry(key.clone())
-                    .or_insert_with(|| crate::services::random_secret(43))
+                    .or_insert_with(random_key)
                     .clone(),
                 Missing::Placeholder => generated
                     .values
@@ -1184,7 +1191,12 @@ router "discord-interactions" {
         );
         assert!(first[0].1.contains("name: oasys-app-app"));
         let stored = paths.generated_secret_file(&manifest.namespace(), "app");
-        assert!(stored.exists());
+        let generated: GeneratedProjectSecret =
+            serde_json::from_str(&fs::read_to_string(&stored).unwrap()).unwrap();
+        let key = base64::engine::general_purpose::STANDARD
+            .decode(&generated.values["ENCRYPTION_KEY"])
+            .expect("base64");
+        assert_eq!(key.len(), 32);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

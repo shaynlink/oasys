@@ -123,6 +123,21 @@ cargo run -- env plan-services --file examples/hcl/oasys.hcl --write-env .env.oa
 for existing projects. Both isolate the namespace, PostgreSQL role, and Valkey
 keys for each project/environment.
 
+### HCL blocks
+
+| Block | Label | Describes |
+| --- | --- | --- |
+| `project` | project name, required | environment, domain, TLS |
+| `network`, `cache` | none | isolation and local ports; registry and package caches |
+| `postgres`, `valkey` (or `redis`), `nats`, `kafka`, `dapr`, `openfeature` | any, one block each | shared services, used only with `enabled = true` |
+| `app`, `secret`, `router`, `tunnel` | name | workloads, application secrets, webhook routes, public tunnels |
+| `runner` | `runs-on` name | auto-scaled GitHub Actions runners |
+
+An unknown block or attribute, a missing label, or a block declared twice is an
+error that names the culprit, so a typo cannot silently drop part of an
+environment. The [example](examples/hcl/oasys.hcl) shows every service, the cache,
+and runners.
+
 ### Plan, then apply
 
 ```bash
@@ -161,8 +176,8 @@ app "api" {
 }
 ```
 
-Oasys imports only the named keys. Generated values are retained in dedicated
-`~/.oasys/secrets` files with mode `0600`; they are not printed in plans, logs,
+Oasys imports only the named keys. Generated values are 32 random bytes in
+base64 (as `openssl rand -base64 32`), retained in dedicated `~/.oasys/secrets` files with mode `0600`; they are not printed in plans, logs,
 or command output.
 
 ### Temporary public webhook tunnel
