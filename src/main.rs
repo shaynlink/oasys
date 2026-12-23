@@ -11,6 +11,7 @@ mod dev;
 mod device;
 mod dns;
 mod doctor;
+mod engine;
 mod gateway;
 mod gateway_http;
 mod grafana;
@@ -54,6 +55,7 @@ use config::{
     ConfigError, Manifest, default_hcl_template, default_manifest_template, normalize_tld,
 };
 use dns::DnsStore;
+use engine::{Engine, kubernetes::KubernetesEngine};
 use gateway::GatewayOptions;
 use grafana::{GRAFANA_NAMESPACE, GrafanaBuildRecord, GrafanaBuildSpec, GrafanaDeploySpec};
 use internal_db::{
@@ -100,7 +102,7 @@ fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
     let cmd_tag = command_name(&cli.command);
     let res = run_cli(cli);
-    let pending = matches!(&res, Err(error) if error.is::<reconcile::PendingChanges>());
+    let pending = matches!(&res, Err(error) if error.is::<engine::PendingChanges>());
     let succeeded = res.is_ok() || pending;
     telemetry::emit_control_plane_span(cmd_tag, start.elapsed().as_millis(), succeeded);
     if pending {
@@ -235,6 +237,7 @@ fn command_name(cmd: &Command) -> &'static str {
 
 fn run_cli(cli: Cli) -> Result<()> {
     let paths = OasysPaths::resolve(cli.home.as_deref())?;
+    let engine = KubernetesEngine::new(&paths);
 
     match cli.command {
         Command::Doctor(args) => {
@@ -294,18 +297,18 @@ fn run_cli(cli: Cli) -> Result<()> {
             );
         }
         Command::Plan(args) => {
-            let plan = reconcile::plan(&paths, &Manifest::load(&args.file)?)?;
+            let plan = engine.plan(&Manifest::load(&args.file)?)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
                 println!("{plan}");
             }
             if args.check && !plan.changes.is_empty() {
-                return Err(reconcile::PendingChanges.into());
+                return Err(engine::PendingChanges.into());
             }
         }
         Command::Apply(args) => {
-            reconcile::apply(&paths, &Manifest::load(&args.file)?, args.prune)?;
+            engine.apply(&Manifest::load(&args.file)?, args.prune)?;
         }
         Command::Dev(DevArgs {
             file,
@@ -316,7 +319,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             let manifest = Manifest::load(&file)?;
             let project_dir = file.parent().unwrap_or_else(|| std::path::Path::new("."));
             dev::run(
-                &paths,
+                &engine,
                 &manifest,
                 project_dir,
                 dev::DevOptions {
@@ -529,9 +532,9 @@ fn run_cli(cli: Cli) -> Result<()> {
             EnvCommand::Apply { file, dry_run } => {
                 let manifest = Manifest::load(&file)?;
                 if dry_run {
-                    println!("{}", reconcile::plan(&paths, &manifest)?);
+                    println!("{}", engine.plan(&manifest)?);
                 } else {
-                    reconcile::apply(&paths, &manifest, false)?;
+                    engine.apply(&manifest, false)?;
                 }
             }
             EnvCommand::PlanServices { file, write_env } => {
@@ -1087,7 +1090,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             Some(WatchCommand::Secrets { file, poll_ms }) => {
                 let manifest = Manifest::load(&file)?;
                 watch_secrets::watch_secrets(
-                    &paths,
+                    &engine,
                     &manifest,
                     std::time::Duration::from_millis(poll_ms.max(100)),
                 )?;
@@ -1098,7 +1101,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     namespaces.push(Manifest::load(file)?.namespace());
                 }
                 watch::watch(
-                    &paths,
+                    &engine,
                     watch::WatchOptions {
                         filter: watch_logs::LogFilter {
                             namespaces,

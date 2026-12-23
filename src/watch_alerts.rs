@@ -2,8 +2,8 @@
 //! notifications macOS. Une même alerte n'est pas répétée avant son délai, et les alertes d'une
 //! rafale partent en une seule notification.
 
+use crate::engine::{ApiState, PodHealth, Snapshot};
 use crate::watch_logs::{Level, LogLine, summary};
-use crate::watch_state::{ApiState, PodHealth, Snapshot};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -238,7 +238,7 @@ pub async fn notify(notification: Notification) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::watch_state::PodState;
+    use crate::engine::PodState;
 
     fn snapshot(api: ApiState, vmd: bool, pods: &[(PodHealth, &str, i32)]) -> Snapshot {
         Snapshot {

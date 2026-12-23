@@ -74,6 +74,17 @@ additional restrictions. The Darwin runtime executes on the host, so it is only
 for trusted code. The invariants, CRI limitations, and security decisions are
 in the [CRI documentation](docs/oasys-cri/DECISIONS.md).
 
+### 2.3 The engine interface
+
+`plan`, `apply`, `dev` and `watch` reach the environment only through the
+`Engine` trait ([src/engine.rs](src/engine.rs)): compare, apply, locate the
+synced workspace, open loopback ports, reload secrets, and observe. They handle
+manifests, plans and snapshots, never Kubernetes objects.
+[`KubernetesEngine`](src/engine/kubernetes.rs) is the only implementation and
+serves both topologies. `branch` needs no engine, since it only derives another
+manifest. `env render`, `platform`, `stack`, `gateway`, `cluster` and `cri` are
+Kubernetes commands and stay outside the interface.
+
 ## 3. Network and environment isolation
 
 Every project declares its policy in `oasys.yaml`:

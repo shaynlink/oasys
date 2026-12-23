@@ -9,6 +9,7 @@
 use crate::ci_runners::{ARC_VERSION, helm_install_args, release_name, scale_set_values};
 use crate::config::Manifest;
 use crate::dns::DnsStore;
+use crate::engine::{Action, ProjectPlan};
 use crate::internal_db::InternalDb;
 use crate::kube_client::{HelmRelease, OasysKubeClient, parse_gvk, parse_yaml_documents};
 use crate::platform::{
@@ -24,10 +25,8 @@ use crate::render::{
 use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
 const LOOPBACK: &str = "127.0.0.1";
 const PROJECT_LABEL: &str = "oasys.dev/project";
@@ -60,47 +59,6 @@ const SERVER_METADATA: &[&str] = &[
 
 /// Longest value shown in a plan.
 const SHOWN_VALUE_LEN: usize = 60;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Action {
-    Create,
-    Update,
-    Delete,
-}
-
-impl Action {
-    fn symbol(self) -> char {
-        match self {
-            Action::Create => '+',
-            Action::Update => '~',
-            Action::Delete => '-',
-        }
-    }
-}
-
-/// One pending change. `details` names what differs, never a secret value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Change {
-    pub action: Action,
-    pub resource: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub details: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ProjectPlan {
-    pub project: String,
-    pub environment: String,
-    pub namespace: String,
-    pub changes: Vec<Change>,
-    pub unchanged: usize,
-}
-
-/// `oasys plan --check` found a difference; the CLI exits with status 2.
-#[derive(Debug, thiserror::Error)]
-#[error("des changements sont en attente")]
-pub struct PendingChanges;
 
 /// Difference between an object's document and the cluster.
 enum ObjectState {
@@ -291,49 +249,6 @@ pub fn apply(paths: &OasysPaths, manifest: &Manifest, prune: bool) -> Result<()>
         }
     }
     Ok(())
-}
-
-impl ProjectPlan {
-    fn pending(&mut self, action: Action, resource: String, details: Vec<String>) {
-        self.changes.push(Change {
-            action,
-            resource,
-            details,
-        });
-    }
-}
-
-impl fmt::Display for ProjectPlan {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.changes.is_empty() {
-            return write!(
-                formatter,
-                "{} : rien à changer ({} éléments à jour)",
-                self.namespace, self.unchanged
-            );
-        }
-        for change in &self.changes {
-            writeln!(formatter, "{} {}", change.action.symbol(), change.resource)?;
-            for detail in &change.details {
-                writeln!(formatter, "    {detail}")?;
-            }
-        }
-        let count = |action| {
-            self.changes
-                .iter()
-                .filter(|change| change.action == action)
-                .count()
-        };
-        write!(
-            formatter,
-            "{} : {} à créer, {} à modifier, {} à supprimer (seulement avec --prune), {} à jour",
-            self.namespace,
-            count(Action::Create),
-            count(Action::Update),
-            count(Action::Delete),
-            self.unchanged
-        )
-    }
 }
 
 /// Kubernetes documents of an environment, labelled with their owner, in application order.

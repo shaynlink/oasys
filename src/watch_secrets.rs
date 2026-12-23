@@ -1,18 +1,16 @@
 //! Reloads the secrets a project imports from env files, without cross-namespace side effects.
 
 use crate::config::Manifest;
-use crate::kube_client::OasysKubeClient;
-use crate::render::render_project_secrets;
-use crate::state::OasysPaths;
+use crate::engine::Engine;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 pub fn watch_secrets(
-    paths: &OasysPaths,
+    engine: &dyn Engine,
     manifest: &Manifest,
     poll_interval: Duration,
 ) -> Result<()> {
@@ -23,7 +21,7 @@ pub fn watch_secrets(
         let next = secret_fingerprints(manifest)?;
         let changed = changed_secrets(&fingerprints, &next);
         if !changed.is_empty() {
-            sync_changed_secrets(paths, manifest, &changed)?;
+            engine.reload_secrets(manifest, &changed.iter().map(String::as_str).collect())?;
             println!("[watch secrets] mis à jour: {}", changed.join(", "));
             fingerprints = next;
         }
@@ -57,30 +55,6 @@ fn changed_secrets(
         .filter(|(name, fingerprint)| before.get(*name) != Some(*fingerprint))
         .map(|(name, _)| name.clone())
         .collect()
-}
-
-fn sync_changed_secrets(paths: &OasysPaths, manifest: &Manifest, changed: &[String]) -> Result<()> {
-    let changed = changed.iter().map(String::as_str).collect::<BTreeSet<_>>();
-    let client =
-        OasysKubeClient::connect_kubeconfig(&paths.root.join("cri/kubeconfig"), "oasys-cri")?;
-    for (name, yaml) in render_project_secrets(paths, manifest)? {
-        if changed.contains(name.as_str()) {
-            client.apply_yaml_str(&yaml)?;
-        }
-    }
-    let marker = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .to_string();
-    for workload in &manifest.workloads {
-        if workload.env_from.iter().any(|reference| {
-            changed.contains(reference.strip_prefix("secret.").unwrap_or(reference))
-        }) {
-            client.restart_deployment(&manifest.namespace(), &workload.name, &marker)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

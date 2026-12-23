@@ -106,7 +106,7 @@ const KINE_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Sa taille est la capacité `ephemeral-storage` annoncée par le nœud.
 const KUBELET_DISK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
-pub fn runtime() -> Result<tokio::runtime::Runtime> {
+fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
