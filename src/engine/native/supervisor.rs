@@ -494,6 +494,7 @@ mod tests {
                 .iter()
                 .map(|(name, port)| (name.to_string(), *port))
                 .collect(),
+            routes: BTreeMap::new(),
             apps: apps
                 .iter()
                 .map(|name| (name.to_string(), app("x").spec))

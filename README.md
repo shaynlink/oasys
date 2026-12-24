@@ -404,9 +404,10 @@ the VM-less Darwin runtime with trusted code: it shares the host network.
 ### Native engine, without Kubernetes
 
 `engine = "native"` runs each application of the manifest in a micro-VM managed
-by Oasys itself. It is experimental, and limited to applications and PostgreSQL for
-now: a manifest that enables another shared service, or declares routes, tunnels,
-runners, metrics or several replicas, is refused with the list of what is missing.
+by Oasys itself. It is experimental, and limited to applications, routes, tunnels,
+PostgreSQL and Valkey for now: a manifest that enables another shared service, or
+declares runners, metrics or several replicas, is refused with the list of what is
+missing.
 
 ```hcl
 project "shop" {
@@ -442,6 +443,16 @@ oasys native postgres drop shop-dev             # after `native remove`, with a 
 
 A backup is a `pg_dump` file and is not encrypted. Extensions are those of the official
 image (`pgcrypto`, `citext`, `pg_trgm`…): `pgvector`, present on Kubernetes, is not.
+
+A `valkey` block starts a Valkey server shared the same way, and gives `REDIS_URL` and
+`REDIS_KEY_PREFIX`. An environment reaches the keys under its prefix and no others.
+They survive restarts, but Oasys does not back them up.
+
+`route`, `routes` and `router` hosts are served by `oasys gateway serve`, next to those
+of a cluster if there is one. The gateway finds them within two seconds of `apply`. A
+host declared on both engines leads to the native one, and two native environments
+cannot share a host. Routes are open: the gateway's single sign-on still needs the
+cluster. `oasys tunnel quick` works while `oasys dev` runs.
 
 Two differences from Kubernetes matter in development. The default egress policy
 is enforced, so an `install` step that downloads packages needs both

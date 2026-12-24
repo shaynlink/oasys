@@ -126,13 +126,18 @@ impl Layout {
             .with_context(|| format!("environnement illisible : {}", path.display()))
     }
 
-    /// Every environment to run, by namespace.
+    /// Every environment to run, by namespace. None before the first `apply`.
     pub fn environments(&self) -> Result<BTreeMap<String, EnvironmentSpec>> {
         let directory = self.daemons.dir("environments");
         let mut environments = BTreeMap::new();
-        for entry in fs::read_dir(&directory)
-            .with_context(|| format!("lecture de {}", directory.display()))?
-        {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(environments),
+            Err(error) => {
+                return Err(error).with_context(|| format!("lecture de {}", directory.display()));
+            }
+        };
+        for entry in entries {
             let name = entry?.file_name().to_string_lossy().into_owned();
             if let Some(namespace) = name.strip_suffix(".json")
                 && let Some(environment) = self.environment(namespace)?
@@ -283,6 +288,7 @@ mod tests {
             environment: "dev".into(),
             egress: EgressPolicy::Deny,
             services: BTreeMap::new(),
+            routes: BTreeMap::new(),
             apps: BTreeMap::new(),
         };
         assert!(layout.environment("demo-dev").unwrap().is_none());

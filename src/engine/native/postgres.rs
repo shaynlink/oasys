@@ -5,28 +5,22 @@
 //! has no access. It answers under the name it has on Kubernetes, so `DATABASE_URL` is the same on
 //! both engines.
 
-use super::exec::exec;
-use super::spec::{AppSpec, EnvironmentSpec, Readiness};
-use super::store::{Layout, Phase, app_key};
+use super::platform::Shell;
+use super::spec::{AppSpec, Readiness};
+use super::store::{Layout, app_key};
 use super::{NativeEngine, ports};
-use crate::config::EgressPolicy;
-use crate::kube_client::ExecOutput;
 use crate::pki::ensure_domain_cert;
 use crate::platform::PLATFORM_NAMESPACE;
 use crate::platform_shared::{POSTGRES_CLUSTER, POSTGRES_HOST, POSTGRES_PORT};
-use crate::provision::{Backend, BackendShell};
+use crate::provision::Backend;
 use crate::services::{
     PostgresBinding, random_secret, recorded_service_credentials, render_postgres_provisioning_sql,
 };
 use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
-use oasys_vmd_client::VmdClient;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use time::OffsetDateTime;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::runtime::Runtime;
 
 /// Name of the application, which makes `POSTGRES_HOST` resolve.
 pub const APP: &str = POSTGRES_CLUSTER;
@@ -35,7 +29,7 @@ pub const APP: &str = POSTGRES_CLUSTER;
 const IMAGE: &str = "docker.io/library/postgres:17.6-bookworm";
 const DATA: &str = "/var/lib/postgresql/data";
 /// `PATH` of the image, whose clients are not in the usual directories.
-const PATH: &str = "PATH=/usr/lib/postgresql/17/bin:/usr/local/bin:/usr/bin:/bin";
+pub const PATH: &str = "PATH=/usr/lib/postgresql/17/bin:/usr/local/bin:/usr/bin:/bin";
 /// Database that exists before any other, from which the others are managed.
 const MAINTENANCE_DATABASE: &str = "postgres";
 const MEMORY_MIB: u64 = 768;
@@ -85,6 +79,20 @@ restore extensions
 restore objects --role="$owner"
 "#;
 
+/// The server to run. Its certificate comes from the local authority; renewing it restarts the
+/// server.
+pub fn service(paths: &OasysPaths, password: &str) -> Result<AppSpec> {
+    // `.local` is refused as the main name of a certificate, which macOS keeps for Bonjour.
+    let main = format!("{POSTGRES_CLUSTER}.{PLATFORM_NAMESPACE}.svc");
+    let names = [
+        POSTGRES_HOST.to_string(),
+        format!("{POSTGRES_CLUSTER}.{PLATFORM_NAMESPACE}"),
+        POSTGRES_CLUSTER.to_string(),
+    ];
+    let (certificate, key) = ensure_domain_cert(paths, &main, &names)?;
+    Ok(server(certificate, key, password.into()))
+}
+
 /// The server, with the certificate it presents and the password of its superuser.
 fn server(certificate: String, key: String, password: String) -> AppSpec {
     let secret = BTreeMap::from([
@@ -114,43 +122,7 @@ fn server(certificate: String, key: String, password: String) -> AppSpec {
     }
 }
 
-/// Runs the clients of the server inside its machine.
-pub struct Shell<'a> {
-    layout: &'a Layout,
-    runtime: Runtime,
-}
-
-impl<'a> Shell<'a> {
-    pub fn new(layout: &'a Layout) -> Result<Self> {
-        Ok(Self {
-            layout,
-            runtime: Runtime::new().context("runtime Tokio")?,
-        })
-    }
-
-    fn is_ready(&self) -> Result<bool> {
-        let key = app_key(PLATFORM_NAMESPACE, APP);
-        Ok(self
-            .layout
-            .status()?
-            .and_then(|mut status| status.apps.remove(&key))
-            .is_some_and(|app| app.phase == Phase::Ready))
-    }
-
-    /// Exit code and standard error of a command.
-    fn exec(
-        &self,
-        args: &[String],
-        stdin: impl AsyncRead + Unpin,
-        stdout: &mut (impl AsyncWrite + Unpin),
-    ) -> Result<(i32, String)> {
-        self.runtime.block_on(async {
-            let vmd = VmdClient::connect(self.layout.vmd_socket()).await?;
-            let machine = app_key(PLATFORM_NAMESPACE, APP);
-            exec(&vmd, &machine, args, &[PATH.into()], stdin, stdout).await
-        })
-    }
-
+impl Shell<'_> {
     /// Output of a SQL script, stopped at its first error. Its text never appears in messages: it
     /// may hold a password.
     fn sql(&self, script: &str) -> Result<String> {
@@ -170,7 +142,7 @@ impl<'a> Shell<'a> {
         ]
         .map(String::from);
         let mut stdout = Vec::new();
-        let (code, stderr) = self.exec(&args, script.as_bytes(), &mut stdout)?;
+        let (code, stderr) = self.exec(Backend::Postgres, &args, script.as_bytes(), &mut stdout)?;
         if code != 0 {
             let errors = stderr
                 .lines()
@@ -190,49 +162,7 @@ impl<'a> Shell<'a> {
     }
 }
 
-impl BackendShell for Shell<'_> {
-    fn ready_instance(&self, backend: Backend) -> Result<Option<String>> {
-        Ok(match backend {
-            Backend::Postgres if self.is_ready()? => Some(app_key(PLATFORM_NAMESPACE, APP)),
-            Backend::Postgres | Backend::Valkey => None,
-        })
-    }
-
-    fn run(
-        &self,
-        _backend: Backend,
-        _instance: &str,
-        command: &[String],
-        script: &str,
-        timeout: Duration,
-    ) -> Result<ExecOutput> {
-        let mut stdout = Vec::new();
-        let env = [PATH.to_string()];
-        let result = self.runtime.block_on(async {
-            let vmd = VmdClient::connect(self.layout.vmd_socket()).await?;
-            let machine = app_key(PLATFORM_NAMESPACE, APP);
-            let run = exec(
-                &vmd,
-                &machine,
-                command,
-                &env,
-                script.as_bytes(),
-                &mut stdout,
-            );
-            tokio::time::timeout(timeout, run)
-                .await
-                .with_context(|| format!("pas de réponse en {} s", timeout.as_secs()))?
-        });
-        let (code, stderr) = result?;
-        Ok(ExecOutput {
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr,
-            failure: (code != 0).then(|| format!("code de sortie {code}")),
-        })
-    }
-}
-
-/// `oasys native postgres`, and what `apply` needs of the server.
+/// `oasys native postgres`.
 pub struct Postgres<'a> {
     engine: &'a NativeEngine<'a>,
     paths: &'a OasysPaths,
@@ -250,49 +180,20 @@ impl<'a> Postgres<'a> {
         })
     }
 
-    pub fn shell(&self) -> &Shell<'a> {
-        &self.shell
-    }
-
-    /// Starts the server, or brings it up to date, and waits until it answers. Its certificate comes
-    /// from the local authority; renewing it restarts the server.
-    pub fn start(&self, password: &str) -> Result<()> {
-        // `.local` is refused as the main name of a certificate, which macOS keeps for Bonjour.
-        let main = format!("{POSTGRES_CLUSTER}.{PLATFORM_NAMESPACE}.svc");
-        let names = [
-            POSTGRES_HOST.to_string(),
-            format!("{POSTGRES_CLUSTER}.{PLATFORM_NAMESPACE}"),
-            POSTGRES_CLUSTER.to_string(),
-        ];
-        let (certificate, key) = ensure_domain_cert(self.paths, &main, &names)?;
-        let mut platform = self
-            .layout
-            .environment(PLATFORM_NAMESPACE)?
-            .unwrap_or_else(|| EnvironmentSpec {
-                project: "oasys".into(),
-                environment: "platform".into(),
-                egress: EgressPolicy::Deny,
-                services: BTreeMap::new(),
-                apps: BTreeMap::new(),
-            });
-        let server = server(certificate, key, password.into());
-        platform.apps.insert(APP.into(), server);
-        self.engine.converge_service(&platform, APP)
-    }
-
     /// Makes sure a server already set up by `apply` answers.
     fn ready(&self) -> Result<()> {
-        let platform = self
+        let server = self
             .layout
             .environment(PLATFORM_NAMESPACE)?
-            .filter(|platform| platform.apps.contains_key(APP))
+            .and_then(|mut platform| platform.apps.remove(APP))
             .context(
                 "aucun serveur PostgreSQL : `oasys apply` en démarre un pour un projet qui active postgres",
             )?;
-        if self.shell.is_ready()? {
+        if self.shell.is_ready(Backend::Postgres)? {
             return Ok(());
         }
-        self.engine.converge_service(&platform, APP)
+        self.engine
+            .start_services(BTreeMap::from([(APP.to_string(), server)]))
     }
 
     fn binding(&self, namespace: &str) -> Result<PostgresBinding> {
@@ -349,7 +250,9 @@ impl<'a> Postgres<'a> {
         ]
         .map(String::from);
         let mut output = tokio::fs::File::from_std(file.reopen()?);
-        let (code, stderr) = self.shell.exec(&args, tokio::io::empty(), &mut output)?;
+        let (code, stderr) =
+            self.shell
+                .exec(Backend::Postgres, &args, tokio::io::empty(), &mut output)?;
         if code != 0 {
             bail!("pg_dump a échoué (code {code}) : {}", stderr.trim());
         }
@@ -408,7 +311,9 @@ impl<'a> Postgres<'a> {
         ]
         .map(String::from);
         let dump = tokio::fs::File::from_std(dump);
-        let (code, stderr) = self.shell.exec(&args, dump, &mut tokio::io::sink())?;
+        let (code, stderr) =
+            self.shell
+                .exec(Backend::Postgres, &args, dump, &mut tokio::io::sink())?;
         if code != 0 {
             bail!("pg_restore a échoué (code {code}) : {}", stderr.trim());
         }

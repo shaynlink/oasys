@@ -111,7 +111,7 @@ is retried after 1 to 30 seconds.
   `oasys native down` stops them, before oasys-vmd.
 - **Network.** 10.245.0.0/16. macOS sometimes keeps the network of a daemon that is
   gone (`vmnet_network_create: 1001`); the engine then moves to the next subnet, up
-  to 10.249.0.0/16, and gives the applications new addresses.
+  to 10.254.0.0/16, and gives the applications new addresses.
 - **Names.** Every machine mounts the environment's `hosts` file, so `api`,
   `api.<namespace>` and `api.<namespace>.svc.cluster.local` resolve as they do on
   Kubernetes. There is no service address: a name leads to the machine itself.
@@ -123,9 +123,10 @@ is retried after 1 to 30 seconds.
 - **State.** `state.lilia` holds addresses and images, and belongs to the
   supervisor alone. Development caches are sparse disks that outlive the machine
   and go away with the application.
-- **PostgreSQL.** One server for every project, from the official image, is the only
-  application of the reserved `oasys-platform` environment. It keeps its Kubernetes
-  name, so `DATABASE_URL` is the same on both engines. TLS is mandatory, the superuser
+- **Shared services.** They are the applications of the reserved `oasys-platform`
+  environment, which no manifest can name.
+- **PostgreSQL.** One server for every project, from the official image. It keeps its
+  Kubernetes name, so `DATABASE_URL` is the same on both engines. TLS is mandatory, the superuser
   only connects from inside the machine, and the same idempotent script as on
   Kubernetes creates one role and one database per environment
   ([`provision.rs`](src/provision.rs)). Its disk, `~/.oasys/native/data`, outlives the
@@ -135,7 +136,14 @@ is retried after 1 to 30 seconds.
   oasys-vmd. A restore fills a second database, locks the project out, saves the
   current database, then swaps both names in one transaction. A failure before the
   swap leaves the project's database as it was.
-- **Missing.** Other shared services, routes, tunnels, runners, metrics, replicas and
+- **Valkey.** Same image, configuration and accounts as on Kubernetes. The accounts live
+  next to the data; the file is replaced in one step, then flushed, so that a power cut
+  during a start loses none.
+- **Routes.** The specification lists the hosts of the environment. `oasys gateway serve`
+  reads it every two seconds, apart from the cluster's Ingress, and opens one loopback
+  relay per application port. The relay goes through oasys-vmd: the gateway needs no
+  access to the machines' network. TLS and headers are handled as for an Ingress.
+- **Missing.** Other shared services, single sign-on, runners, metrics, replicas and
   zero-downtime updates are refused by name, never ignored.
 
 ## 3. Network and environment isolation

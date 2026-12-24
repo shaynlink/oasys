@@ -1,13 +1,13 @@
 //! What an environment must run, compiled from its manifest: the only thing the supervisor reads.
 
-use super::postgres;
+use super::{postgres, valkey};
 use crate::config::{
     DevCacheConfig, EgressPolicy, Manifest, NetworkMode, WorkloadConfig, WorkloadReadinessConfig,
     validate_identifier,
 };
 use crate::engine::{Action, ProjectPlan};
 use crate::platform::PLATFORM_NAMESPACE;
-use crate::platform_shared::POSTGRES_PORT;
+use crate::platform_shared::{POSTGRES_PORT, VALKEY_PORT};
 use crate::render::dev_entrypoint;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,15 @@ pub struct EnvironmentSpec {
     pub egress: EgressPolicy,
     /// Shared services its applications may reach: port by name in the platform environment.
     pub services: BTreeMap<String, u16>,
+    /// What `oasys gateway serve` sends to the applications, by host name.
+    pub routes: BTreeMap<String, RouteSpec>,
     pub apps: BTreeMap<String, AppSpec>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteSpec {
+    pub app: String,
+    pub port: u16,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,7 +98,6 @@ fn unsupported(manifest: &Manifest) -> Vec<String> {
             found.push(format!("service {name}"));
         }
     };
-    service("valkey", services.redis.as_ref().map(|s| s.enabled));
     service("nats", services.nats.as_ref().map(|s| s.enabled));
     service("kafka", services.kafka.as_ref().map(|s| s.enabled));
     service("dapr", services.dapr.as_ref().map(|s| s.enabled));
@@ -101,9 +108,6 @@ fn unsupported(manifest: &Manifest) -> Vec<String> {
     for app in &manifest.workloads {
         if app.replicas != 1 {
             found.push(format!("app {} : replicas = {}", app.name, app.replicas));
-        }
-        if !app.routes.is_empty() {
-            found.push(format!("app {} : routes HTTPS", app.name));
         }
         if app.metrics.is_some() {
             found.push(format!("app {} : metrics", app.name));
@@ -118,18 +122,6 @@ fn unsupported(manifest: &Manifest) -> Vec<String> {
     }
     found.extend(
         manifest
-            .routers
-            .iter()
-            .map(|r| format!("router {}", r.name)),
-    );
-    found.extend(
-        manifest
-            .tunnels
-            .iter()
-            .map(|t| format!("tunnel {}", t.name)),
-    );
-    found.extend(
-        manifest
             .ci
             .runners
             .iter()
@@ -139,6 +131,35 @@ fn unsupported(manifest: &Manifest) -> Vec<String> {
         found.push("network.inter_namespaces".into());
     }
     found
+}
+
+/// Hosts of the applications, then those of the routers. As on Kubernetes, the gateway tells them
+/// apart by host name alone.
+fn routes(manifest: &Manifest) -> BTreeMap<String, RouteSpec> {
+    let apps = manifest.workloads.iter().flat_map(|app| {
+        app.routes
+            .iter()
+            .map(move |host| (host, app.name.as_str(), app.port))
+    });
+    let routers = manifest.routers.iter().filter_map(|router| {
+        let app = manifest
+            .workloads
+            .iter()
+            .find(|app| app.name == router.service)?;
+        Some((&router.host, app.name.as_str(), app.port))
+    });
+    apps.chain(routers)
+        .map(|(host, app, port)| {
+            let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            (
+                host,
+                RouteSpec {
+                    app: app.into(),
+                    port,
+                },
+            )
+        })
+        .collect()
 }
 
 /// Name of the secret holding the variables of the shared services. A manifest cannot declare it.
@@ -170,7 +191,9 @@ pub fn compile(
             .collect();
         secrets.insert(SERVICE_CREDENTIALS.into(), variables);
     }
-    let postgres = manifest.services.postgres.as_ref();
+    let services = &manifest.services;
+    let postgres = services.postgres.as_ref().is_some_and(|s| s.enabled);
+    let valkey = services.redis.as_ref().is_some_and(|s| s.enabled);
     Ok(EnvironmentSpec {
         project: manifest.project.clone(),
         environment: manifest.environment.clone(),
@@ -179,11 +202,15 @@ pub fn compile(
             (EgressPolicy::AllowAll, NetworkMode::Strict) => EgressPolicy::DnsOnly,
             (egress, _) => egress,
         },
-        services: postgres
-            .filter(|postgres| postgres.enabled)
-            .map(|_| (postgres::APP.to_string(), POSTGRES_PORT))
-            .into_iter()
-            .collect(),
+        services: [
+            (postgres, postgres::APP, POSTGRES_PORT),
+            (valkey, valkey::APP, VALKEY_PORT),
+        ]
+        .into_iter()
+        .filter(|(enabled, ..)| *enabled)
+        .map(|(_, app, port)| (app.to_string(), port))
+        .collect(),
+        routes: routes(manifest),
         apps: manifest
             .workloads
             .iter()
@@ -311,6 +338,8 @@ pub fn diff(current: Option<&EnvironmentSpec>, wanted: &EnvironmentSpec) -> Proj
         unchanged: 0,
     };
     let none = BTreeMap::new();
+    let no_route = BTreeMap::new();
+    let routes = current.map_or(&no_route, |current| &current.routes);
     let running = current.map_or(&none, |current| &current.apps);
     match current {
         None => plan.pending(Action::Create, "network".into(), Vec::new()),
@@ -343,6 +372,24 @@ pub fn diff(current: Option<&EnvironmentSpec>, wanted: &EnvironmentSpec) -> Proj
         .filter(|name| !wanted.apps.contains_key(*name))
     {
         plan.pending(Action::Delete, format!("app/{name}"), Vec::new());
+    }
+    for (host, route) in &wanted.routes {
+        let resource = format!("route/{host}");
+        let target = |route: &RouteSpec| format!("{}:{}", route.app, route.port);
+        match routes.get(host) {
+            None => plan.pending(Action::Create, resource, Vec::new()),
+            Some(before) if before == route => plan.unchanged += 1,
+            Some(before) => {
+                let change = format!("{} → {}", target(before), target(route));
+                plan.pending(Action::Update, resource, vec![change]);
+            }
+        }
+    }
+    for host in routes
+        .keys()
+        .filter(|host| !wanted.routes.contains_key(*host))
+    {
+        plan.pending(Action::Delete, format!("route/{host}"), Vec::new());
     }
     plan
 }
@@ -396,13 +443,13 @@ mod tests {
     fn everything_it_cannot_run_is_refused_at_once() {
         let manifest = manifest(
             r#"
-valkey "main" { enabled = true }
+kafka "main" { enabled = true }
 nats "main" { enabled = false }
 app "web" {
   image = "example/web"
   port = 80
   replicas = 2
-  routes = ["web.demo.test"]
+  metrics {}
 }
 "#,
         );
@@ -410,7 +457,7 @@ app "web" {
             panic!("manifeste accepté");
         };
         let error = error.to_string();
-        for part in ["service valkey", "app web : replicas = 2", "routes HTTPS"] {
+        for part in ["service kafka", "app web : replicas = 2", "metrics"] {
             assert!(error.contains(part), "{part} absent de {error}");
         }
         assert!(!error.contains("nats"), "{error}");
@@ -482,6 +529,51 @@ app "own" {
         let url = |app: &str| environment.apps[app].variables().last().unwrap().1;
         assert_eq!(url("api"), "shared");
         assert_eq!(url("own"), "own");
+    }
+
+    #[test]
+    fn hosts_lead_to_the_port_of_their_application() {
+        let environment = compiled(
+            r#"
+app "web" {
+  image = "x"
+  port = 5173
+  route = "Demo.test"
+}
+app "api" {
+  image = "x"
+  port = 8080
+  ports = [8081]
+}
+router "hooks" {
+  kind = "webhook"
+  host = "hooks.demo.test"
+  service = "api"
+}
+"#,
+        );
+        let route = |host: &str| {
+            let route = &environment.routes[host];
+            (route.app.as_str(), route.port)
+        };
+        assert_eq!(environment.routes.len(), 2);
+        assert_eq!(route("demo.test"), ("web", 5173));
+        assert_eq!(route("hooks.demo.test"), ("api", 8080));
+
+        let mut before = environment.clone();
+        before.routes.remove("demo.test");
+        before.routes.get_mut("hooks.demo.test").unwrap().port = 1;
+        let plan = diff(Some(&before), &environment);
+        assert_eq!(plan.changes.len(), 2);
+        assert_eq!(plan.changes[1].details, ["api:1 → api:8080"]);
+        assert_eq!(
+            diff(Some(&environment), &before)
+                .changes
+                .last()
+                .unwrap()
+                .action,
+            Action::Delete
+        );
     }
 
     #[test]

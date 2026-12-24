@@ -60,7 +60,7 @@ use dns::DnsStore;
 use engine::{
     Engine,
     kubernetes::KubernetesEngine,
-    native::{NativeEngine, Postgres},
+    native::{NativeEngine, NativeRoutes, Postgres},
 };
 use gateway::GatewayOptions;
 use grafana::{GRAFANA_NAMESPACE, GrafanaBuildRecord, GrafanaBuildSpec, GrafanaDeploySpec};
@@ -1079,8 +1079,22 @@ fn run_cli(cli: Cli) -> Result<()> {
                 },
             )?,
             GatewayCommand::Routes => {
-                let client = kube_client::OasysKubeClient::connect(None)?;
-                let routes = client.discover_ingress_routes_raw()?;
+                let native = NativeRoutes::new(&paths).list()?;
+                for route in &native {
+                    println!(
+                        "  {:<28} -> {}/{} :{} (natif)",
+                        route.host, route.namespace, route.app, route.port
+                    );
+                }
+                let routes = kube_client::OasysKubeClient::connect(None)
+                    .and_then(|client| client.discover_ingress_routes_raw());
+                let routes = match routes {
+                    Err(error) if !native.is_empty() => {
+                        println!("Cluster injoignable : {error:#}");
+                        return Ok(());
+                    }
+                    routes => routes?,
+                };
                 if routes.is_empty() {
                     println!("Aucune route Ingress trouvée dans le cluster.");
                 } else {

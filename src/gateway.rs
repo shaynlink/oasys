@@ -1,5 +1,6 @@
 use crate::config::validate_dns_name;
 use crate::dns::{DnsStore, serve_dns};
+use crate::engine::native::NativeRoutes;
 use crate::gateway_http::{
     AuthMode, ConnInfo, DeviceIdentity, Proxy, Route, RouteTable, SsoEndpoint,
 };
@@ -32,6 +33,9 @@ use tokio_rustls::LazyConfigAcceptor;
 pub const GATEWAY_HTTPS_PORT: u16 = 8443;
 /// Nouvel essai d'écoute sur la passerelle du réseau des pods (réseau vmnet pas encore créé).
 const POD_LISTENER_RETRY: Duration = Duration::from_secs(10);
+/// Découverte des routes natives (de simples fichiers) et des Ingress (deux appels à `kubectl`).
+const NATIVE_SYNC: Duration = Duration::from_secs(2);
+const KUBERNETES_SYNC: Duration = Duration::from_secs(5);
 /// Annotation d'Ingress : `sso` place l'application derrière oauth2-proxy (forward-auth).
 pub const AUTH_ANNOTATION: &str = "oasys.dev/auth";
 /// Annotation d'Ingress : l'application reçoit l'identité du certificat d'appareil (Dex).
@@ -68,6 +72,68 @@ struct ManagedForward {
     child: Child,
 }
 
+/// Routes de chaque moteur. Une panne de l'un ne touche pas celles de l'autre.
+#[derive(Default)]
+struct Sources {
+    kubernetes: HashMap<String, Route>,
+    native: HashMap<String, Route>,
+    /// Hôtes déjà inscrits au DNS : chaque inscription ouvre la base LiliaDB, trop coûteux pour
+    /// être refait à chaque tour.
+    registered: HashSet<String>,
+}
+
+struct Publisher {
+    paths: OasysPaths,
+    https_port: u16,
+    routes: RouteTable,
+    sources: Mutex<Sources>,
+}
+
+impl Publisher {
+    /// Remplace les routes d'un moteur, puis publie l'ensemble. Un hôte déclaré des deux côtés
+    /// mène au moteur natif : le projet vient d'y passer.
+    fn publish(&self, replace: impl FnOnce(&mut Sources)) {
+        let Ok(mut sources) = self.sources.lock() else {
+            return;
+        };
+        replace(&mut sources);
+        let mut merged = sources.kubernetes.clone();
+        merged.extend(sources.native.clone());
+        for host in merged.keys() {
+            if !sources.registered.contains(host)
+                && DnsStore::upsert_to_db(&self.paths, host, "127.0.0.1").is_ok()
+            {
+                println!("  -> https://{host}:{}", self.https_port);
+                sources.registered.insert(host.clone());
+            }
+        }
+        if let Ok(mut routes) = self.routes.write() {
+            *routes = merged;
+        }
+    }
+
+    fn sync_native(&self, native: &mut NativeRoutes) {
+        match native.sync() {
+            Ok(addresses) => {
+                let routes = addresses
+                    .into_iter()
+                    .map(|(host, addr)| {
+                        let route = Route {
+                            addr,
+                            auth: AuthMode::Open,
+                            device_identity: false,
+                            tls_upstream: false,
+                        };
+                        (host, route)
+                    })
+                    .collect();
+                self.publish(|sources| sources.native = routes);
+            }
+            Err(error) => eprintln!("Routes du moteur natif : {error:#}"),
+        }
+    }
+}
+
 type ForwardMap = Arc<Mutex<HashMap<(String, String, u16), ManagedForward>>>;
 
 #[derive(Debug)]
@@ -96,15 +162,24 @@ impl OasysCertResolver {
             return Some(Arc::clone(found));
         }
 
-        ensure_domain_cert(&self.paths, &clean, &[]).ok()?;
-        let cert_dir = self.paths.domain_cert_dir(&clean);
-        let certified =
-            load_certified_key(&cert_dir.join("fullchain.pem"), &cert_dir.join("key.pem")).ok()?;
+        let certified = match self.certificate(&clean) {
+            Ok(certified) => certified,
+            Err(error) => {
+                eprintln!("Certificat de {clean} : {error:#}");
+                return None;
+            }
+        };
         let arc = Arc::new(certified);
         if let Ok(mut guard) = self.cache.write() {
             guard.insert(clean, Arc::clone(&arc));
         }
         Some(arc)
+    }
+
+    fn certificate(&self, host: &str) -> Result<CertifiedKey> {
+        ensure_domain_cert(&self.paths, host, &[])?;
+        let dir = self.paths.domain_cert_dir(host);
+        load_certified_key(&dir.join("fullchain.pem"), &dir.join("key.pem"))
     }
 }
 
@@ -611,27 +686,32 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
         let sso: SsoEndpoint = Arc::new(RwLock::new(None));
         let forwards: ForwardMap = Arc::new(Mutex::new(HashMap::new()));
 
-        // Hôtes déjà inscrits au DNS : chaque inscription ouvre la base LiliaDB, trop coûteux
-        // pour être refait à chaque tour du réconciliateur.
-        let mut registered = HashSet::new();
-        sync_routes_once(paths, &routes, &sso, &forwards, &mut registered);
-
-        // Background route + port-forward reconciler
-        let sync_paths = paths.clone();
-        let sync_routes = Arc::clone(&routes);
+        let publisher = Arc::new(Publisher {
+            paths: paths.clone(),
+            https_port: opts.https_port,
+            routes: Arc::clone(&routes),
+            sources: Mutex::default(),
+        });
+        let native_publisher = Arc::clone(&publisher);
+        let mut native = NativeRoutes::new(paths);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(NATIVE_SYNC);
+            loop {
+                ticker.tick().await;
+                // Lit et écrit des fichiers : les connexions en cours ne doivent pas l'attendre.
+                tokio::task::block_in_place(|| native_publisher.sync_native(&mut native));
+            }
+        });
+        // À part : `kubectl` peut attendre longtemps un cluster arrêté.
         let sync_sso = Arc::clone(&sso);
         let sync_forwards = Arc::clone(&forwards);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(5));
+            let mut ticker = tokio::time::interval(KUBERNETES_SYNC);
             loop {
                 ticker.tick().await;
-                sync_routes_once(
-                    &sync_paths,
-                    &sync_routes,
-                    &sync_sso,
-                    &sync_forwards,
-                    &mut registered,
-                );
+                tokio::task::block_in_place(|| {
+                    sync_ingress_routes(&publisher, &sync_sso, &sync_forwards);
+                });
             }
         });
 
@@ -666,11 +746,6 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
             "  HTTP  : http://<host>:{}/ (redirection HTTPS)",
             opts.http_port
         );
-        if let Ok(guard) = routes.read() {
-            for host in guard.keys() {
-                println!("  -> https://{host}:{}", opts.https_port);
-            }
-        }
 
         // L'apiserver (VM du control plane) joint Dex par le gateway, sur la passerelle du réseau
         // des pods : seule la VM du control plane y est servie.
@@ -722,13 +797,7 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
     })
 }
 
-fn sync_routes_once(
-    paths: &OasysPaths,
-    routes: &RouteTable,
-    sso: &SsoEndpoint,
-    forwards: &ForwardMap,
-    registered: &mut HashSet<String>,
-) {
+fn sync_ingress_routes(publisher: &Publisher, sso: &SsoEndpoint, forwards: &ForwardMap) {
     let Ok(discovered) = discover_ingress_routes() else {
         return;
     };
@@ -740,11 +809,6 @@ fn sync_routes_once(
     };
 
     for route in discovered {
-        if !registered.contains(&route.host)
-            && DnsStore::upsert_to_db(paths, &route.host, "127.0.0.1").is_ok()
-        {
-            registered.insert(route.host.clone());
-        }
         let key = (route.namespace.clone(), route.service.clone(), route.port);
 
         // Restart port-forward if not yet started or if previous child exited
@@ -777,9 +841,7 @@ fn sync_routes_once(
         }
     }
 
-    if let Ok(mut route_guard) = routes.write() {
-        *route_guard = new_routes;
-    }
+    publisher.publish(|sources| sources.kubernetes = new_routes);
     if let Ok(mut sso_guard) = sso.write() {
         *sso_guard = sso_host;
     }
@@ -850,6 +912,37 @@ mod tests {
         assert_eq!(routes[0].port, 8080);
         assert_eq!(routes[1].host, "grafana.oasys");
         assert_eq!(routes[1].port, 3000);
+    }
+
+    #[test]
+    fn native_routes_win_and_give_the_host_back() {
+        let home = tempfile::tempdir().unwrap();
+        let publisher = Publisher {
+            paths: OasysPaths {
+                root: home.path().into(),
+            },
+            https_port: GATEWAY_HTTPS_PORT,
+            routes: RouteTable::default(),
+            sources: Mutex::default(),
+        };
+        let to = |hosts: &[&str], port: u16| -> HashMap<String, Route> {
+            let route = Route {
+                addr: ([127, 0, 0, 1], port).into(),
+                auth: AuthMode::Open,
+                device_identity: false,
+                tls_upstream: false,
+            };
+            let hosts = hosts.iter().map(|host| host.to_string());
+            hosts.map(|host| (host, route.clone())).collect()
+        };
+        let port = |host: &str| publisher.routes.read().unwrap()[host].addr.port();
+        publisher.publish(|sources| sources.kubernetes = to(&["a.oasys", "b.oasys"], 1));
+        publisher.publish(|sources| sources.native = to(&["a.oasys"], 2));
+        assert_eq!((port("a.oasys"), port("b.oasys")), (2, 1));
+        publisher.publish(|sources| sources.native.clear());
+        assert_eq!(port("a.oasys"), 1);
+        let dns = DnsStore::load(&publisher.paths).unwrap();
+        assert!(dns.records.contains_key("a.oasys"));
     }
 
     #[test]

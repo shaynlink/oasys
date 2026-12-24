@@ -23,12 +23,17 @@ use std::time::Duration;
 use tokio::sync::{Mutex, OnceCell};
 
 /// Private to this engine: `oasys cri` uses 10.244.0.0/16.
-const SUBNETS: [Ipv4Net; 5] = [
+const SUBNETS: [Ipv4Net; 10] = [
     subnet(245),
     subnet(246),
     subnet(247),
     subnet(248),
     subnet(249),
+    subnet(250),
+    subnet(251),
+    subnet(252),
+    subnet(253),
+    subnet(254),
 ];
 const REGISTRY: &str = "127.0.0.1:5050";
 /// Label of every machine, whose value is the application's `app_key`.
@@ -155,7 +160,9 @@ pub fn ensure_vmd(paths: &OasysPaths, layout: &Layout) -> Result<Ipv4Net> {
             Err(error) => failure = Some(error),
         }
     }
-    Err(failure.expect("there is at least one subnet"))
+    Err(failure
+        .expect("there is at least one subnet")
+        .context("aucun réseau libre pour les VM ; macOS en garde parfois jusqu'à son redémarrage"))
 }
 
 fn start_vmd(binary: &Path, layout: &Layout, subnet: Ipv4Net) -> Result<()> {

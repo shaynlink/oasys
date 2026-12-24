@@ -1059,7 +1059,7 @@ pub enum GatewayCommand {
         #[arg(long)]
         no_dns: bool,
     },
-    /// Liste les routes Ingress découvertes dans le cluster
+    /// Liste les routes des environnements natifs et les Ingress du cluster
     Routes,
     /// Configure une redirection pfctl lo0 (443 -> 8443, 80 -> 8080) pour accéder sans port dans l'URL
     PfSetup {

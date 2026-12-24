@@ -8,13 +8,17 @@ mod exec;
 mod machine;
 mod network;
 mod observe;
+mod platform;
 mod ports;
 mod postgres;
+mod routes;
 mod spec;
 mod store;
 mod supervisor;
+mod valkey;
 
 pub use postgres::Postgres;
+pub use routes::NativeRoutes;
 pub use supervisor::serve;
 
 use super::{Action, Engine, ObserveRequest, Observers, PortForwards, ProjectPlan};
@@ -22,6 +26,7 @@ use crate::config::Manifest;
 use crate::cri_infra::{daemon_pid, start_daemon, stop_daemon};
 use crate::internal_db::InternalDb;
 use crate::platform::PLATFORM_NAMESPACE;
+use crate::platform_shared::{ensure_platform_secrets, recorded_valkey_admin_password};
 use crate::provision::{plan_backends, provision_backends};
 use crate::render::{Missing, PENDING_VALUE, project_secrets};
 use crate::services::{
@@ -31,6 +36,7 @@ use crate::services::{
 use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
 use oasys_cri_state::CriStore;
+use platform::Shell;
 use spec::{EnvironmentSpec, compile, diff};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -74,13 +80,11 @@ impl<'a> NativeEngine<'a> {
         manifest: &Manifest,
         missing: Missing,
     ) -> Result<(EnvironmentSpec, Option<ProjectServiceCredentials>)> {
-        let uses_postgres = manifest
-            .services
-            .postgres
-            .as_ref()
-            .is_some_and(|postgres| postgres.enabled);
+        let services = &manifest.services;
+        let uses_services = services.postgres.as_ref().is_some_and(|s| s.enabled)
+            || services.redis.as_ref().is_some_and(|s| s.enabled);
         let credentials = match missing {
-            _ if !uses_postgres => None,
+            _ if !uses_services => None,
             Missing::Generate => {
                 self.paths.ensure_layout()?;
                 Some(ensure_service_credentials(self.paths, manifest)?)
@@ -95,13 +99,17 @@ impl<'a> NativeEngine<'a> {
             .as_ref()
             .map_or_else(Vec::new, service_variables);
         let secrets = project_secrets(self.paths, manifest, missing)?;
-        Ok((compile(manifest, secrets, variables)?, credentials))
-    }
-
-    /// Records the platform environment, then waits until one of its services can be used.
-    fn converge_service(&self, platform: &EnvironmentSpec, service: &str) -> Result<()> {
-        let names = BTreeSet::from([service.to_string()]);
-        self.converge(PLATFORM_NAMESPACE, platform, &names, Until::Ready)
+        let environment = compile(manifest, secrets, variables)?;
+        let namespace = manifest.namespace();
+        for (other, applied) in self.layout.environments()? {
+            let taken = |host: &&String| applied.routes.contains_key(*host);
+            if other != namespace
+                && let Some(host) = environment.routes.keys().find(taken)
+            {
+                bail!("{host} mène déjà à l'environnement {other}");
+            }
+        }
+        Ok((environment, credentials))
     }
 
     /// Records the environment, then waits for the applications of `names`.
@@ -304,6 +312,9 @@ impl<'a> NativeEngine<'a> {
             ))?;
         }
         println!("{namespace} supprimé ; ses secrets générés sont conservés");
+        if environment.services.contains_key(valkey::APP) {
+            println!("ses clés Valkey aussi");
+        }
         if environment.services.contains_key(postgres::APP) {
             println!("sa base aussi : oasys native postgres drop {namespace} la supprime");
         }
@@ -357,14 +368,21 @@ impl Engine for NativeEngine<'_> {
         let mut plan = diff(current.as_ref(), &wanted);
         if let Some(credentials) = &credentials {
             let platform = self.layout.environment(PLATFORM_NAMESPACE)?;
-            if platform.is_some_and(|platform| platform.apps.contains_key(postgres::APP)) {
-                plan.unchanged += 1;
-            } else {
-                let service = format!("service/{}", postgres::APP);
-                plan.pending(Action::Create, service, Vec::new());
+            let platform = platform.as_ref();
+            for service in wanted.services.keys() {
+                if platform.is_some_and(|platform| platform.apps.contains_key(service)) {
+                    plan.unchanged += 1;
+                } else {
+                    plan.pending(Action::Create, format!("service/{service}"), Vec::new());
+                }
             }
-            let shell = postgres::Shell::new(&self.layout)?;
-            plan_backends(&mut plan, &shell, credentials, PENDING_VALUE)?;
+            let valkey_admin = match InternalDb::snapshot(self.paths)? {
+                Some(state) => recorded_valkey_admin_password(&state)?,
+                None => None,
+            };
+            let valkey_admin = valkey_admin.as_deref().unwrap_or(PENDING_VALUE);
+            let shell = Shell::new(&self.layout)?;
+            plan_backends(&mut plan, &shell, credentials, valkey_admin)?;
         }
         Ok(plan)
     }
@@ -373,10 +391,18 @@ impl Engine for NativeEngine<'_> {
         let namespace = manifest.namespace();
         let (mut wanted, credentials) = self.compile(manifest, Missing::Generate)?;
         if let Some(credentials) = &credentials {
-            let postgres = Postgres::new(self)?;
-            postgres.start(&credentials.platform_postgres_admin_password)?;
-            // No Valkey yet: `compile` refuses it.
-            for summary in provision_backends(postgres.shell(), credentials, "")? {
+            let secrets = ensure_platform_secrets(self.paths)?;
+            let mut services = BTreeMap::new();
+            if credentials.postgres.is_some() {
+                let server = postgres::service(self.paths, &secrets.postgres_admin)?;
+                services.insert(postgres::APP.to_string(), server);
+            }
+            if credentials.redis.is_some() {
+                services.insert(valkey::APP.to_string(), valkey::service(&secrets)?);
+            }
+            self.start_services(services)?;
+            let shell = Shell::new(&self.layout)?;
+            for summary in provision_backends(&shell, credentials, &secrets.valkey_admin)? {
                 println!("~ {summary}");
             }
         }
@@ -397,9 +423,15 @@ impl Engine for NativeEngine<'_> {
             for (name, app) in current.apps {
                 wanted.apps.entry(name).or_insert(app);
             }
+            for (host, route) in current.routes {
+                wanted.routes.entry(host).or_insert(route);
+            }
         }
         self.converge(&namespace, &wanted, &names, Until::Running)?;
         println!("{namespace} est en marche sur le moteur natif");
+        for (host, route) in &wanted.routes {
+            println!("  https://{host} -> {}", route.app);
+        }
         Ok(())
     }
 
@@ -455,10 +487,12 @@ project "demo" {
   engine = "native"
 }
 postgres "main" { enabled = true }
+valkey "main" { enabled = true }
 secret "app" { generate = ["KEY"] }
 app "api" {
   image = "example/api"
   port = 80
+  route = "demo.test"
   env_from = ["app"]
 }
 "#,
@@ -471,8 +505,11 @@ app "api" {
             [
                 "network",
                 "app/api",
+                "route/demo.test",
                 "service/oasys-postgres",
-                "postgres/demo-dev"
+                "service/oasys-valkey",
+                "postgres/demo-dev",
+                "valkey/demo-dev"
             ]
         );
         assert!(!paths.root.exists());

@@ -1,0 +1,145 @@
+//! Routes of the native environments, as `oasys gateway serve` follows them.
+
+use super::ports::{accept, listen};
+use super::store::{Layout, app_key};
+use crate::state::OasysPaths;
+use anyhow::Result;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use tokio::task::JoinHandle;
+
+/// A host name and the application it leads to.
+pub struct NativeRoute {
+    pub host: String,
+    pub namespace: String,
+    pub app: String,
+    pub port: u16,
+}
+
+/// Relays from the loopback interface to the applications, one per port.
+pub struct NativeRoutes {
+    layout: Layout,
+    relays: HashMap<(String, u16), Relay>,
+}
+
+struct Relay {
+    address: SocketAddr,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl NativeRoutes {
+    pub fn new(paths: &OasysPaths) -> Self {
+        Self {
+            layout: Layout::new(paths),
+            relays: HashMap::new(),
+        }
+    }
+
+    pub fn list(&self) -> Result<Vec<NativeRoute>> {
+        let mut routes = Vec::new();
+        for (namespace, environment) in self.layout.environments()? {
+            routes.extend(
+                environment
+                    .routes
+                    .into_iter()
+                    .map(|(host, route)| NativeRoute {
+                        host,
+                        namespace: namespace.clone(),
+                        app: route.app,
+                        port: route.port,
+                    }),
+            );
+        }
+        Ok(routes)
+    }
+
+    /// Address answering for each host. Opens the missing relays and closes the others; must be
+    /// called from within a Tokio runtime.
+    pub fn sync(&mut self) -> Result<Vec<(String, SocketAddr)>> {
+        let mut addresses = Vec::new();
+        let mut relays = HashMap::new();
+        for route in self.list()? {
+            let key = (app_key(&route.namespace, &route.app), route.port);
+            let relay = match relays.remove(&key).or_else(|| self.relays.remove(&key)) {
+                Some(relay) => relay,
+                None => self.open(&key)?,
+            };
+            addresses.push((route.host, relay.address));
+            relays.insert(key, relay);
+        }
+        self.relays = relays;
+        Ok(addresses)
+    }
+
+    fn open(&self, (machine, port): &(String, u16)) -> Result<Relay> {
+        let listener = tokio::net::TcpListener::from_std(listen(0)?)?;
+        Ok(Relay {
+            address: listener.local_addr()?,
+            task: tokio::spawn(accept(
+                listener,
+                self.layout.vmd_socket(),
+                machine.clone(),
+                *port,
+            )),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Manifest;
+    use crate::engine::native::spec::compile;
+
+    #[tokio::test]
+    async fn relays_follow_the_applied_environments() {
+        let home = tempfile::tempdir().unwrap();
+        let mut routes = NativeRoutes::new(&OasysPaths {
+            root: home.path().into(),
+        });
+        assert!(routes.sync().unwrap().is_empty());
+
+        let manifest = Manifest::from_hcl(
+            r#"
+project "demo" {
+  environment = "dev"
+  domain = "demo.test"
+}
+app "web" {
+  image = "x"
+  port = 80
+  routes = ["demo.test", "www.demo.test"]
+}
+"#,
+        )
+        .unwrap();
+        let environment = compile(&manifest, Vec::new(), Vec::new()).unwrap();
+        routes.layout.ensure().unwrap();
+        routes
+            .layout
+            .write_environment("demo-dev", &environment)
+            .unwrap();
+        let first = routes.sync().unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].1, first[1].1, "un seul relais par application");
+        assert_eq!(routes.sync().unwrap(), first);
+
+        routes.layout.remove_environment("demo-dev").unwrap();
+        assert!(routes.sync().unwrap().is_empty());
+        // An aborted relay closes its port when the runtime gets to it.
+        let closed = async {
+            while tokio::net::TcpStream::connect(first[0].1).await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), closed)
+            .await
+            .expect("the relay is still open");
+    }
+}

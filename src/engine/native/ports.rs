@@ -71,7 +71,7 @@ pub fn relay_all(
     })
 }
 
-async fn accept(listener: tokio::net::TcpListener, vmd: PathBuf, machine: String, port: u16) {
+pub async fn accept(listener: tokio::net::TcpListener, vmd: PathBuf, machine: String, port: u16) {
     loop {
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
