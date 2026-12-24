@@ -424,6 +424,8 @@ opens them on `127.0.0.1`. The engine needs the guest files and binaries install
 
 ```bash
 oasys native status              # state, address and restarts of each application
+oasys native logs                # what every application wrote, in one timeline
+oasys native logs shop-dev/api --since 10m --grep error -f
 oasys native up                  # start again after a reboot of the Mac
 oasys native down                # stop every VM; environments stay recorded
 oasys native remove shop-dev     # stop one environment and delete its caches and logs

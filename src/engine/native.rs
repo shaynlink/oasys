@@ -5,6 +5,7 @@
 //! both engines can run at the same time.
 
 mod exec;
+mod logs;
 mod machine;
 mod network;
 mod observe;
@@ -17,6 +18,7 @@ mod store;
 mod supervisor;
 mod valkey;
 
+pub use logs::LogQuery;
 pub use postgres::Postgres;
 pub use routes::NativeRoutes;
 pub use supervisor::serve;
@@ -319,6 +321,11 @@ impl<'a> NativeEngine<'a> {
             println!("sa base aussi : oasys native postgres drop {namespace} la supprime");
         }
         Ok(())
+    }
+
+    /// `oasys native logs`.
+    pub fn logs(&self, query: &LogQuery) -> Result<()> {
+        logs::show(&self.layout, query)
     }
 
     /// `oasys native status`.

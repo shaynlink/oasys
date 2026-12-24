@@ -147,6 +147,9 @@ is retried after 1 to 30 seconds.
   reads it every two seconds, apart from the cluster's Ingress, and opens one loopback
   relay per application port. The relay goes through oasys-vmd: the gateway needs no
   access to the machines' network. TLS and headers are handled as for an Ingress.
+- **Logs.** oasys-vmd writes what each application prints to a file of the Mac, set aside
+  at 10 MiB with one predecessor kept. `oasys native logs` merges and filters these files,
+  without a log server; `native remove` deletes those of its environment.
 - **Missing.** Other shared services, single sign-on, runners, metrics, replicas and
   zero-downtime updates are refused by name, never ignored.
 

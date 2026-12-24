@@ -290,7 +290,7 @@ pub fn classify(line: &str) -> (Level, String) {
 }
 
 /// Enveloppe CRI `<date> <stdout|stderr> <F|P> <texte>` : texte, et `true` si la ligne continue.
-fn split_cri(line: &str) -> Option<(&str, bool)> {
+pub fn split_cri(line: &str) -> Option<(&str, bool)> {
     let mut parts = line.splitn(4, ' ');
     let (_, stream, tag) = (parts.next()?, parts.next()?, parts.next()?);
     let text = parts.next().unwrap_or_default();

@@ -3,6 +3,7 @@ use crate::platform_catalog::PlatformProfile;
 use crate::stack::StackComponent;
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Oasys: orchestrateur de développement local sans Docker pour Apple Silicon.
 #[derive(Debug, Parser)]
@@ -695,6 +696,23 @@ pub enum NativeCommand {
     Up,
     /// État des applications
     Status,
+    /// Journaux de toutes les applications, services partagés compris, dans l'ordre du temps
+    Logs {
+        /// <projet>-<environnement>, ou <projet>-<environnement>/<app> (défaut : tout)
+        target: Option<String>,
+        /// Seulement depuis cette durée : 90s, 10m, 2h, 3d
+        #[arg(long, value_parser = parse_age)]
+        since: Option<Duration>,
+        /// Seulement les lignes contenant ce texte, sans tenir compte de la casse
+        #[arg(long)]
+        grep: Option<String>,
+        /// Dernières lignes affichées
+        #[arg(short = 'n', long, default_value_t = 200)]
+        lines: usize,
+        /// Continue avec les nouvelles lignes
+        #[arg(short, long)]
+        follow: bool,
+    },
     /// Arrête toutes les VM et les démons, sans oublier les environnements
     Down,
     /// Arrête un environnement et supprime ses caches, ses journaux et sa copie des sources
@@ -710,6 +728,23 @@ pub enum NativeCommand {
     /// Superviseur lancé en arrière-plan par `oasys apply`
     #[command(hide = true)]
     Serve,
+}
+
+/// Durée écrite `90s`, `10m`, `2h` ou `3d`.
+fn parse_age(raw: &str) -> Result<Duration, String> {
+    let invalid = || format!("durée invalide : {raw:?} (exemples : 90s, 10m, 2h, 3d)");
+    let unit = raw.chars().next_back().ok_or_else(invalid)?;
+    let seconds = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3_600,
+        'd' => 86_400,
+        _ => return Err(invalid()),
+    };
+    raw.strip_suffix(unit)
+        .and_then(|number| number.parse::<u64>().ok()?.checked_mul(seconds))
+        .map(Duration::from_secs)
+        .ok_or_else(invalid)
 }
 
 #[derive(Debug, Subcommand)]
@@ -1074,4 +1109,19 @@ pub enum GatewayCommand {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ages_have_one_unit() {
+        assert_eq!(parse_age("90s"), Ok(Duration::from_secs(90)));
+        assert_eq!(parse_age("2h"), Ok(Duration::from_secs(7_200)));
+        assert_eq!(parse_age("3d"), Ok(Duration::from_secs(259_200)));
+        for invalid in ["", "m", "10", "1h30m", "-5m", "5é", "99999999999999999999d"] {
+            assert!(parse_age(invalid).is_err(), "{invalid:?}");
+        }
+    }
 }

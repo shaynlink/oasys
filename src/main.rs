@@ -60,7 +60,7 @@ use dns::DnsStore;
 use engine::{
     Engine,
     kubernetes::KubernetesEngine,
-    native::{NativeEngine, NativeRoutes, Postgres},
+    native::{LogQuery, NativeEngine, NativeRoutes, Postgres},
 };
 use gateway::GatewayOptions;
 use grafana::{GRAFANA_NAMESPACE, GrafanaBuildRecord, GrafanaBuildSpec, GrafanaDeploySpec};
@@ -1160,6 +1160,19 @@ fn run_cli(cli: Cli) -> Result<()> {
         Command::Native { action } => match action {
             NativeCommand::Up => NativeEngine::new(&paths).up()?,
             NativeCommand::Status => NativeEngine::new(&paths).status()?,
+            NativeCommand::Logs {
+                target,
+                since,
+                grep,
+                lines,
+                follow,
+            } => NativeEngine::new(&paths).logs(&LogQuery {
+                target,
+                since,
+                grep,
+                lines,
+                follow,
+            })?,
             NativeCommand::Down => NativeEngine::new(&paths).down()?,
             NativeCommand::Remove { namespace } => NativeEngine::new(&paths).remove(&namespace)?,
             NativeCommand::Postgres { action } => {

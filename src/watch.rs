@@ -45,17 +45,34 @@ fn clock() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as libc::time_t);
-    // SAFETY: `tm` est une structure C d'entiers et d'un pointeur, valide à zéro ; localtime_r
-    // n'écrit que dans ce tampon et ne garde aucun des deux pointeurs.
-    let local = unsafe {
-        let mut local: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut local);
-        local
-    };
+    let local = local(now);
     format!(
         "{:02}:{:02}:{:02}",
         local.tm_hour, local.tm_min, local.tm_sec
     )
+}
+
+/// Date et heure locales `JJ/MM HH:MM:SS` d'un instant en secondes depuis 1970.
+pub fn local_time(instant: i64) -> String {
+    let local = local(instant);
+    format!(
+        "{:02}/{:02} {:02}:{:02}:{:02}",
+        local.tm_mday,
+        local.tm_mon + 1,
+        local.tm_hour,
+        local.tm_min,
+        local.tm_sec
+    )
+}
+
+fn local(instant: libc::time_t) -> libc::tm {
+    // SAFETY: `tm` est une structure C d'entiers et d'un pointeur, valide à zéro ; localtime_r
+    // n'écrit que dans ce tampon et ne garde aucun des deux pointeurs.
+    unsafe {
+        let mut local: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&instant, &mut local);
+        local
+    }
 }
 
 /// Lignes et colonnes du terminal.
