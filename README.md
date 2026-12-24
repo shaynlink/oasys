@@ -454,6 +454,9 @@ host declared on both engines leads to the native one, and two native environmen
 cannot share a host. Routes are open: the gateway's single sign-on still needs the
 cluster. `oasys tunnel quick` works while `oasys dev` runs.
 
+`oasys dev` shows what the applications write, on both engines. After a failed build it
+waits for a change, or 30 seconds, before trying again.
+
 Two differences from Kubernetes matter in development. The default egress policy
 is enforced, so an `install` step that downloads packages needs both
 `mode = "local"` and `egress = "allow-all"` in the `network` block. And an

@@ -827,6 +827,9 @@ fn shell_command(command: &[String]) -> String {
         .join(" ")
 }
 
+/// Pause before building unchanged sources again after a failure.
+const BUILD_RETRY_SECONDS: u32 = 30;
+
 /// Script that installs, builds, migrates and runs an application from `/workspace`, again each
 /// time its sources change.
 pub(crate) fn dev_entrypoint(dev: &DevConfig) -> String {
@@ -865,17 +868,24 @@ pub(crate) fn dev_entrypoint(dev: &DevConfig) -> String {
         "stop_child() { if [ -n \"$child\" ]; then kill -TERM \"$child\" 2>/dev/null || true; wait \"$child\" 2>/dev/null || true; child=; fi; }".to_string(),
         "trap 'stop_child; exit 0' TERM INT".to_string(),
         "built=".to_string(),
+        "failed=".to_string(),
+        "pause=0".to_string(),
         "while true; do".to_string(),
         "  current=\"$(fingerprint)\"".to_string(),
-        "  if [ \"$current\" != \"$built\" ]; then".to_string(),
+        // The same sources fail the same way, unless the cause was the network.
+        "  if [ \"$current\" = \"$failed\" ] && [ $pause -gt 0 ]; then pause=$((pause - 1))".to_string(),
+        "  elif [ \"$current\" != \"$built\" ]; then".to_string(),
+        "    failed=$current".to_string(),
+        format!("    pause={BUILD_RETRY_SECONDS}"),
         format!("    if {build}; then"),
         format!("      if {migrate}; then"),
         "        stop_child".to_string(),
         format!("        {} &", shell_command(&dev.run)),
         "        child=$!".to_string(),
         "        built=$current".to_string(),
-        "      else echo '[oasys dev] migration failed; keeping the last healthy process' >&2; fi".to_string(),
-        "    else echo '[oasys dev] build failed; keeping the last healthy process' >&2; fi".to_string(),
+        "        failed=".to_string(),
+        format!("      else echo '[oasys dev] migration failed; next try on a change or in {BUILD_RETRY_SECONDS} s' >&2; fi"),
+        format!("    else echo '[oasys dev] build failed; next try on a change or in {BUILD_RETRY_SECONDS} s' >&2; fi"),
         "  fi".to_string(),
         "  if [ -n \"$child\" ] && ! kill -0 \"$child\" 2>/dev/null; then wait \"$child\" || true; child=; built=; fi".to_string(),
         "  sleep 1".to_string(),
@@ -1047,6 +1057,50 @@ spec:
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn a_failed_build_waits_for_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = |script: &str| vec!["sh".to_string(), "-c".into(), script.into()];
+        let dev = DevConfig {
+            sync: ".".into(),
+            watch: Vec::new(),
+            ignore: Vec::new(),
+            install: Vec::new(),
+            build: command("echo built >> builds; exit 1"),
+            migrate: Vec::new(),
+            caches: Vec::new(),
+            run: command("sleep 60"),
+        };
+        let script = dev_entrypoint(&dev)
+            .replace("cd /workspace/", &format!("cd {}/", dir.path().display()))
+            // The guests' `stat` is not the one of macOS.
+            .replace(
+                "fingerprint() {",
+                "fingerprint() { cat source; }; unused() {",
+            )
+            .replace("sleep 1\n", "sleep 0.05\n");
+        let builds = || {
+            std::fs::read_to_string(dir.path().join("builds"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        std::fs::write(dir.path().join("source"), "one").unwrap();
+        let mut shell = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let unchanged = builds();
+        std::fs::write(dir.path().join("source"), "two").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let changed = builds();
+        shell.kill().unwrap();
+        shell.wait().unwrap();
+        assert_eq!((unchanged, changed), (1, 2));
+    }
 
     #[test]
     fn renders_complete_environment_bundle() {

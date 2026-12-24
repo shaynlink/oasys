@@ -1,5 +1,6 @@
 use crate::config::Manifest;
-use crate::engine::Engine;
+use crate::engine::{Engine, ObserveRequest, Observers};
+use crate::watch_logs::LogFilter;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::fs;
@@ -7,9 +8,14 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
 
 /// Where pods see the synced sources.
 const WORKSPACE: &str = "/workspace";
+
+/// Lines of each application shown when `oasys dev` starts.
+const LOG_HISTORY: usize = 10;
 
 const DEFAULT_EXCLUDES: &[&str] = &[
     ".git",
@@ -57,10 +63,13 @@ pub fn run(
         return Ok(());
     }
 
-    let _port_forwards = if options.sync_only {
+    let _running = if options.sync_only {
         None
     } else {
-        Some(engine.forward_ports(manifest)?)
+        Some((
+            engine.forward_ports(manifest)?,
+            show_logs(engine, manifest)?,
+        ))
     };
 
     let mut previous_fingerprints = fingerprints(&targets)?;
@@ -73,6 +82,46 @@ pub fn run(
             previous_fingerprints = next;
         }
     }
+}
+
+/// Prints what the applications write, until the returned runtime is dropped: a failed build is
+/// visible nowhere else.
+fn show_logs(engine: &dyn Engine, manifest: &Manifest) -> Result<Runtime> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .context("runtime Tokio")?;
+    let namespace = manifest.namespace();
+    let (log_sender, mut logs) = mpsc::channel(4096);
+    // Only the logs matter: the first snapshot closes that channel.
+    let (snapshot_sender, _) = mpsc::channel(1);
+    let request = ObserveRequest {
+        filter: LogFilter {
+            namespaces: vec![namespace.clone()],
+            sources: Vec::new(),
+        },
+        history: LOG_HISTORY,
+        interval: Duration::from_secs(60),
+    };
+    let observers = Observers {
+        logs: log_sender,
+        snapshots: snapshot_sender,
+    };
+    let context = runtime.enter();
+    // Showing the logs is a convenience: the synchronisation goes on without them.
+    if let Err(error) = engine.observe(request, observers) {
+        eprintln!("[dev] journaux indisponibles : {error:#}");
+    }
+    drop(context);
+    let prefix = format!("{namespace}/");
+    runtime.spawn(async move {
+        while let Some(line) = logs.recv().await {
+            let source = line.source.strip_prefix(&prefix).unwrap_or(&line.source);
+            println!("{source} | {}", line.message);
+        }
+    });
+    Ok(runtime)
 }
 
 fn sync_targets(
