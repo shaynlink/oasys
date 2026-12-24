@@ -23,6 +23,6 @@ pub use policy::{
     IngressPort, IngressRule, IngressSource, NamespaceView, PodView, ingress_rules,
     render_policy_rules, selector_matches,
 };
-pub use ruleset::render_pod_ruleset;
+pub use ruleset::{render_loopback_table, render_pod_ruleset};
 pub use services::{ServicePortView, ServiceView, render_service_rules, service_views};
 pub use watcher::{LocalPod, PodVmTarget, pod_view};

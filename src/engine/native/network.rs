@@ -2,6 +2,7 @@
 //! environment, the Mac, and for a shared service the environments using it, may reach it.
 
 use crate::config::EgressPolicy;
+use oasys_net::render_loopback_table;
 use std::fmt::Write;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -69,7 +70,8 @@ pub fn ruleset(policy: &Policy, gateway: Ipv4Addr) -> String {
         }
     };
     format!(
-        "flush ruleset\n\ntable inet oasys-native {{\n  chain input {{\n    type filter hook input priority 0; policy drop;\n    ct state established,related accept\n    iifname \"lo\" accept\n    ip saddr {{ {gateway}, {peers} }} accept\n{clients}  }}\n  chain output {{\n    type filter hook output priority 0; policy accept;\n{out}  }}\n}}\n"
+        "flush ruleset\n\ntable inet oasys-native {{\n  chain input {{\n    type filter hook input priority 0; policy drop;\n    ct state established,related accept\n    iifname \"lo\" accept\n    ip saddr {{ {gateway}, {peers} }} accept\n{clients}  }}\n  chain output {{\n    type filter hook output priority 0; policy accept;\n{out}  }}\n}}\n\n{}",
+        render_loopback_table(gateway)
     )
 }
 

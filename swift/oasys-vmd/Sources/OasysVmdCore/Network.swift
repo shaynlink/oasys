@@ -7,6 +7,8 @@ import Foundation
 /// seule) puis appliqué atomiquement par `nft -f` depuis le disque d'outils.
 public enum NetworkConfigurator {
     public static let nftBinary = "\(GuestPaths.tools)/nft"
+    /// Table du ruleset qui protège la boucle locale (crate `oasys-net`).
+    static let loopbackTable = "table ip oasys-loopback"
 
     /// Messages d'un log CRI (`<horodatage> <flux> <F|P> <message>`), une ligne par message.
     static func criLogMessages(at url: URL) -> String {
@@ -61,6 +63,15 @@ public enum NetworkConfigurator {
         guard nft.exitCode == 0 else {
             throw VmdError.failedPrecondition(
                 "nft -f a échoué dans la vm \(request.vmID) (code \(nft.exitCode)) : \(nft.output)")
+        }
+        // Après le ruleset, et seulement avec lui : c'est lui qui refuse aux autres machines la boucle
+        // locale que ce réglage rend routable.
+        guard request.nftRuleset.contains(loopbackTable) else { return }
+        try await machine.withAgent { agent in
+            guard let agent = agent as? Vminitd else {
+                throw VmdError.failedPrecondition("l'agent de la vm \(request.vmID) ne règle pas de sysctl")
+            }
+            try await agent.sysctl(settings: ["net.ipv4.conf.all.route_localnet": "1"])
         }
     }
 }

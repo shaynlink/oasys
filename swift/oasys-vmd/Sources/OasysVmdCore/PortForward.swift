@@ -4,11 +4,37 @@ import GRPCCore
 
 /// Chaque pod-vm a une IP routée depuis l'hôte (passerelle du réseau vmnet) : le
 /// port-forward est donc une simple connexion TCP hôte → IP du pod, relayée sur le flux gRPC.
+///
+/// Une application peut aussi n'écouter que la boucle locale de sa VM. La connexion est alors refaite
+/// avec un DSCP que le ruleset de l'invité (`oasys-loopback`, crate `oasys-net`) redirige vers
+/// 127.0.0.1, pour la seule passerelle.
 public enum PortForwardSession {
+    /// Le même que `LOOPBACK_DSCP` dans `oasys-net` ; les deux bits de poids faible sont ceux d'ECN.
+    static let loopbackTypeOfService: Int32 = 0x2f << 2
+
     public static func connect(host: String, port: UInt16) throws -> FileHandle {
+        do {
+            return try connect(host: host, port: port, typeOfService: nil)
+        } catch let refused as VmdError {
+            do {
+                return try connect(host: host, port: port, typeOfService: loopbackTypeOfService)
+            } catch {
+                throw refused
+            }
+        }
+    }
+
+    private static func connect(host: String, port: UInt16, typeOfService: Int32?) throws -> FileHandle {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw VmdError.backend("socket(): \(String(cString: strerror(errno)))")
+        }
+        if var typeOfService {
+            guard setsockopt(fd, IPPROTO_IP, IP_TOS, &typeOfService, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+                let message = String(cString: strerror(errno))
+                close(fd)
+                throw VmdError.backend("setsockopt(IP_TOS): \(message)")
+            }
         }
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)

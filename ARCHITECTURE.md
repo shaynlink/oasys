@@ -120,6 +120,10 @@ is retried after 1 to 30 seconds.
   opens its port to the environments that enable it. Egress is enforced
   too, unlike on the Oasys CRI: `dns-only` (the default) and `deny` reject the
   Internet at once, and `allow-all` needs a `network.mode` other than `strict`.
+- **Loopback ports.** An application may listen on `127.0.0.1` inside its machine, and
+  still be opened on the Mac by `network.local`. oasys-vmd tries the machine's address,
+  then tries again with a DSCP mark that the guest's ruleset leads to the loopback
+  interface, for the Mac's address only. The Oasys CRI does the same.
 - **State.** `state.lilia` holds addresses and images, and belongs to the
   supervisor alone. Development caches are sparse disks that outlive the machine
   and go away with the application.
