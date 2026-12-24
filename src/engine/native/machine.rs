@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::net::Ipv4Addr;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,19 +36,25 @@ const APP_LABEL: &str = "oasys.dev/native";
 const FINGERPRINT_LABEL: &str = "oasys.dev/fingerprint";
 const STOP_SIGNAL_LABEL: &str = "oasys.dev/stop-signal";
 /// Container and process identifier: a machine runs a single application.
-const APP: &str = "app";
+pub const APP: &str = "app";
 const ROOT_DISK: &str = "root";
 const CACHE_DISK: &str = "cache";
 /// Prefix known to oasys-vmd: a mere data disk, without DNS configuration.
 const CACHE_CONTAINER: &str = "oasys-data-cache";
+const DATA_DISK: &str = "data";
+/// The same prefix also has oasys-vmd check the disk before mounting it, and unmount it cleanly.
+const DATA_CONTAINER: &str = "oasys-data-service";
+/// Directory of the data disk that the application gets, next to `lost+found`.
+const DATA_DIRECTORY: &str = "service";
 /// Disk vmd mounts by itself, from which it runs `nft`.
 const TOOLS_DISK: &str = "oasys-tools";
-const GUEST_ROOTFS: &str = "/run/oasys/rootfs/app";
+pub const GUEST_ROOTFS: &str = "/run/oasys/rootfs/app";
 const GUEST_CACHE: &str = "/run/oasys/cache";
+const GUEST_DATA: &str = "/run/oasys/data";
 const GUEST_NETWORK: &str = "/run/oasys/network";
 const GUEST_WORKSPACE: &str = "/run/oasys/workspace";
-/// Apparent size of the cache disk: a sparse file.
-const CACHE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Apparent size of a cache or data disk: a sparse file.
+const DISK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const STOP_GRACE: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_secs(1);
 /// A longer log is set aside, and replaces the previous one set aside.
@@ -90,6 +97,16 @@ pub struct Host {
     /// Two applications of the same image must not build its file system twice.
     preparing: Mutex<()>,
     tools: OnceCell<PathBuf>,
+}
+
+/// Whether an ext4 image has a journal, read in its superblock. oasys-vmd adds one before mounting a
+/// data disk.
+fn has_journal(image: &Path) -> Result<bool> {
+    const COMPATIBLE_FEATURES: u64 = 1024 + 0x5C;
+    const HAS_JOURNAL: u8 = 0x4;
+    let mut byte = [0];
+    fs::File::open(image)?.read_exact_at(&mut byte, COMPATIBLE_FEATURES)?;
+    Ok(byte[0] & HAS_JOURNAL != 0)
 }
 
 fn address_in(ipam: &Ipam, key: &str) -> Result<Ipv4Addr> {
@@ -267,12 +284,36 @@ impl Host {
                 .build_rootfs(proto::BuildRootfsRequest {
                     layers: Vec::new(),
                     output_path: path.display().to_string(),
-                    capacity_bytes: CACHE_BYTES,
+                    capacity_bytes: DISK_BYTES,
                     directories: names.iter().map(|name| format!("/{name}")).collect(),
                 })
                 .await?;
         }
         Ok(Some(path.display().to_string()))
+    }
+
+    /// Disk of a shared service, created once and for all.
+    async fn data_disk(&self, app: &App) -> Result<Option<PathBuf>> {
+        if app.spec.data.is_none() {
+            return Ok(None);
+        }
+        let path = self.layout.app_data(&app.namespace, &app.name);
+        if !path.exists() {
+            if let Some(parent) = path.parent() {
+                create_dir(parent)?;
+                // Data of every project, which the image itself does not protect.
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            }
+            self.vmd
+                .build_rootfs(proto::BuildRootfsRequest {
+                    layers: Vec::new(),
+                    output_path: path.display().to_string(),
+                    capacity_bytes: DISK_BYTES,
+                    directories: vec![format!("/{DATA_DIRECTORY}")],
+                })
+                .await?;
+        }
+        Ok(Some(path))
     }
 
     /// Starts the machine then the application. `step` reports what is going on.
@@ -285,6 +326,7 @@ impl Host {
         }
         let tools = self.tools().await?;
         let cache = self.cache_disk(app).await?;
+        let data = self.data_disk(app).await?;
         let key = app.key();
         let root = self
             .images
@@ -293,13 +335,24 @@ impl Host {
             .to_string();
 
         step("VM en démarrage");
-        let spec = self.vm_spec(app, &image, root, cache.clone(), tools);
+        let spec = self.vm_spec(app, &image, root, cache.clone(), data.as_deref(), tools);
         self.vmd.create_vm(spec).await?;
         self.vmd.start_vm(&key).await?;
         self.mount(&key, APP, ROOT_DISK, GUEST_ROOTFS).await?;
         if cache.is_some() {
             self.mount(&key, CACHE_CONTAINER, CACHE_DISK, GUEST_CACHE)
                 .await?;
+        }
+        if let Some(data) = &data {
+            self.mount(&key, DATA_CONTAINER, DATA_DISK, GUEST_DATA)
+                .await?;
+            if !has_journal(data)? {
+                bail!(
+                    "{} n'a pas de journal : une coupure pourrait l'abîmer. oasys-vmd ou l'image \
+                     oasys/tools est trop ancien, `oasys upgrade` les met à jour",
+                    data.display()
+                );
+            }
         }
         // Before the application: it never runs without its firewall.
         self.apply_ruleset(app, ruleset).await?;
@@ -326,6 +379,7 @@ impl Host {
         image: &ImageRecord,
         root: String,
         cache: Option<String>,
+        data: Option<&Path>,
         tools: String,
     ) -> proto::VmSpec {
         let disk = |id: &str, host_path: String, read_only: bool| proto::Disk {
@@ -372,6 +426,7 @@ impl Host {
             disks: [
                 Some(disk(ROOT_DISK, root, false)),
                 cache.map(|path| disk(CACHE_DISK, path, false)),
+                data.map(|path| disk(DATA_DISK, path.display().to_string(), false)),
                 Some(disk(TOOLS_DISK, tools, true)),
             ]
             .into_iter()
@@ -402,6 +457,10 @@ impl Host {
         for cache in &app.spec.caches {
             let source = format!("{GUEST_CACHE}/{}", cache.name);
             mounts.push(mount(source, &cache.mount_path, false));
+        }
+        if let Some(target) = &app.spec.data {
+            let source = format!("{GUEST_DATA}/{DATA_DIRECTORY}");
+            mounts.push(mount(source, target, false));
         }
         let user = image.config.user();
         proto::ProcessSpec {

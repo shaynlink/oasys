@@ -48,8 +48,8 @@ use clap::{Parser, ValueEnum};
 use cli::{
     AuthCommand, BranchCommand, CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand,
     DevArgs, DeviceCommand, DnsCommand, EnvCommand, GatewayCommand, GrafanaCommand, NativeCommand,
-    NetworkCommand, PlatformCommand, ServiceCommand, StackCommand, StateCommand, TunnelCommand,
-    VmCommand, VmImageBuild, VmImageCommand, WatchCommand,
+    NativePostgresCommand, NetworkCommand, PlatformCommand, ServiceCommand, StackCommand,
+    StateCommand, TunnelCommand, VmCommand, VmImageBuild, VmImageCommand, WatchCommand,
 };
 use cluster::ClusterSpec;
 use config::{
@@ -57,7 +57,11 @@ use config::{
     normalize_tld,
 };
 use dns::DnsStore;
-use engine::{Engine, kubernetes::KubernetesEngine, native::NativeEngine};
+use engine::{
+    Engine,
+    kubernetes::KubernetesEngine,
+    native::{NativeEngine, Postgres},
+};
 use gateway::GatewayOptions;
 use grafana::{GRAFANA_NAMESPACE, GrafanaBuildRecord, GrafanaBuildSpec, GrafanaDeploySpec};
 use internal_db::{
@@ -1144,6 +1148,25 @@ fn run_cli(cli: Cli) -> Result<()> {
             NativeCommand::Status => NativeEngine::new(&paths).status()?,
             NativeCommand::Down => NativeEngine::new(&paths).down()?,
             NativeCommand::Remove { namespace } => NativeEngine::new(&paths).remove(&namespace)?,
+            NativeCommand::Postgres { action } => {
+                let engine = NativeEngine::new(&paths);
+                let postgres = Postgres::new(&engine)?;
+                match action {
+                    NativePostgresCommand::List => postgres.list()?,
+                    NativePostgresCommand::Backup { namespace, output } => {
+                        postgres.backup(&namespace, output)?;
+                    }
+                    NativePostgresCommand::Restore { namespace, file } => {
+                        postgres.restore(&namespace, &file)?;
+                    }
+                    NativePostgresCommand::Drop { namespace } => {
+                        postgres.drop_database(&namespace)?;
+                    }
+                    NativePostgresCommand::Forward { namespace, port } => {
+                        postgres.forward(&namespace, port)?;
+                    }
+                }
+            }
             NativeCommand::Serve => engine::native::serve(&paths)?,
         },
         Command::Service { action } => match action {

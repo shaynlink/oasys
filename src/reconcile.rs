@@ -17,7 +17,7 @@ use crate::platform::{
     run_helm,
 };
 use crate::platform_shared::{ensure_platform_secrets, recorded_valkey_admin_password};
-use crate::provision::{BackendState, check_backends, provision_backends};
+use crate::provision::{plan_backends, provision_backends};
 use crate::render::{
     LOAD_TEST_FILE, PENDING_VALUE, ProjectInputs, RenderedFile, render_environment, render_files,
     required_platform_components, runner_values_file,
@@ -105,20 +105,7 @@ pub fn plan(paths: &OasysPaths, context: &str, manifest: &Manifest) -> Result<Pr
         None => None,
     }
     .unwrap_or_else(|| PENDING_VALUE.to_string());
-    for check in check_backends(&client, &inputs.credentials, &valkey_admin)? {
-        let resource = format!("{}/{}", check.backend, plan.namespace);
-        match check.state {
-            BackendState::Current => plan.unchanged += 1,
-            BackendState::Outdated => {
-                plan.pending(Action::Update, resource, vec![check.summary]);
-            }
-            BackendState::Unreachable => plan.pending(
-                Action::Update,
-                resource,
-                vec![check.summary, "aucun pod prêt, état inconnu".to_string()],
-            ),
-        }
-    }
+    plan_backends(&mut plan, &client, &inputs.credentials, &valkey_admin)?;
 
     let documents = desired_documents(&client, manifest, &render_files(manifest, &inputs)?)?;
     for document in &documents {

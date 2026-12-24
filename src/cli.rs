@@ -702,9 +702,47 @@ pub enum NativeCommand {
         /// <projet>-<environnement>
         namespace: String,
     },
+    /// Serveur PostgreSQL partagé : bases, sauvegardes, accès depuis le Mac
+    Postgres {
+        #[command(subcommand)]
+        action: NativePostgresCommand,
+    },
     /// Superviseur lancé en arrière-plan par `oasys apply`
     #[command(hide = true)]
     Serve,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NativePostgresCommand {
+    /// Bases présentes et leur taille
+    List,
+    /// Sauvegarde la base d'un environnement, sans l'arrêter
+    Backup {
+        /// <projet>-<environnement>
+        namespace: String,
+        /// Fichier à créer (défaut : ~/.oasys/backups/native/<environnement>/<date>.dump)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Remplace la base d'un environnement par une sauvegarde, après avoir sauvegardé l'actuelle
+    Restore {
+        /// <projet>-<environnement>
+        namespace: String,
+        /// Fichier au format `pg_dump --format=custom`
+        file: PathBuf,
+    },
+    /// Supprime la base d'un environnement déjà retiré, après une dernière sauvegarde
+    Drop {
+        /// <projet>-<environnement>
+        namespace: String,
+    },
+    /// Ouvre le serveur sur 127.0.0.1 et affiche l'URL de connexion
+    Forward {
+        /// <projet>-<environnement>
+        namespace: String,
+        #[arg(long, default_value_t = 5432)]
+        port: u16,
+    },
 }
 
 #[derive(Debug, Subcommand)]

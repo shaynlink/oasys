@@ -3,14 +3,16 @@
 //! to this process, which catches up by itself.
 
 use super::machine::{App, Host, ensure_vmd};
-use super::network::{hosts, ruleset};
+use super::network::{Policy, hosts, ruleset};
 use super::ports::probe;
+use super::spec::{EnvironmentSpec, Readiness};
 use super::store::{AppStatus, Layout, Phase, Status, app_key, current_build};
+use crate::platform::PLATFORM_NAMESPACE;
 use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
 use oasys_cri_state::CriStore;
 use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -22,6 +24,8 @@ use tokio::task::JoinHandle;
 const TICK: Duration = Duration::from_millis(500);
 /// After a failure that prevents everything, such as a network macOS has not released yet.
 const RETRY: Duration = Duration::from_secs(3);
+/// Seconds between two readiness commands.
+const COMMAND_PERIOD: u64 = 2;
 const LOG_CHECK: Duration = Duration::from_secs(30);
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -162,25 +166,27 @@ impl Supervisor {
     async fn reconcile(&mut self) -> Result<()> {
         let environments = self.layout.environments()?;
         let host = self.host().await?;
-        let mut wanted = BTreeMap::new();
-        for (namespace, environment) in environments {
-            let mut addresses = BTreeMap::new();
+        let mut addresses = BTreeMap::new();
+        for (namespace, environment) in &environments {
             for name in environment.apps.keys() {
-                let address = host.address(&app_key(&namespace, name))?;
-                addresses.insert(name.clone(), address);
+                let address = host.address(&app_key(namespace, name))?;
+                addresses.insert((namespace.clone(), name.clone()), address);
             }
-            self.layout
-                .write_hosts(&namespace, &hosts(&namespace, &addresses))?;
-            let ruleset = ruleset(&addresses, host.gateway(), environment.egress);
-            for (name, spec) in environment.apps {
+        }
+        let mut wanted = BTreeMap::new();
+        for (namespace, environment) in &environments {
+            let hosts = hosts(visible(namespace, environment, &addresses));
+            self.layout.write_hosts(namespace, &hosts)?;
+            for (name, spec) in &environment.apps {
                 let app = App {
                     namespace: namespace.clone(),
+                    name: name.clone(),
                     fingerprint: spec.fingerprint(),
-                    address: addresses[&name],
-                    name,
-                    spec,
+                    address: addresses[&(namespace.clone(), name.clone())],
+                    spec: spec.clone(),
                 };
-                wanted.insert(app.key(), (app, ruleset.clone()));
+                let policy = policy(namespace, name, &environments, &addresses);
+                wanted.insert(app.key(), (app, ruleset(&policy, host.gateway())));
             }
         }
         if !self.swept {
@@ -247,6 +253,64 @@ impl Supervisor {
         }
         Ok(())
     }
+}
+
+/// Addresses by namespace and application.
+type Addresses = BTreeMap<(String, String), Ipv4Addr>;
+
+/// Applications an environment knows by name: its own, then the shared services it uses.
+fn visible<'a>(
+    namespace: &'a str,
+    environment: &'a EnvironmentSpec,
+    addresses: &'a Addresses,
+) -> impl Iterator<Item = (&'a str, &'a str, Ipv4Addr)> {
+    let own = environment.apps.keys().map(move |app| (namespace, app));
+    let services = environment
+        .services
+        .keys()
+        .map(|service| (PLATFORM_NAMESPACE, service));
+    own.chain(services).filter_map(|(namespace, app)| {
+        let address = addresses.get(&(namespace.to_string(), app.clone()))?;
+        Some((namespace, app.as_str(), *address))
+    })
+}
+
+fn policy(
+    namespace: &str,
+    app: &str,
+    environments: &BTreeMap<String, EnvironmentSpec>,
+    addresses: &Addresses,
+) -> Policy {
+    let of = |namespace: &str| {
+        addresses
+            .iter()
+            .filter(|((owner, _), _)| owner == namespace)
+            .map(|(_, address)| *address)
+            .collect::<Vec<_>>()
+    };
+    let environment = &environments[namespace];
+    let mut policy = Policy {
+        peers: of(namespace),
+        egress: environment.egress,
+        services: environment
+            .services
+            .iter()
+            .filter_map(|(service, port)| {
+                let key = (PLATFORM_NAMESPACE.to_string(), service.clone());
+                Some(SocketAddrV4::new(*addresses.get(&key)?, *port))
+            })
+            .collect(),
+        clients: None,
+    };
+    if namespace == PLATFORM_NAMESPACE {
+        for (client, environment) in environments {
+            if let Some(port) = environment.services.get(app) {
+                let (_, clients) = policy.clients.get_or_insert((*port, Vec::new()));
+                clients.extend(of(client));
+            }
+        }
+    }
+    policy
 }
 
 /// Machines of applications removed while no supervisor was running.
@@ -342,9 +406,11 @@ async fn run(
             .await?;
     }
     let readiness = app.spec.readiness.as_ref();
-    let mut probes = tokio::time::interval(Duration::from_secs(
-        readiness.map_or(1, |readiness| readiness.period_seconds.into()),
-    ));
+    let mut probes = tokio::time::interval(Duration::from_secs(match readiness {
+        Some(Readiness::Http(request)) => request.period_seconds.into(),
+        Some(Readiness::Command { .. }) => COMMAND_PERIOD,
+        None => 1,
+    }));
     probes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     match readiness {
         Some(_) => board.set(app, Phase::Running, "pas encore prête"),
@@ -380,7 +446,7 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Manifest;
+    use crate::config::{EgressPolicy, Manifest};
     use crate::engine::native::spec::compile;
 
     fn app(image: &str) -> App {
@@ -388,7 +454,7 @@ mod tests {
             "project \"demo\" {{\n environment = \"dev\"\n domain = \"demo.test\"\n}}\napp \"api\" {{\n image = \"{image}\"\n port = 80\n}}\n"
         ))
         .unwrap();
-        let spec = compile(&manifest, Vec::new())
+        let spec = compile(&manifest, Vec::new(), Vec::new())
             .unwrap()
             .apps
             .remove("api")
@@ -416,6 +482,51 @@ mod tests {
         let after = app("example/api:2");
         board.set(&after, Phase::Starting, "");
         assert_eq!(restarts(&after), 0);
+    }
+
+    #[test]
+    fn only_the_environments_using_a_service_reach_it() {
+        let environment = |services: &[(&str, u16)], apps: &[&str]| EnvironmentSpec {
+            project: "demo".into(),
+            environment: "dev".into(),
+            egress: EgressPolicy::Deny,
+            services: services
+                .iter()
+                .map(|(name, port)| (name.to_string(), *port))
+                .collect(),
+            apps: apps
+                .iter()
+                .map(|name| (name.to_string(), app("x").spec))
+                .collect(),
+        };
+        let environments = BTreeMap::from([
+            ("one".to_string(), environment(&[("db", 5432)], &["api"])),
+            ("two".to_string(), environment(&[], &["api"])),
+            (PLATFORM_NAMESPACE.to_string(), environment(&[], &["db"])),
+        ]);
+        let ip = |last| Ipv4Addr::new(10, 245, 0, last);
+        let addresses = BTreeMap::from([
+            (("one".to_string(), "api".to_string()), ip(2)),
+            (("two".to_string(), "api".to_string()), ip(3)),
+            ((PLATFORM_NAMESPACE.to_string(), "db".to_string()), ip(4)),
+        ]);
+        let policy = |namespace, app| policy(namespace, app, &environments, &addresses);
+        assert_eq!(
+            policy(PLATFORM_NAMESPACE, "db").clients,
+            Some((5432, vec![ip(2)]))
+        );
+        assert_eq!(
+            policy("one", "api").services,
+            [SocketAddrV4::new(ip(4), 5432)]
+        );
+        assert!(policy("two", "api").services.is_empty());
+        let names = |namespace: &'static str| {
+            visible(namespace, &environments[namespace], &addresses)
+                .map(|(_, app, _)| app.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("one"), ["api", "db"]);
+        assert_eq!(names("two"), ["api"]);
     }
 
     #[tokio::test]

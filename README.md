@@ -404,9 +404,9 @@ the VM-less Darwin runtime with trusted code: it shares the host network.
 ### Native engine, without Kubernetes
 
 `engine = "native"` runs each application of the manifest in a micro-VM managed
-by Oasys itself. It is experimental, and limited to applications for now: a
-manifest that enables a shared service, or declares routes, tunnels, runners,
-metrics or several replicas, is refused with the list of what is missing.
+by Oasys itself. It is experimental, and limited to applications and PostgreSQL for
+now: a manifest that enables another shared service, or declares routes, tunnels,
+runners, metrics or several replicas, is refused with the list of what is missing.
 
 ```hcl
 project "shop" {
@@ -427,6 +427,21 @@ oasys native up                  # start again after a reboot of the Mac
 oasys native down                # stop every VM; environments stay recorded
 oasys native remove shop-dev     # stop one environment and delete its caches and logs
 ```
+
+A `postgres` block starts a PostgreSQL 17 server shared by all projects, with a role
+and a database for each environment, and gives `DATABASE_URL` to the applications.
+Databases are never deleted by `apply` or `native remove`.
+
+```bash
+oasys native postgres list                      # databases and their size
+oasys native postgres backup shop-dev           # to ~/.oasys/backups/native/shop-dev/
+oasys native postgres restore shop-dev a.dump   # saves the current database, then replaces it
+oasys native postgres forward shop-dev          # prints a URL for psql or a GUI on the Mac
+oasys native postgres drop shop-dev             # after `native remove`, with a last backup
+```
+
+A backup is a `pg_dump` file and is not encrypted. Extensions are those of the official
+image (`pgcrypto`, `citext`, `pg_trgm`…): `pgvector`, present on Kubernetes, is not.
 
 Two differences from Kubernetes matter in development. The default egress policy
 is enforced, so an `install` step that downloads packages needs both

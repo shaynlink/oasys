@@ -98,6 +98,14 @@ impl Layout {
         self.daemons.dir("caches").join(namespace).join(app)
     }
 
+    /// Disk of a shared service. Nothing in Oasys deletes it.
+    pub fn app_data(&self, namespace: &str, app: &str) -> PathBuf {
+        self.daemons
+            .dir("data")
+            .join(namespace)
+            .join(format!("{app}.ext4"))
+    }
+
     fn environment_file(&self, namespace: &str) -> PathBuf {
         self.daemons
             .dir("environments")
@@ -274,6 +282,7 @@ mod tests {
             project: "demo".into(),
             environment: "dev".into(),
             egress: EgressPolicy::Deny,
+            services: BTreeMap::new(),
             apps: BTreeMap::new(),
         };
         assert!(layout.environment("demo-dev").unwrap().is_none());

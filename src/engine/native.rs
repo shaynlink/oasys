@@ -4,20 +4,30 @@
 //! there to carry it out. The supervisor owns its own oasys-vmd, apart from the one of `oasys cri`:
 //! both engines can run at the same time.
 
+mod exec;
 mod machine;
 mod network;
 mod observe;
 mod ports;
+mod postgres;
 mod spec;
 mod store;
 mod supervisor;
 
+pub use postgres::Postgres;
 pub use supervisor::serve;
 
 use super::{Action, Engine, ObserveRequest, Observers, PortForwards, ProjectPlan};
 use crate::config::Manifest;
 use crate::cri_infra::{daemon_pid, start_daemon, stop_daemon};
-use crate::render::{Missing, project_secrets};
+use crate::internal_db::InternalDb;
+use crate::platform::PLATFORM_NAMESPACE;
+use crate::provision::{plan_backends, provision_backends};
+use crate::render::{Missing, PENDING_VALUE, project_secrets};
+use crate::services::{
+    ProjectServiceCredentials, ensure_service_credentials, preview_service_credentials,
+    service_variables,
+};
 use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
 use oasys_cri_state::CriStore;
@@ -33,8 +43,17 @@ use tokio::task::JoinSet;
 const POLL: Duration = Duration::from_millis(300);
 /// An application that does not even last this long is reported as failing by `oasys apply`.
 const SETTLE: Duration = Duration::from_secs(2);
+/// The first start of a service downloads its image and creates its data.
+const READY_LIMIT: Duration = Duration::from_secs(600);
 /// Beyond, `oasys native down` gives up on a machine.
 const STOP_LIMIT: Duration = Duration::from_secs(45);
+
+/// What `converge` waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Until {
+    Running,
+    Ready,
+}
 
 pub struct NativeEngine<'a> {
     paths: &'a OasysPaths,
@@ -49,17 +68,51 @@ impl<'a> NativeEngine<'a> {
         }
     }
 
-    fn compile(&self, manifest: &Manifest, missing: Missing) -> Result<EnvironmentSpec> {
-        compile(manifest, project_secrets(self.paths, manifest, missing)?)
+    /// The environment, and the credentials of the services it uses, if any.
+    fn compile(
+        &self,
+        manifest: &Manifest,
+        missing: Missing,
+    ) -> Result<(EnvironmentSpec, Option<ProjectServiceCredentials>)> {
+        let uses_postgres = manifest
+            .services
+            .postgres
+            .as_ref()
+            .is_some_and(|postgres| postgres.enabled);
+        let credentials = match missing {
+            _ if !uses_postgres => None,
+            Missing::Generate => {
+                self.paths.ensure_layout()?;
+                Some(ensure_service_credentials(self.paths, manifest)?)
+            }
+            Missing::Placeholder => {
+                let state = InternalDb::snapshot(self.paths)?;
+                let state = state.as_ref();
+                Some(preview_service_credentials(state, manifest, PENDING_VALUE)?)
+            }
+        };
+        let variables = credentials
+            .as_ref()
+            .map_or_else(Vec::new, service_variables);
+        let secrets = project_secrets(self.paths, manifest, missing)?;
+        Ok((compile(manifest, secrets, variables)?, credentials))
     }
 
-    /// Records the environment, then waits until every application of `names` runs.
+    /// Records the platform environment, then waits until one of its services can be used.
+    fn converge_service(&self, platform: &EnvironmentSpec, service: &str) -> Result<()> {
+        let names = BTreeSet::from([service.to_string()]);
+        self.converge(PLATFORM_NAMESPACE, platform, &names, Until::Ready)
+    }
+
+    /// Records the environment, then waits for the applications of `names`.
     fn converge(
         &self,
         namespace: &str,
         environment: &EnvironmentSpec,
         names: &BTreeSet<String>,
+        until: Until,
     ) -> Result<()> {
+        self.layout.ensure()?;
         self.layout.write_environment(namespace, environment)?;
         self.start_supervisor()?;
         let expected = names
@@ -71,6 +124,7 @@ impl<'a> NativeEngine<'a> {
             .collect::<BTreeMap<_, _>>();
         let mut shown = BTreeMap::new();
         let mut settled: Option<Instant> = None;
+        let started = Instant::now();
         loop {
             let status = self.layout.status()?.with_context(|| {
                 format!(
@@ -98,9 +152,10 @@ impl<'a> NativeEngine<'a> {
                         self.layout.app_log(namespace, &app.app).display()
                     );
                 }
-                if app.phase != Phase::Starting {
-                    running += 1;
-                }
+                running += usize::from(match until {
+                    Until::Running => app.phase != Phase::Starting,
+                    Until::Ready => app.phase == Phase::Ready,
+                });
                 let line = describe(app);
                 if shown.get(key) != Some(&line) {
                     println!("  {} : {line}", app.app);
@@ -110,9 +165,16 @@ impl<'a> NativeEngine<'a> {
             if running < expected.len() {
                 settled = None;
             } else if expected.is_empty()
+                || until == Until::Ready
                 || settled.get_or_insert_with(Instant::now).elapsed() >= SETTLE
             {
                 return Ok(());
+            }
+            if until == Until::Ready && started.elapsed() > READY_LIMIT {
+                bail!(
+                    "{namespace} n'est pas prêt après {} s (oasys native status)",
+                    READY_LIMIT.as_secs()
+                );
             }
             std::thread::sleep(POLL);
         }
@@ -206,6 +268,9 @@ impl<'a> NativeEngine<'a> {
 
     /// `oasys native remove`: stops an environment and deletes what the engine kept of it.
     pub fn remove(&self, namespace: &str) -> Result<()> {
+        if namespace == PLATFORM_NAMESPACE {
+            bail!("{namespace} sert à tous les environnements ; oasys native down l'arrête");
+        }
         let environment = self
             .layout
             .environment(namespace)?
@@ -239,6 +304,9 @@ impl<'a> NativeEngine<'a> {
             ))?;
         }
         println!("{namespace} supprimé ; ses secrets générés sont conservés");
+        if environment.services.contains_key(postgres::APP) {
+            println!("sa base aussi : oasys native postgres drop {namespace} la supprime");
+        }
         Ok(())
     }
 
@@ -284,15 +352,34 @@ fn describe(app: &AppStatus) -> String {
 
 impl Engine for NativeEngine<'_> {
     fn plan(&self, manifest: &Manifest) -> Result<ProjectPlan> {
-        let wanted = self.compile(manifest, Missing::Placeholder)?;
+        let (wanted, credentials) = self.compile(manifest, Missing::Placeholder)?;
         let current = self.layout.environment(&manifest.namespace())?;
-        Ok(diff(current.as_ref(), &wanted))
+        let mut plan = diff(current.as_ref(), &wanted);
+        if let Some(credentials) = &credentials {
+            let platform = self.layout.environment(PLATFORM_NAMESPACE)?;
+            if platform.is_some_and(|platform| platform.apps.contains_key(postgres::APP)) {
+                plan.unchanged += 1;
+            } else {
+                let service = format!("service/{}", postgres::APP);
+                plan.pending(Action::Create, service, Vec::new());
+            }
+            let shell = postgres::Shell::new(&self.layout)?;
+            plan_backends(&mut plan, &shell, credentials, PENDING_VALUE)?;
+        }
+        Ok(plan)
     }
 
     fn apply(&self, manifest: &Manifest, prune: bool) -> Result<()> {
         let namespace = manifest.namespace();
-        let mut wanted = self.compile(manifest, Missing::Generate)?;
-        self.layout.ensure()?;
+        let (mut wanted, credentials) = self.compile(manifest, Missing::Generate)?;
+        if let Some(credentials) = &credentials {
+            let postgres = Postgres::new(self)?;
+            postgres.start(&credentials.platform_postgres_admin_password)?;
+            // No Valkey yet: `compile` refuses it.
+            for summary in provision_backends(postgres.shell(), credentials, "")? {
+                println!("~ {summary}");
+            }
+        }
         let current = self.layout.environment(&namespace)?;
         let plan = diff(current.as_ref(), &wanted);
         let names = wanted.apps.keys().cloned().collect();
@@ -311,7 +398,7 @@ impl Engine for NativeEngine<'_> {
                 wanted.apps.entry(name).or_insert(app);
             }
         }
-        self.converge(&namespace, &wanted, &names)?;
+        self.converge(&namespace, &wanted, &names, Until::Running)?;
         println!("{namespace} est en marche sur le moteur natif");
         Ok(())
     }
@@ -342,7 +429,7 @@ impl Engine for NativeEngine<'_> {
                 }
             }
         }
-        self.converge(&namespace, &environment, &restarted)
+        self.converge(&namespace, &environment, &restarted, Until::Running)
     }
 
     fn observe(&self, request: ObserveRequest, observers: Observers) -> Result<()> {
@@ -367,6 +454,7 @@ project "demo" {
   domain = "demo.test"
   engine = "native"
 }
+postgres "main" { enabled = true }
 secret "app" { generate = ["KEY"] }
 app "api" {
   image = "example/api"
@@ -377,7 +465,16 @@ app "api" {
         )
         .unwrap();
         let plan = NativeEngine::new(&paths).plan(&manifest).unwrap();
-        assert_eq!(plan.changes.len(), 2);
+        let resources = plan.changes.iter().map(|change| change.resource.as_str());
+        assert_eq!(
+            resources.collect::<Vec<_>>(),
+            [
+                "network",
+                "app/api",
+                "service/oasys-postgres",
+                "postgres/demo-dev"
+            ]
+        );
         assert!(!paths.root.exists());
     }
 }

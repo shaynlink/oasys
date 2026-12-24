@@ -116,13 +116,26 @@ is retried after 1 to 30 seconds.
   `api.<namespace>` and `api.<namespace>.svc.cluster.local` resolve as they do on
   Kubernetes. There is no service address: a name leads to the machine itself.
 - **Firewall.** The nftables ruleset is applied before the application starts.
-  Only the Mac and the machines of the same environment get in. Egress is enforced
+  Only the Mac and the machines of the same environment get in; a shared service also
+  opens its port to the environments that enable it. Egress is enforced
   too, unlike on the Oasys CRI: `dns-only` (the default) and `deny` reject the
   Internet at once, and `allow-all` needs a `network.mode` other than `strict`.
 - **State.** `state.lilia` holds addresses and images, and belongs to the
   supervisor alone. Development caches are sparse disks that outlive the machine
   and go away with the application.
-- **Missing.** Shared services, routes, tunnels, runners, metrics, replicas and
+- **PostgreSQL.** One server for every project, from the official image, is the only
+  application of the reserved `oasys-platform` environment. It keeps its Kubernetes
+  name, so `DATABASE_URL` is the same on both engines. TLS is mandatory, the superuser
+  only connects from inside the machine, and the same idempotent script as on
+  Kubernetes creates one role and one database per environment
+  ([`provision.rs`](src/provision.rs)). Its disk, `~/.oasys/native/data`, outlives the
+  machine: oasys-vmd gives it a journal, checks it before mounting it and unmounts it
+  before stopping. Without that journal the server does not start.
+- **Backups.** `pg_dump` and `pg_restore` run inside the machine and stream through
+  oasys-vmd. A restore fills a second database, locks the project out, saves the
+  current database, then swaps both names in one transaction. A failure before the
+  swap leaves the project's database as it was.
+- **Missing.** Other shared services, routes, tunnels, runners, metrics, replicas and
   zero-downtime updates are refused by name, never ignored.
 
 ## 3. Network and environment isolation

@@ -66,6 +66,9 @@ pub fn init_root_ca(paths: &OasysPaths, force: bool) -> Result<PathBuf> {
     Ok(cert_path)
 }
 
+/// Suffix of the names applications have for one another, on both engines.
+const CLUSTER_SUFFIX: &str = ".svc.cluster.local";
+
 /// Issues a leaf TLS certificate with SANs (`domain`, `*.domain`, and extra SANs) signed by the local Root CA.
 pub fn issue_domain_cert(
     paths: &OasysPaths,
@@ -93,7 +96,9 @@ pub fn issue_domain_cert(
     dns_sans.insert(format!("*.{primary}"));
     for san in extra_sans {
         let clean = san.trim().trim_end_matches('.').to_ascii_lowercase();
-        validate_dns_name(&clean)?;
+        // The Mac never resolves the internal names of the applications: Bonjour's `.local`, refused
+        // for a domain, does not concern them.
+        validate_dns_name(clean.strip_suffix(CLUSTER_SUFFIX).unwrap_or(&clean))?;
         dns_sans.insert(clean);
     }
 
@@ -372,6 +377,9 @@ mod tests {
         init_root_ca(&paths, false).unwrap();
         let err = issue_domain_cert(&paths, "disblock.local", &[]).unwrap_err();
         assert!(err.to_string().contains(".local"));
+        let issue = |san: &str| issue_domain_cert(&paths, "disblock.oasys", &[san.into()]);
+        assert!(issue("disblock.local").is_err());
+        assert!(issue("api.demo-dev.svc.cluster.local").is_ok());
         let _ = fs::remove_dir_all(&paths.root);
     }
 }

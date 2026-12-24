@@ -1,6 +1,8 @@
 //! Connections from the Mac to an application, relayed by oasys-vmd: it alone needs the macOS
 //! permission to reach the machines' network.
 
+use super::exec::exec;
+use super::spec::Readiness;
 use super::store::{Layout, app_key};
 use crate::config::{Manifest, WorkloadReadinessConfig};
 use crate::engine::PortForwards;
@@ -27,9 +29,7 @@ pub fn forward(layout: &Layout, manifest: &Manifest) -> Result<PortForwards> {
         .flat_map(|local| &local.expose_ports);
     let mut listeners = Vec::new();
     for port in ports {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port.host_port))
-            .with_context(|| format!("port local 127.0.0.1:{}", port.host_port))?;
-        listener.set_nonblocking(true)?;
+        let listener = listen(port.host_port)?;
         println!(
             "[dev] local uniquement: http://127.0.0.1:{} -> {}/{}",
             port.host_port, port.service, port.target_port
@@ -37,6 +37,21 @@ pub fn forward(layout: &Layout, manifest: &Manifest) -> Result<PortForwards> {
         let machine = app_key(&manifest.namespace(), &port.service);
         listeners.push((listener, machine, port.target_port));
     }
+    relay_all(layout, listeners)
+}
+
+pub fn listen(port: u16) -> Result<TcpListener> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .with_context(|| format!("port local 127.0.0.1:{port}"))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+/// Relays what each listener accepts to the port of a machine.
+pub fn relay_all(
+    layout: &Layout,
+    listeners: Vec<(TcpListener, String, u16)>,
+) -> Result<PortForwards> {
     if listeners.is_empty() {
         return Ok(PortForwards::default());
     }
@@ -61,7 +76,7 @@ async fn accept(listener: tokio::net::TcpListener, vmd: PathBuf, machine: String
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
             Err(error) => {
-                eprintln!("[dev] connexion locale refusée : {error}");
+                eprintln!("connexion locale refusée : {error}");
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
@@ -73,7 +88,7 @@ async fn accept(listener: tokio::net::TcpListener, vmd: PathBuf, machine: String
                 relay(vmd.port_forward(&machine, port.into()).await?, stream).await
             };
             if let Err(error) = relayed.await {
-                eprintln!("[dev] {machine}:{port} : {error:#}");
+                eprintln!("{machine}:{port} : {error:#}");
             }
         });
     }
@@ -114,8 +129,29 @@ async fn relay(forward: PortForwardStream, stream: TcpStream) -> Result<()> {
     }
 }
 
-/// Checks that the application answers its readiness request with a success or a redirection.
-pub async fn probe(
+/// Time a command has to tell whether the application is ready.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Checks that the application can be used.
+pub async fn probe(vmd: &VmdClient, machine: &str, readiness: &Readiness) -> Result<()> {
+    match readiness {
+        Readiness::Http(request) => probe_http(vmd, machine, request).await,
+        Readiness::Command { args, env } => {
+            let mut output = tokio::io::sink();
+            let run = exec(vmd, machine, args, env, tokio::io::empty(), &mut output);
+            let (code, stderr) = tokio::time::timeout(COMMAND_TIMEOUT, run)
+                .await
+                .with_context(|| format!("pas de réponse en {} s", COMMAND_TIMEOUT.as_secs()))??;
+            if code != 0 {
+                bail!("pas encore prête (code {code}) {}", stderr.trim());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The answer must be a success or a redirection.
+async fn probe_http(
     vmd: &VmdClient,
     machine: &str,
     readiness: &WorkloadReadinessConfig,

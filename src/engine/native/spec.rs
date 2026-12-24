@@ -1,10 +1,13 @@
 //! What an environment must run, compiled from its manifest: the only thing the supervisor reads.
 
+use super::postgres;
 use crate::config::{
     DevCacheConfig, EgressPolicy, Manifest, NetworkMode, WorkloadConfig, WorkloadReadinessConfig,
     validate_identifier,
 };
 use crate::engine::{Action, ProjectPlan};
+use crate::platform::PLATFORM_NAMESPACE;
+use crate::platform_shared::POSTGRES_PORT;
 use crate::render::dev_entrypoint;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -24,6 +27,8 @@ pub struct EnvironmentSpec {
     pub project: String,
     pub environment: String,
     pub egress: EgressPolicy,
+    /// Shared services its applications may reach: port by name in the platform environment.
+    pub services: BTreeMap<String, u16>,
     pub apps: BTreeMap<String, AppSpec>,
 }
 
@@ -40,11 +45,22 @@ pub struct AppSpec {
     pub cpus: u32,
     /// What the application can use; the VM gets the overhead of its kernel on top.
     pub memory_mib: u64,
-    /// `port` is always set.
-    pub readiness: Option<WorkloadReadinessConfig>,
+    pub readiness: Option<Readiness>,
     /// Mounts the synced sources, read-only, on `/workspace`.
     pub workspace: bool,
     pub caches: Vec<DevCacheConfig>,
+    /// Where to mount a disk that outlives the application itself. Only a shared service has one.
+    pub data: Option<String>,
+}
+
+/// How to know that an application can be used.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Readiness {
+    /// `port` is always set.
+    Http(WorkloadReadinessConfig),
+    /// A command that succeeds, run in the machine.
+    Command { args: Vec<String>, env: Vec<String> },
 }
 
 impl AppSpec {
@@ -74,7 +90,6 @@ fn unsupported(manifest: &Manifest) -> Vec<String> {
             found.push(format!("service {name}"));
         }
     };
-    service("postgres", services.postgres.as_ref().map(|s| s.enabled));
     service("valkey", services.redis.as_ref().map(|s| s.enabled));
     service("nats", services.nats.as_ref().map(|s| s.enabled));
     service("kafka", services.kafka.as_ref().map(|s| s.enabled));
@@ -126,11 +141,19 @@ fn unsupported(manifest: &Manifest) -> Vec<String> {
     found
 }
 
-/// Compiles the manifest with the values of its secrets, by name.
+/// Name of the secret holding the variables of the shared services. A manifest cannot declare it.
+const SERVICE_CREDENTIALS: &str = "oasys service credentials";
+
+/// Compiles the manifest with the values of its secrets, by name, and the variables of the services
+/// it enables.
 pub fn compile(
     manifest: &Manifest,
     secrets: Vec<(String, BTreeMap<String, String>)>,
+    service_variables: Vec<(&'static str, String)>,
 ) -> Result<EnvironmentSpec> {
+    if manifest.namespace() == PLATFORM_NAMESPACE {
+        bail!("{PLATFORM_NAMESPACE} est réservé aux services partagés d'Oasys");
+    }
     let unsupported = unsupported(manifest);
     if !unsupported.is_empty() {
         bail!(
@@ -139,7 +162,15 @@ pub fn compile(
             unsupported.join(", ")
         );
     }
-    let secrets = secrets.into_iter().collect::<BTreeMap<_, _>>();
+    let mut secrets = secrets.into_iter().collect::<BTreeMap<_, _>>();
+    if !service_variables.is_empty() {
+        let variables = service_variables
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect();
+        secrets.insert(SERVICE_CREDENTIALS.into(), variables);
+    }
+    let postgres = manifest.services.postgres.as_ref();
     Ok(EnvironmentSpec {
         project: manifest.project.clone(),
         environment: manifest.environment.clone(),
@@ -148,6 +179,11 @@ pub fn compile(
             (EgressPolicy::AllowAll, NetworkMode::Strict) => EgressPolicy::DnsOnly,
             (egress, _) => egress,
         },
+        services: postgres
+            .filter(|postgres| postgres.enabled)
+            .map(|_| (postgres::APP.to_string(), POSTGRES_PORT))
+            .into_iter()
+            .collect(),
         apps: manifest
             .workloads
             .iter()
@@ -166,15 +202,17 @@ fn compile_app(
 ) -> Result<AppSpec> {
     // The name becomes a host name, a directory and a VM identifier.
     validate_identifier("app", &app.name, 40)?;
-    let env_from = app
-        .env_from
-        .iter()
-        .map(|reference| {
-            reference
-                .strip_prefix("secret.")
-                .unwrap_or(reference)
-                .to_string()
-        })
+    // First, so that the project's own secrets win, as on Kubernetes.
+    let env_from = secrets
+        .contains_key(SERVICE_CREDENTIALS)
+        .then_some(SERVICE_CREDENTIALS)
+        .into_iter()
+        .chain(
+            app.env_from
+                .iter()
+                .map(|reference| reference.strip_prefix("secret.").unwrap_or(reference)),
+        )
+        .map(String::from)
         .collect::<Vec<_>>();
     let (cpus, memory_mib) = size(app)?;
     Ok(AppSpec {
@@ -197,16 +235,17 @@ fn compile_app(
         memory_mib,
         readiness: app.readiness.clone().map(|readiness| {
             let port = readiness.port.unwrap_or(app.port);
-            WorkloadReadinessConfig {
+            Readiness::Http(WorkloadReadinessConfig {
                 port: Some(port),
                 ..readiness
-            }
+            })
         }),
         workspace: app.dev.is_some(),
         caches: app
             .dev
             .as_ref()
             .map_or_else(Vec::new, |dev| dev.caches.clone()),
+        data: None,
     })
 }
 
@@ -275,10 +314,21 @@ pub fn diff(current: Option<&EnvironmentSpec>, wanted: &EnvironmentSpec) -> Proj
     let running = current.map_or(&none, |current| &current.apps);
     match current {
         None => plan.pending(Action::Create, "network".into(), Vec::new()),
-        Some(current) if current.egress != wanted.egress => {
-            plan.pending(Action::Update, "network".into(), vec!["egress".into()]);
+        Some(current) => {
+            let changes = [
+                ("egress", current.egress != wanted.egress),
+                ("services", current.services != wanted.services),
+            ];
+            let changed = changes.into_iter().filter(|(_, changed)| *changed);
+            let details = changed
+                .map(|(name, _)| name.to_string())
+                .collect::<Vec<_>>();
+            if details.is_empty() {
+                plan.unchanged += 1;
+            } else {
+                plan.pending(Action::Update, "network".into(), details);
+            }
         }
-        Some(_) => plan.unchanged += 1,
     }
     for (name, app) in &wanted.apps {
         let resource = format!("app/{name}");
@@ -339,14 +389,14 @@ mod tests {
 
     fn compiled(body: &str) -> EnvironmentSpec {
         let secrets = BTreeMap::from([("KEY".to_string(), "hidden".to_string())]);
-        compile(&manifest(body), vec![("app".into(), secrets)]).unwrap()
+        compile(&manifest(body), vec![("app".into(), secrets)], Vec::new()).unwrap()
     }
 
     #[test]
     fn everything_it_cannot_run_is_refused_at_once() {
         let manifest = manifest(
             r#"
-postgres "main" { enabled = true }
+valkey "main" { enabled = true }
 nats "main" { enabled = false }
 app "web" {
   image = "example/web"
@@ -356,11 +406,11 @@ app "web" {
 }
 "#,
         );
-        let Err(error) = compile(&manifest, Vec::new()) else {
+        let Err(error) = compile(&manifest, Vec::new(), Vec::new()) else {
             panic!("manifeste accepté");
         };
         let error = error.to_string();
-        for part in ["service postgres", "app web : replicas = 2", "routes HTTPS"] {
+        for part in ["service valkey", "app web : replicas = 2", "routes HTTPS"] {
             assert!(error.contains(part), "{part} absent de {error}");
         }
         assert!(!error.contains("nats"), "{error}");
@@ -405,12 +455,53 @@ app "api" {
     }
 
     #[test]
+    fn postgres_gives_its_url_to_every_application() {
+        let manifest = manifest(
+            r#"
+postgres "main" { enabled = true }
+secret "app" { generate = ["DATABASE_URL"] }
+app "api" {
+  image = "x"
+  port = 80
+}
+app "own" {
+  image = "x"
+  port = 80
+  env_from = ["app"]
+}
+"#,
+        );
+        let own = BTreeMap::from([("DATABASE_URL".to_string(), "own".to_string())]);
+        let environment = compile(
+            &manifest,
+            vec![("app".into(), own)],
+            vec![("DATABASE_URL", "shared".into())],
+        )
+        .unwrap();
+        assert_eq!(environment.services[postgres::APP], POSTGRES_PORT);
+        let url = |app: &str| environment.apps[app].variables().last().unwrap().1;
+        assert_eq!(url("api"), "shared");
+        assert_eq!(url("own"), "own");
+    }
+
+    #[test]
+    fn the_platform_environment_is_reserved() {
+        let manifest = Manifest::from_hcl(
+            &HEADER
+                .replace("demo\"", "oasys\"")
+                .replace("\"dev\"", "\"platform\""),
+        )
+        .unwrap();
+        assert!(compile(&manifest, Vec::new(), Vec::new()).is_err());
+    }
+
+    #[test]
     fn invalid_quantities_and_names_are_refused() {
         for quantity in ["", "Mi", "12Zi", "0", "-1"] {
             assert!(super::quantity(quantity).is_err(), "{quantity:?}");
         }
         let manifest = manifest("app \"../api\" {\n image = \"x\"\n port = 80\n}\n");
-        assert!(compile(&manifest, Vec::new()).is_err());
+        assert!(compile(&manifest, Vec::new(), Vec::new()).is_err());
     }
 
     #[test]

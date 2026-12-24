@@ -4,8 +4,9 @@
 //! seed ACL, both owned by `oasys platform install`. `managed.roles` is one atomic list, so a project
 //! adding itself there would be dropped by the next platform install, and a `Database` carries neither
 //! grants nor default privileges. Projects therefore run their own idempotent scripts inside the
-//! backend pod. Scripts and passwords only travel over the exec stdin, never as arguments.
+//! backend, a pod or a native machine. Scripts and passwords only travel over the exec stdin, never as arguments.
 
+use crate::engine::{Action, ProjectPlan};
 use crate::kube_client::{ExecOutput, ExecTarget, OasysKubeClient};
 use crate::platform::PLATFORM_NAMESPACE;
 use crate::platform_shared::{POSTGRES_CLUSTER, VALKEY_ADMIN_USER, VALKEY_PORT};
@@ -34,13 +35,78 @@ enum Verification {
     OkReplies(usize),
 }
 
-/// One script to run in the ready pod of a shared backend.
+/// A service shared by the projects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Postgres,
+    Valkey,
+}
+
+impl Backend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Valkey => "valkey",
+        }
+    }
+
+    fn container(self) -> &'static str {
+        self.name()
+    }
+
+    fn pod_selector(self) -> String {
+        match self {
+            Self::Postgres => {
+                format!("cnpg.io/cluster={POSTGRES_CLUSTER},cnpg.io/instanceRole=primary")
+            }
+            Self::Valkey => "app.kubernetes.io/name=valkey".into(),
+        }
+    }
+}
+
+/// Reaches the server of a backend, wherever it runs.
+pub trait BackendShell {
+    /// The instance able to answer, `None` while there is none.
+    fn ready_instance(&self, backend: Backend) -> Result<Option<String>>;
+
+    /// Runs a command next to the server and feeds it `script`, the only channel for secrets.
+    fn run(
+        &self,
+        backend: Backend,
+        instance: &str,
+        command: &[String],
+        script: &str,
+        timeout: Duration,
+    ) -> Result<ExecOutput>;
+}
+
+impl BackendShell for OasysKubeClient {
+    fn ready_instance(&self, backend: Backend) -> Result<Option<String>> {
+        self.ready_pod(PLATFORM_NAMESPACE, &backend.pod_selector())
+    }
+
+    fn run(
+        &self,
+        backend: Backend,
+        instance: &str,
+        command: &[String],
+        script: &str,
+        timeout: Duration,
+    ) -> Result<ExecOutput> {
+        let target = ExecTarget {
+            namespace: PLATFORM_NAMESPACE,
+            pod: instance,
+            container: backend.container(),
+        };
+        self.exec_script(&target, command, script, timeout)
+    }
+}
+
+/// One script to run next to the ready server of a shared backend.
 struct ProvisionStep {
-    backend: &'static str,
+    backend: Backend,
     /// What gets created, without any secret.
     summary: String,
-    pod_selector: String,
-    container: &'static str,
     command: Vec<String>,
     script: String,
     /// Values masked in every error message (`psql` quotes the failing line).
@@ -74,62 +140,63 @@ impl Reply {
 
 /// What a backend currently grants to the project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackendState {
+enum BackendState {
     /// Account, data and permissions match the manifest.
     Current,
     /// Something is absent or differs: provisioning will fix it.
     Outdated,
-    /// No ready pod to ask.
+    /// No ready server to ask.
     Unreachable,
 }
 
-/// Read-only answer of one backend about the project's access.
-#[derive(Debug, Clone)]
-pub struct BackendCheck {
-    pub backend: &'static str,
-    pub summary: String,
-    pub state: BackendState,
-}
-
-/// Asks every backend the project enables whether its access is up to date, without changing it.
-pub fn check_backends(
-    client: &OasysKubeClient,
+/// Adds to a plan what every backend the project enables would have to change, by reading only.
+pub fn plan_backends(
+    plan: &mut ProjectPlan,
+    shell: &dyn BackendShell,
     creds: &ProjectServiceCredentials,
     valkey_admin_password: &str,
-) -> Result<Vec<BackendCheck>> {
-    provision_steps(creds, valkey_admin_password)
-        .into_iter()
-        .map(|step| {
-            let state = step
-                .state(client)
-                .with_context(|| format!("Vérification de {} impossible", step.backend))?;
-            Ok(BackendCheck {
-                backend: step.backend,
-                summary: step.summary,
-                state,
-            })
-        })
-        .collect()
+) -> Result<()> {
+    for step in provision_steps(creds, valkey_admin_password) {
+        let name = step.backend.name();
+        let state = step
+            .state(shell)
+            .with_context(|| format!("Vérification de {name} impossible"))?;
+        let resource = format!("{name}/{}", plan.namespace);
+        match state {
+            BackendState::Current => plan.unchanged += 1,
+            BackendState::Outdated => {
+                plan.pending(Action::Update, resource, vec![step.summary]);
+            }
+            BackendState::Unreachable => plan.pending(
+                Action::Update,
+                resource,
+                vec![step.summary, "aucun serveur prêt, état inconnu".to_string()],
+            ),
+        }
+    }
+    Ok(())
 }
 
 /// Brings the project's access up to date on every shared backend it enables, and returns what
 /// had to change.
 pub fn provision_backends(
-    client: &OasysKubeClient,
+    shell: &dyn BackendShell,
     creds: &ProjectServiceCredentials,
     valkey_admin_password: &str,
 ) -> Result<Vec<String>> {
     let mut changed = Vec::new();
     for step in provision_steps(creds, valkey_admin_password) {
         let provision = || -> Result<bool> {
-            if step.state(client)? == BackendState::Current {
+            if step.state(shell)? == BackendState::Current {
                 return Ok(false);
             }
-            step.run(client)?;
+            step.run(shell)?;
             Ok(true)
         };
-        if provision().with_context(|| format!("Provisionnement {} impossible", step.backend))? {
-            changed.push(format!("{}: {}", step.backend, step.summary));
+        if provision()
+            .with_context(|| format!("Provisionnement {} impossible", step.backend.name()))?
+        {
+            changed.push(format!("{}: {}", step.backend.name(), step.summary));
         }
     }
     Ok(changed)
@@ -149,10 +216,8 @@ fn provision_steps(
 
 fn postgres_step(pg: &PostgresBinding) -> ProvisionStep {
     ProvisionStep {
-        backend: "postgres",
+        backend: Backend::Postgres,
         summary: format!("rôle {}, base {}", pg.username, pg.database),
-        pod_selector: format!("cnpg.io/cluster={POSTGRES_CLUSTER},cnpg.io/instanceRole=primary"),
-        container: "postgres",
         command: to_args(&[
             "psql",
             "--no-psqlrc",
@@ -211,10 +276,8 @@ fn valkey_step(redis: &RedisBinding, admin_password: &str) -> ProvisionStep {
         render_redis_acl(redis)
     );
     ProvisionStep {
-        backend: "valkey",
+        backend: Backend::Valkey,
         summary: format!("utilisateur {}, clés {}", redis.username, redis.key_prefix),
-        pod_selector: "app.kubernetes.io/name=valkey".to_string(),
-        container: "valkey",
         command: to_args(&["valkey-cli", "-h", "127.0.0.1", "-p"])
             .into_iter()
             .chain([VALKEY_PORT.to_string()])
@@ -272,12 +335,13 @@ fn to_args(args: &[&str]) -> Vec<String> {
 
 impl ProvisionStep {
     /// Compares the backend with what the step would set up, by reading only.
-    fn state(&self, client: &OasysKubeClient) -> Result<BackendState> {
-        let Some(pod) = client.ready_pod(PLATFORM_NAMESPACE, &self.pod_selector)? else {
+    fn state(&self, shell: &dyn BackendShell) -> Result<BackendState> {
+        let Some(instance) = shell.ready_instance(self.backend)? else {
             return Ok(BackendState::Unreachable);
         };
-        let output = client.exec_script(
-            &self.target(&pod),
+        let output = shell.run(
+            self.backend,
+            &instance,
             &self.command,
             &self.check.script,
             EXEC_TIMEOUT,
@@ -313,25 +377,18 @@ impl ProvisionStep {
         })
     }
 
-    fn target<'a>(&self, pod: &'a str) -> ExecTarget<'a> {
-        ExecTarget {
-            namespace: PLATFORM_NAMESPACE,
-            pod,
-            container: self.container,
-        }
-    }
-
-    fn run(&self, client: &OasysKubeClient) -> Result<()> {
-        let pod = self.wait_for_pod(client)?;
-        let output = client.exec_script(
-            &self.target(&pod),
+    fn run(&self, shell: &dyn BackendShell) -> Result<()> {
+        let instance = self.wait_for_instance(shell)?;
+        let output = shell.run(
+            self.backend,
+            &instance,
             &self.command,
             &self.script,
             EXEC_TIMEOUT,
         )?;
         if let Some(failure) = output.failure {
             bail!(
-                "{} dans le pod {pod} : {failure}\n{}",
+                "{} dans {instance} : {failure}\n{}",
                 self.command[0],
                 self.redact(output.stderr.trim())
             );
@@ -339,22 +396,18 @@ impl ProvisionStep {
         self.verify(&output.stdout)
     }
 
-    fn wait_for_pod(&self, client: &OasysKubeClient) -> Result<String> {
+    fn wait_for_instance(&self, shell: &dyn BackendShell) -> Result<String> {
         let started = Instant::now();
         let mut announced = false;
         loop {
-            if let Some(pod) = client.ready_pod(PLATFORM_NAMESPACE, &self.pod_selector)? {
-                return Ok(pod);
+            if let Some(instance) = shell.ready_instance(self.backend)? {
+                return Ok(instance);
             }
             if started.elapsed() >= READY_TIMEOUT {
-                bail!(
-                    "aucun pod prêt après {} s ({}, namespace {PLATFORM_NAMESPACE})",
-                    READY_TIMEOUT.as_secs(),
-                    self.pod_selector
-                );
+                bail!("aucun serveur prêt après {} s", READY_TIMEOUT.as_secs());
             }
             if !announced {
-                println!("  {} : attente du backend…", self.backend);
+                println!("  {} : attente du backend…", self.backend.name());
                 announced = true;
             }
             std::thread::sleep(READY_POLL);
@@ -432,7 +485,7 @@ mod tests {
         let backends = |creds: &ProjectServiceCredentials| {
             provision_steps(creds, ADMIN)
                 .iter()
-                .map(|step| step.backend)
+                .map(|step| step.backend.name())
                 .collect::<Vec<_>>()
         };
         let mut creds = credentials();
@@ -461,12 +514,15 @@ mod tests {
     fn scripts_end_their_client_and_target_the_shared_pods() {
         let steps = provision_steps(&credentials(), ADMIN);
         assert_eq!(
-            steps[0].pod_selector,
+            steps[0].backend.pod_selector(),
             "cnpg.io/cluster=oasys-postgres,cnpg.io/instanceRole=primary"
         );
         assert!(steps[0].command.contains(&"--set=ON_ERROR_STOP=1".into()));
         assert!(steps[0].script.ends_with("\n\\q\n"));
-        assert_eq!(steps[1].pod_selector, "app.kubernetes.io/name=valkey");
+        assert_eq!(
+            steps[1].backend.pod_selector(),
+            "app.kubernetes.io/name=valkey"
+        );
         assert!(
             steps[1]
                 .script
