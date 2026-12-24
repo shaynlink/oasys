@@ -16,6 +16,8 @@ public protocol Machine: Sendable {
     func listen(_ port: UInt32) throws -> VsockListener
     /// Périphérique invité du disque `id` déclaré dans le `VmSpec`.
     func attachedDisk(_ id: String) -> AttachedFilesystem?
+    /// Disques de données montés, à démonter avant l'arrêt (`nil` hors invité Linux).
+    var dataDisks: DataDisks? { get }
     /// PID hôte du processus XPC Virtualization qui exécute la VM, s'il est connu.
     var hostPid: Int32? { get }
     /// Mémoire laissée à l'invité (ballon virtio) ; au plus celle du `VmSpec`.
@@ -35,6 +37,7 @@ public protocol MachineFactory: Sendable {
 
 extension Machine {
     public var guestOS: Oasys_Vmd_V1_GuestOs { .linux }
+    public var dataDisks: DataDisks? { nil }
 
     public func setMemoryTarget(_ bytes: UInt64) async throws {
         throw VmdError.unsupported("ballon mémoire hors invité Linux")

@@ -330,3 +330,27 @@ l'invité ne suffit pas (empreinte inchangée), seul un ballon virtio rend les p
 - Le noyau reprend des pages au ballon s'il manque de mémoire pendant la récupération.
 - Le processus d'une VM est reconnu par son chemin : `proc_name` tronque son nom à 31 caractères, si
   bien que l'empreinte et l'énergie des pods n'étaient jamais mesurées.
+
+## ADR-019 — Disques de données des VM d'infrastructure : démontés à l'arrêt, vérifiés au démarrage
+### Contexte
+Le 2026-12-16, le nœud restait `NotReady` : ext4 du kubelet abîmé (« structure needs cleaning »).
+La base kine avait aussi des blocs utilisés notés libres, donc réattribuables. Cause reproduite :
+`StopVm` faisait un `sync` puis coupait la VM, disques encore montés et processus en train
+d'écrire. Les disques étaient créés sans journal, et un ext4 sans journal jamais démonté reste
+« not clean » d'un démarrage à l'autre : les écarts s'accumulaient sans que rien ne les vérifie.
+### Décision
+- **Arrêt** : pour une VM qui a des disques de données, oasys-vmd envoie SIGTERM à tous ses
+  processus, SIGKILL à mi-délai, et démonte les disques avant de couper la VM. L'`umount` de
+  vminitd répond « réussi » même s'il abandonne sur `EBUSY` : seul le superbloc, relu dans l'image
+  côté hôte, prouve le démontage. SIGTERM sur oasys-vmd arrête d'abord ses VM de la même façon, et
+  `oasys cri down` commence par les VM d'infrastructure.
+- **Démarrage** : `MountRootfs` d'un disque `oasys-data-*` lance `e2fsck -p` (disque d'outils)
+  avant le montage. Une réparation qui demande une décision (code ≥ 4) ou un `e2fsck` absent
+  refuse le montage ; `oasys cri up` supprime alors la VM, et l'essai suivant redonne la cause.
+- **Journal** : `tune2fs -J size=64` l'ajoute au premier montage, aux disques neufs comme à ceux
+  créés avant cette décision. Un arrêt brutal (hibernation, coupure) se répare par rejeu.
+- Pas de `e2fsck -y` automatique : il peut détacher ou supprimer des fichiers de la base.
+### Conséquences
+Les VM d'infrastructure ont besoin du disque d'outils : son image est lue avant le control plane.
+Les disques scratch et racines, jetables, ne sont ni vérifiés ni démontés. Tests :
+`crates/oasys-vmd-client/tests/data_disks.rs` (VM réelles, `oasys-vmd --no-network`).

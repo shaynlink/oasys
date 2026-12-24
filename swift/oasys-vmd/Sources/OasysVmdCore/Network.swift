@@ -6,11 +6,7 @@ import Foundation
 /// Le ruleset est écrit côté hôte dans le dossier d'état de la VM (partagé en lecture
 /// seule) puis appliqué atomiquement par `nft -f` depuis le disque d'outils.
 public enum NetworkConfigurator {
-    public static let rulesetFile = "nftables.conf"
-    public static let rulesetPath = "\(GuestPaths.vmState)/\(rulesetFile)"
     public static let nftBinary = "\(GuestPaths.tools)/nft"
-    /// Sortie du dernier `nft -f`, au format de log CRI, dans le dossier d'état de la VM.
-    public static let nftLogFile = "nft.log"
 
     /// Messages d'un log CRI (`<horodatage> <flux> <F|P> <message>`), une ligne par message.
     static func criLogMessages(at url: URL) -> String {
@@ -52,24 +48,19 @@ public enum NetworkConfigurator {
             }
         }
         guard !request.nftRuleset.isEmpty else { return }
-        try Data(request.nftRuleset.utf8).write(
-            to: machine.hostStateDirectory.appendingPathComponent(rulesetFile), options: .atomic)
-        let applyID = "nft-\(UUID().uuidString.prefix(8).lowercased())"
-        let log = machine.hostStateDirectory.appendingPathComponent(nftLogFile)
-        try? FileManager.default.removeItem(at: log)
-        let spec = Oasys_Vmd_V1_ProcessSpec.with {
-            $0.vmID = request.vmID
-            $0.processID = applyID
-            $0.args = [nftBinary, "-f", rulesetPath]
-            // Processus à la racine de la VM : sans CAP_NET_ADMIN, netlink refuse le ruleset.
-            $0.addCapabilities = ["NET_ADMIN"]
-            $0.logPath = log.path
-        }
-        _ = try await processes.spawn(spec, machine: machine)
-        let exit = try await processes.wait(ProcessKey(vmID: request.vmID, containerID: "", processID: applyID))
-        guard exit.exitCode == 0 else {
+        // Un nom par application : l'invité garde un instant en cache l'entrée d'un fichier déjà lu, et
+        // ne trouverait plus celui qui l'a remplacé.
+        let file = "nftables-\(UUID().uuidString.prefix(8).lowercased()).conf"
+        let ruleset = machine.hostStateDirectory.appendingPathComponent(file)
+        try Data(request.nftRuleset.utf8).write(to: ruleset)
+        defer { try? FileManager.default.removeItem(at: ruleset) }
+        // Processus à la racine de la VM : sans CAP_NET_ADMIN, netlink refuse le ruleset.
+        let nft = try await GuestTool.run(
+            [nftBinary, "-f", "\(GuestPaths.vmState)/\(file)"], capabilities: ["NET_ADMIN"],
+            vmID: request.vmID, machine: machine, processes: processes)
+        guard nft.exitCode == 0 else {
             throw VmdError.failedPrecondition(
-                "nft -f a échoué dans la vm \(request.vmID) (code \(exit.exitCode)) : \(Self.criLogMessages(at: log))")
+                "nft -f a échoué dans la vm \(request.vmID) (code \(nft.exitCode)) : \(nft.output)")
         }
     }
 }

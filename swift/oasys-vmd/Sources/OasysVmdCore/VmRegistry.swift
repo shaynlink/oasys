@@ -110,6 +110,16 @@ public actor VmRegistry {
         return info
     }
 
+    /// Arrête en parallèle toutes les VM démarrées (arrêt du démon : elles tombent avec lui).
+    public func stopAll(timeoutSeconds: UInt32) async {
+        let running = vms.filter { $0.value.state == .running }.map(\.key)
+        await withTaskGroup(of: Void.self) { group in
+            for id in running {
+                group.addTask { _ = try? await self.stop(id, timeoutSeconds: timeoutSeconds) }
+            }
+        }
+    }
+
     public func list(selector: [String: String]) async -> [Oasys_Vmd_V1_VmInfo] {
         for (id, vm) in vms where labelsMatch(vm.spec.labels, selector: selector) {
             await refresh(id)

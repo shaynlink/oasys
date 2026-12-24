@@ -26,7 +26,12 @@ public enum GuestPaths {
 
     /// Disque sans système d'exploitation (scratch, données) : pas de resolv.conf à y écrire.
     public static func isDataDisk(containerID: String) -> Bool {
-        containerID == scratchID || containerID.hasPrefix(dataPrefix)
+        containerID == scratchID || isPersistent(containerID: containerID)
+    }
+
+    /// Disque de données d'infrastructure : il survit à la VM et doit rester cohérent (ADR-019).
+    public static func isPersistent(containerID: String) -> Bool {
+        containerID.hasPrefix(dataPrefix)
     }
 }
 
@@ -105,6 +110,7 @@ public final class ContainerizationMachine: Machine {
     private let instance: any VirtualMachineInstance
     private let logger: Logger
     private let pid = PidBox()
+    public let dataDisks: DataDisks? = DataDisks()
 
     init(spec: Oasys_Vmd_V1_VmSpec, instance: any VirtualMachineInstance, hostStateDirectory: URL, logger: Logger) {
         self.spec = spec
@@ -167,15 +173,23 @@ public final class ContainerizationMachine: Machine {
         }
     }
 
-    /// `VZVirtualMachine.stop` coupe l'alimentation : le noyau invité vide d'abord ses caches vers
-    /// les disques (`sync`), sinon les écritures récentes sont perdues et l'ext4 s'abîme.
+    /// `VZVirtualMachine.stop` coupe l'alimentation. Les disques de données sont d'abord démontés :
+    /// un `sync` seul laisse l'ext4 monté, et les écritures qui le suivent l'abîment (ADR-019). Le
+    /// `sync` reste pour les autres caches (partages virtiofs).
     public func stop(timeoutSeconds: UInt32) async throws {
+        let seconds = max(timeoutSeconds, 1)
         do {
-            try await Self.bounded(seconds: max(timeoutSeconds, 1)) { [self] in
-                try await withAgent { try await $0.sync() }
+            try await Self.bounded(seconds: seconds) { [self] in
+                try await withAgent { agent in
+                    let stuck = await dataDisks?.release(agent: agent, timeout: .seconds(Int(seconds)) * 4 / 5) ?? []
+                    for image in stuck {
+                        logger.error("\(image.path) encore monté à l'arrêt de \(spec.id) : vérifié au prochain démarrage")
+                    }
+                    try await agent.sync()
+                }
             }
         } catch {
-            logger.warning("sync de \(spec.id) avant arrêt impossible : \(error)")
+            logger.warning("arrêt de \(spec.id) sans vider les disques : \(error)")
         }
         try await instance.stop()
     }

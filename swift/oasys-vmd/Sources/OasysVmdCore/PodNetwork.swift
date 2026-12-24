@@ -11,7 +11,8 @@ import vmnet
 public final class PodNetwork: Sendable {
     public let name: String
     public let subnet: CIDRv4
-    nonisolated(unsafe) private let reference: vmnet_network_ref
+    /// `nil` : démon lancé sans réseau, seules les VM sans NIC démarrent.
+    nonisolated(unsafe) private let reference: vmnet_network_ref?
 
     public init(name: String, subnet: CIDRv4) throws {
         var status: vmnet_return_t = .VMNET_FAILURE
@@ -34,6 +35,21 @@ public final class PodNetwork: Sendable {
         self.reference = ref
     }
 
+    /// Réseau absent : aucun réseau vmnet n'est créé sur l'hôte et toute NIC est refusée. Les tests
+    /// de bout en bout tournent ainsi à côté d'un cluster sans toucher à InternetSharing.
+    public init(disabled name: String, subnet: CIDRv4) {
+        self.name = name
+        self.subnet = subnet
+        self.reference = nil
+    }
+
+    private func requireReference() throws -> vmnet_network_ref {
+        guard let reference else {
+            throw VmdError.failedPrecondition("réseau \(name) désactivé (--no-network) : VM sans NIC uniquement")
+        }
+        return reference
+    }
+
     public var gateway: IPv4Address { subnet.gateway }
 
     /// Interface Virtualization pour une NIC du `VmSpec`.
@@ -48,7 +64,7 @@ public final class PodNetwork: Sendable {
         let gateway = nic.gateway.isEmpty ? self.gateway : try IPv4Address(nic.gateway)
         let mac = nic.macAddress.isEmpty ? nil : try MACAddress(nic.macAddress)
         return VmnetNetwork.Interface(
-            reference: reference,
+            reference: try requireReference(),
             ipv4Address: address,
             ipv4Gateway: gateway,
             macAddress: mac
@@ -66,6 +82,6 @@ public final class PodNetwork: Sendable {
     /// Démarre une interface vmnet sur le réseau (adresse MAC attribuée par vmnet), pour un
     /// hyperviseur hors Virtualization.framework (QEMU, relayé par `VmnetFrameRelay`).
     public func startInterface() async throws -> VmnetInterface {
-        try await VmnetInterface.start(on: reference)
+        try await VmnetInterface.start(on: try requireReference())
     }
 }

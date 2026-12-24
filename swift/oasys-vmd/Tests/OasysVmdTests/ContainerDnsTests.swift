@@ -14,7 +14,17 @@ final class DirectoryAgent: VirtualMachineAgent {
     let root: URL
     private let binds = Mutex<[String: String]>([:])
 
-    init(root: URL) { self.root = root }
+    /// Réactions de la VM à un umount et à un signal, pour les tests d'arrêt.
+    let onUmount: (@Sendable (String) -> Void)?
+    let onKill: (@Sendable (Int32, Int32) -> Void)?
+
+    init(
+        root: URL, onUmount: (@Sendable (String) -> Void)? = nil, onKill: (@Sendable (Int32, Int32) -> Void)? = nil
+    ) {
+        self.root = root
+        self.onUmount = onUmount
+        self.onKill = onKill
+    }
 
     /// Fichier que voit un processus à `path`, montages bind compris.
     func visible(_ path: String) -> URL {
@@ -50,8 +60,15 @@ final class DirectoryAgent: VirtualMachineAgent {
     }
     func getenv(key: String) async throws -> String { throw unused() }
     func setenv(key: String, value: String) async throws { throw unused() }
-    func umount(path: String, flags: Int32) async throws { throw unused() }
-    func kill(pid: Int32, signal: Int32) async throws -> Int32 { throw unused() }
+    func umount(path: String, flags: Int32) async throws {
+        guard let onUmount else { throw unused() }
+        onUmount(path)
+    }
+    func kill(pid: Int32, signal: Int32) async throws -> Int32 {
+        guard let onKill else { throw unused() }
+        onKill(pid, signal)
+        return 0
+    }
     func createProcess(
         id: String, containerID: String?, stdinPort: UInt32?, stdoutPort: UInt32?, stderrPort: UInt32?,
         ociRuntimePath: String?, configuration: ContainerizationOCI.Spec, options: Data?

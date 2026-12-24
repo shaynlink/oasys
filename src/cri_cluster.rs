@@ -17,7 +17,7 @@ use k8s_openapi::jiff::Timestamp;
 use kube::Api;
 use kube::api::ListParams;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -175,7 +175,12 @@ fn write_cluster_files(layout: &CriLayout, net: &Network) -> Result<()> {
     Ok(())
 }
 
-fn control_plane_vm(layout: &CriLayout, net: &Network, options: &UpOptions) -> InfraVm {
+fn control_plane_vm(
+    layout: &CriLayout,
+    net: &Network,
+    options: &UpOptions,
+    tools: &Path,
+) -> InfraVm {
     let mut env =
         vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string()];
     if let Some(endpoint) = &options.kine_endpoint {
@@ -196,6 +201,7 @@ fn control_plane_vm(layout: &CriLayout, net: &Network, options: &UpOptions) -> I
             id: "kine".into(),
             capacity_bytes: KINE_DISK_BYTES,
         }],
+        tools: tools.into(),
         process: InfraProcess {
             args: vec!["/usr/local/bin/cp-start.sh".into()],
             env,
@@ -210,7 +216,12 @@ fn control_plane_vm(layout: &CriLayout, net: &Network, options: &UpOptions) -> I
     }
 }
 
-fn node_vm(layout: &CriLayout, net: &Network, options: &UpOptions) -> Result<InfraVm> {
+fn node_vm(
+    layout: &CriLayout,
+    net: &Network,
+    options: &UpOptions,
+    tools: &Path,
+) -> Result<InfraVm> {
     let (cpus, memory_mib) = host_resources()?;
     let rw = |dir: &str, guest: &str| (layout.dir(dir), guest.to_string(), false);
     let bind = |source: &str, destination: &str, read_only: bool| {
@@ -257,6 +268,7 @@ fn node_vm(layout: &CriLayout, net: &Network, options: &UpOptions) -> Result<Inf
             id: "kubelet".into(),
             capacity_bytes: KUBELET_DISK_BYTES,
         }],
+        tools: tools.into(),
         process: InfraProcess {
             args: vec!["/usr/local/bin/start-kubelet.sh".into()],
             env: vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()],
@@ -405,8 +417,11 @@ pub fn up(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
     let rt = runtime()?;
     let tools = rt.block_on(async {
         let infra = Infra::open(&layout, &options.registry).await?;
+        let tools = infra
+            .image_disk(&format!("{}/oasys/tools:latest", options.registry))
+            .await?;
         if infra
-            .ensure_running(&control_plane_vm(&layout, &net, options))
+            .ensure_running(&control_plane_vm(&layout, &net, options, &tools))
             .await?
         {
             println!("✔ VM {CONTROL_PLANE_VM} démarrée ({})", net.control_plane);
@@ -418,9 +433,7 @@ pub fn up(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
         })
         .await?;
         println!("✔ kube-apiserver https://{}:6443", net.control_plane);
-        infra
-            .image_disk(&format!("{}/oasys/tools:latest", options.registry))
-            .await
+        anyhow::Ok(tools)
     })?;
 
     let kube_admin = OasysKubeClient::connect_kubeconfig(&layout.kubeconfig(), "oasys-cri")?;
@@ -494,7 +507,7 @@ pub fn up(paths: &OasysPaths, options: &UpOptions) -> Result<()> {
     rt.block_on(async {
         let infra = Infra::open(&layout, &options.registry).await?;
         if infra
-            .ensure_running(&node_vm(&layout, &net, options)?)
+            .ensure_running(&node_vm(&layout, &net, options, &tools)?)
             .await?
         {
             println!("✔ VM {NODE_VM} démarrée ({})", net.node);

@@ -31,6 +31,9 @@ struct Serve: AsyncParsableCommand {
     @Option(help: "Nom du réseau vmnet partagé.")
     var networkName = "oasys-pods"
 
+    @Flag(name: .customLong("no-network"), help: "Ne crée aucun réseau vmnet : VM sans NIC uniquement (tests).")
+    var withoutNetwork = false
+
     @Option(help: "Dossier d'état du démon (journaux de boot, dossiers par VM).")
     var stateDir = "\(NSHomeDirectory())/.oasys/cri/vmd"
 
@@ -54,7 +57,10 @@ struct Serve: AsyncParsableCommand {
             try FileManager.default.removeItem(at: socketURL)
         }
 
-        let network = try PodNetwork(name: networkName, subnet: try CIDRv4(podSubnet))
+        let subnet = try CIDRv4(podSubnet)
+        let network = withoutNetwork
+            ? PodNetwork(disabled: networkName, subnet: subnet)
+            : try PodNetwork(name: networkName, subnet: subnet)
         let state = URL(fileURLWithPath: stateDir)
         let qemu = QemuInstall.locate()
         let factory = GuestMachineFactory(
@@ -71,7 +77,8 @@ struct Serve: AsyncParsableCommand {
                 agentBinary: guestAgent ?? DarwinHostMachineFactory.locateAgent(),
                 logger: logger)
         )
-        let service = VmdService(registry: VmRegistry(factory: factory))
+        let registry = VmRegistry(factory: factory)
+        let service = VmdService(registry: registry)
         let server = GRPCServer(
             transport: .http2NIOPosix(
                 address: .unixDomainSocket(path: socket),
@@ -85,7 +92,27 @@ struct Serve: AsyncParsableCommand {
         let interval = Duration.seconds(Int(memoryReclaimInterval))
         let reclaim = interval > .zero ? Task { await reclaimer.run(every: interval) } : nil
         defer { reclaim?.cancel() }
+        let signals = stopOnSignal(registry: registry, logger: logger)
+        defer { signals.forEach { $0.cancel() } }
         try await server.serve()
+    }
+
+    /// Les VM tombent avec le démon : sur SIGTERM ou SIGINT, elles sont d'abord arrêtées, donc leurs
+    /// disques de données démontés. `oasys cri down` envoie SIGKILL au bout de 10 s.
+    private func stopOnSignal(registry: VmRegistry, logger: Logger) -> [any DispatchSourceSignal] {
+        [SIGTERM, SIGINT].map { number in
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number)
+            source.setEventHandler {
+                Task {
+                    logger.info("signal \(number) : arrêt des VM")
+                    await registry.stopAll(timeoutSeconds: 5)
+                    Foundation.exit(0)
+                }
+            }
+            source.resume()
+            return source
+        }
     }
 }
 
