@@ -164,13 +164,22 @@ pub fn ensure_domain_cert(
     if let Some(current) = current_domain_cert(paths, domain, extra_sans)? {
         return Ok(current);
     }
+    // Deux émissions simultanées mélangeraient leurs fichiers : la clé de l'une, le certificat de
+    // l'autre.
+    let lock = fs::File::create(paths.root_ca_key().with_file_name("issue.lock"))
+        .context("Verrou d'émission des certificats impossible")?;
+    lock.lock()
+        .context("Verrou d'émission des certificats impossible")?;
+    if let Some(current) = current_domain_cert(paths, domain, extra_sans)? {
+        return Ok(current);
+    }
     issue_domain_cert(paths, domain, extra_sans)?;
     current_domain_cert(paths, domain, extra_sans)?
         .with_context(|| format!("Certificat de {domain} inutilisable après son émission"))
 }
 
 /// Certificat déjà émis pour `domain` s'il vient de la Root CA actuelle, couvre `extra_sans` et
-/// reste valable 30 jours. Ne modifie rien.
+/// reste valable 30 jours, et s'il correspond à sa clé. Ne modifie rien.
 pub fn current_domain_cert(
     paths: &OasysPaths,
     domain: &str,
@@ -190,17 +199,24 @@ pub fn current_domain_cert(
         fs::read_to_string(&file).with_context(|| format!("Lecture {} impossible", file.display()))
     });
     let (fullchain, key) = (fullchain?, key?);
-    let usable = fullchain.ends_with(&ca?) && certificate_covers(&fullchain, &primary, extra_sans);
+    let usable =
+        fullchain.ends_with(&ca?) && certificate_covers(&fullchain, &key, &primary, extra_sans);
     Ok(usable.then_some((fullchain, key)))
 }
 
-fn certificate_covers(pem: &str, primary: &str, extra_sans: &[String]) -> bool {
+fn certificate_covers(pem: &str, key: &str, primary: &str, extra_sans: &[String]) -> bool {
     let Ok(block) = ::pem::parse(pem) else {
         return false;
     };
     let Ok((_, certificate)) = x509_parser::parse_x509_certificate(block.contents()) else {
         return false;
     };
+    let Ok(key) = KeyPair::from_pem(key) else {
+        return false;
+    };
+    if key.public_key_raw() != certificate.public_key().subject_public_key.data.as_ref() {
+        return false;
+    }
     let not_after = certificate.validity().not_after.timestamp();
     if not_after - OffsetDateTime::now_utc().unix_timestamp() <= 30 * 86_400 {
         return false;
@@ -297,6 +313,42 @@ mod tests {
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("oasys-pki-{tag}-{nanos}"));
         OasysPaths { root: dir }
+    }
+
+    #[test]
+    fn simultaneous_requests_share_one_certificate() {
+        let paths = temp_paths("simultaneous");
+        init_root_ca(&paths, false).unwrap();
+        let issued = std::thread::scope(|scope| {
+            let requests: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| ensure_domain_cert(&paths, "shop.oasys", &[]).unwrap()))
+                .collect();
+            requests
+                .into_iter()
+                .map(|request| request.join().unwrap())
+                .collect::<BTreeSet<_>>()
+        });
+        assert_eq!(issued.len(), 1);
+        fs::remove_dir_all(&paths.root).unwrap();
+    }
+
+    #[test]
+    fn a_certificate_that_does_not_match_its_key_is_issued_again() {
+        let paths = temp_paths("mismatch");
+        init_root_ca(&paths, false).unwrap();
+        ensure_domain_cert(&paths, "shop.oasys", &[]).unwrap();
+        let other = KeyPair::generate().unwrap().serialize_pem();
+        let key_file = paths.domain_cert_dir("shop.oasys").join("key.pem");
+        fs::write(&key_file, &other).unwrap();
+
+        assert!(
+            current_domain_cert(&paths, "shop.oasys", &[])
+                .unwrap()
+                .is_none()
+        );
+        let (_, key) = ensure_domain_cert(&paths, "shop.oasys", &[]).unwrap();
+        assert_ne!(key, other);
+        fs::remove_dir_all(&paths.root).unwrap();
     }
 
     #[test]
