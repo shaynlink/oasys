@@ -12,6 +12,9 @@ It provides two complementary execution paths:
   micro-VM. This runtime supports Linux, macOS, Windows, and explicitly opt-in
   native Darwin pods.
 
+An experimental [native engine](#native-engine-without-kubernetes) also runs a
+project's applications as micro-VMs without any Kubernetes.
+
 This repository is intended for local macOS use. It is neither a production
 cluster nor a generic Linux build image.
 
@@ -127,7 +130,7 @@ keys for each project/environment.
 
 | Block | Label | Describes |
 | --- | --- | --- |
-| `project` | project name, required | environment, domain, TLS |
+| `project` | project name, required | environment, domain, TLS, engine |
 | `network`, `cache` | none | isolation and local ports; registry and package caches |
 | `postgres`, `valkey` (or `redis`), `nats`, `kafka`, `dapr`, `openfeature` | any, one block each | shared services, used only with `enabled = true` |
 | `app`, `secret`, `router`, `tunnel` | name | workloads, application secrets, webhook routes, public tunnels |
@@ -397,6 +400,39 @@ oasys watch --file oasys.hcl   # only this project's namespace
 The [CRI runbook](docs/oasys-cri/RUNBOOK.md) covers full prerequisites,
 debugging, macOS/Windows/Darwin pod limitations, and reset procedures. Only run
 the VM-less Darwin runtime with trusted code: it shares the host network.
+
+### Native engine, without Kubernetes
+
+`engine = "native"` runs each application of the manifest in a micro-VM managed
+by Oasys itself. It is experimental, and limited to applications for now: a
+manifest that enables a shared service, or declares routes, tunnels, runners,
+metrics or several replicas, is refused with the list of what is missing.
+
+```hcl
+project "shop" {
+  environment = "dev"
+  domain      = "shop.oasys"
+  engine      = "native"
+}
+```
+
+`plan`, `apply`, `dev`, `watch --file` and `watch secrets` work as usual;
+applications reach each other by name (`http://api:8080`), and `network.local`
+opens them on `127.0.0.1`. The engine needs the guest files and binaries installed by
+`oasys upgrade`, and the local registry, but no cluster. It can run next to one.
+
+```bash
+oasys native status              # state, address and restarts of each application
+oasys native up                  # start again after a reboot of the Mac
+oasys native down                # stop every VM; environments stay recorded
+oasys native remove shop-dev     # stop one environment and delete its caches and logs
+```
+
+Two differences from Kubernetes matter in development. The default egress policy
+is enforced, so an `install` step that downloads packages needs both
+`mode = "local"` and `egress = "allow-all"` in the `network` block. And an
+application without `resources` gets 2 CPUs and at most 1 GiB of memory; its VM
+returns what it does not use to macOS.
 
 ## Platform, routes, and local services
 

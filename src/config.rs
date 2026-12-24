@@ -73,6 +73,9 @@ pub struct Manifest {
     pub version: String,
     pub project: String,
     pub environment: String,
+    /// What runs the environment.
+    #[serde(default, skip_serializing_if = "EngineKind::is_default")]
+    pub engine: EngineKind,
     pub domain: DomainConfig,
     pub network: NetworkConfig,
     #[serde(default)]
@@ -91,6 +94,22 @@ pub struct Manifest {
     pub secrets: Vec<SecretConfig>,
     #[serde(default)]
     pub ci: CiConfig,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum EngineKind {
+    /// The Kubernetes cluster of the current context.
+    #[default]
+    Kubernetes,
+    /// One micro-VM per application, supervised by Oasys itself.
+    Native,
+}
+
+impl EngineKind {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Intégration continue : runners GitHub Actions auto-scalés par ARC.
@@ -604,6 +623,7 @@ impl Manifest {
             project,
             HclProject {
                 environment,
+                engine,
                 domain,
                 tls,
             },
@@ -675,6 +695,7 @@ impl Manifest {
             version: "v1".into(),
             project,
             environment,
+            engine,
             domain: DomainConfig { host, tld, tls },
             network: unlabeled_block(root, "network")?.unwrap_or(NetworkConfig {
                 mode: NetworkMode::Strict,
@@ -1084,6 +1105,8 @@ const HCL_BLOCKS: [&str; 15] = [
 #[derive(Debug, Deserialize)]
 struct HclProject {
     environment: String,
+    #[serde(default)]
+    engine: EngineKind,
     domain: String,
     #[serde(default = "default_true")]
     tls: bool,
@@ -1324,7 +1347,7 @@ fn validate_prefix(field: &'static str, value: &str) -> std::result::Result<(), 
     Ok(())
 }
 
-fn validate_identifier(
+pub(crate) fn validate_identifier(
     field: &'static str,
     value: &str,
     max_len: usize,

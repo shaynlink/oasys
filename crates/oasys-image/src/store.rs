@@ -32,6 +32,97 @@ pub struct RuntimeConfig {
     pub stop_signal: String,
 }
 
+/// Utilisateur déclaré par une image. `name` : nom à résoudre dans `/etc/passwd` du rootfs, vide
+/// si l'image donne un identifiant numérique.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageUser {
+    pub uid: u32,
+    pub gid: u32,
+    pub name: String,
+}
+
+impl RuntimeConfig {
+    /// Ligne de commande : `command` remplace l'ENTRYPOINT (et ignore le CMD de l'image), `args`
+    /// remplace le CMD.
+    pub fn command(&self, command: &[String], args: &[String]) -> Vec<String> {
+        let mut out = if command.is_empty() {
+            self.entrypoint.clone()
+        } else {
+            command.to_vec()
+        };
+        if !args.is_empty() {
+            out.extend(args.iter().cloned());
+        } else if command.is_empty() {
+            out.extend(self.cmd.iter().cloned());
+        }
+        out
+    }
+
+    /// Environnement `CLÉ=valeur` de l'image, surchargé clé par clé ; `PATH` est toujours défini.
+    pub fn environment(
+        &self,
+        overrides: impl IntoIterator<Item = (String, String)>,
+    ) -> Vec<String> {
+        let mut out: Vec<(String, String)> = self
+            .env
+            .iter()
+            .map(|kv| match kv.split_once('=') {
+                Some((k, v)) => (k.to_string(), v.to_string()),
+                None => (kv.clone(), String::new()),
+            })
+            .collect();
+        for (key, value) in overrides {
+            match out.iter_mut().find(|(k, _)| *k == key) {
+                Some(slot) => slot.1 = value,
+                None => out.push((key, value)),
+            }
+        }
+        if !out.iter().any(|(k, _)| k == "PATH") {
+            out.push((
+                "PATH".into(),
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+            ));
+        }
+        out.into_iter().map(|(k, v)| format!("{k}={v}")).collect()
+    }
+
+    /// `USER` de l'image : `uid[:gid]`, ou un nom.
+    pub fn user(&self) -> ImageUser {
+        let (user, group) = match self.user.split_once(':') {
+            Some((user, group)) => (user, group),
+            None => (self.user.as_str(), ""),
+        };
+        let uid = user.parse();
+        ImageUser {
+            gid: group.parse().unwrap_or(0),
+            name: match uid {
+                Err(_) if !user.is_empty() => self.user.clone(),
+                _ => String::new(),
+            },
+            uid: uid.unwrap_or(0),
+        }
+    }
+
+    /// Numéro du `STOPSIGNAL` de l'image, SIGTERM par défaut.
+    pub fn stop_signal(&self) -> i32 {
+        let name = self.stop_signal.trim_start_matches("SIG");
+        if let Ok(number) = name.parse::<i32>() {
+            return number;
+        }
+        match name {
+            "HUP" => 1,
+            "INT" => 2,
+            "QUIT" => 3,
+            "KILL" => 9,
+            "USR1" => 10,
+            "USR2" => 12,
+            "WINCH" => 28,
+            "PWR" => 30,
+            _ => 15,
+        }
+    }
+}
+
 /// Image connue du store. `id` = digest de la config (identifiant CRI de l'image).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageRecord {
@@ -258,4 +349,35 @@ pub(crate) async fn sha256_file(path: &Path) -> Result<String> {
         hasher.update(&buffer[..read]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn command_replaces_the_entrypoint_and_args_the_cmd() {
+        let img = RuntimeConfig {
+            entrypoint: strings(&["/entry.sh"]),
+            cmd: strings(&["serve", "--port=80"]),
+            ..Default::default()
+        };
+        assert_eq!(
+            img.command(&[], &[]),
+            strings(&["/entry.sh", "serve", "--port=80"])
+        );
+        assert_eq!(
+            img.command(&[], &strings(&["debug"])),
+            strings(&["/entry.sh", "debug"])
+        );
+        assert_eq!(img.command(&strings(&["sh"]), &[]), strings(&["sh"]));
+        assert_eq!(
+            img.command(&strings(&["sh", "-c"]), &strings(&["true"])),
+            strings(&["sh", "-c", "true"])
+        );
+    }
 }

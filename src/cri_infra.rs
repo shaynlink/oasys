@@ -114,7 +114,7 @@ pub fn daemon_pid(layout: &CriLayout, daemon: &str) -> Option<i32> {
     alive(pid).then_some(pid)
 }
 
-fn socket_ready(path: &Path) -> bool {
+pub(crate) fn socket_ready(path: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
@@ -137,7 +137,7 @@ pub fn start_daemon(
         .append(true)
         .open(&log_path)
         .with_context(|| format!("ouverture de {}", log_path.display()))?;
-    let child = {
+    let mut child = {
         use std::os::unix::process::CommandExt;
         Command::new(binary)
             .args(args)
@@ -155,7 +155,8 @@ pub fn start_daemon(
         if socket_ready(socket) {
             return Ok(pid);
         }
-        if !alive(pid) {
+        // Pas `alive` : un enfant terminé répond encore tant que personne ne l'a attendu.
+        if child.try_wait()?.is_some() {
             bail!(
                 "{daemon} s'est arrêté au démarrage — journal : {}",
                 log_path.display()
@@ -299,7 +300,23 @@ pub fn host_resources() -> Result<(u32, u64)> {
     Ok((cpus, sysctl_u64("hw.memsize")? / (1024 * 1024)))
 }
 
-struct VmdBuilder(VmdClient);
+/// Télécharge l'image, ou reprend celle du store si le registre ne répond pas : un tag réutilisé
+/// désigne ainsi toujours la dernière image poussée, sans retélécharger ses couches.
+pub(crate) async fn pull_or_cached(puller: &Puller, reference: &str) -> Result<ImageRecord> {
+    let parsed = ImageReference::parse(reference)?;
+    match puller.pull(&parsed, &RegistryAuth::Anonymous).await {
+        Ok(record) => Ok(record),
+        Err(error) => match puller.store().resolve(reference)? {
+            Some(record) => {
+                eprintln!("registre injoignable pour {reference}, image en cache : {error}");
+                Ok(record)
+            }
+            None => Err(error).with_context(|| format!("téléchargement de {reference}")),
+        },
+    }
+}
+
+pub(crate) struct VmdBuilder(pub(crate) VmdClient);
 
 impl Ext4Builder for VmdBuilder {
     async fn build(
@@ -400,26 +417,12 @@ impl Infra {
         })
     }
 
-    /// Les images d'infrastructure viennent du registre local et gardent leur tag d'une version
-    /// à l'autre (`oasys upgrade` les reconstruit) : le manifeste est donc relu à chaque
-    /// démarrage, les couches déjà présentes ne sont pas retéléchargées. Registre injoignable :
-    /// la version en cache sert.
+    /// Les images d'infrastructure viennent du registre local et gardent leur tag d'une version à
+    /// l'autre (`oasys upgrade` les reconstruit).
     async fn image(&self, reference: &str) -> Result<ImageRecord> {
-        let parsed = ImageReference::parse(reference)?;
-        match self.puller.pull(&parsed, &RegistryAuth::Anonymous).await {
-            Ok(record) => Ok(record),
-            Err(error) => match self.images.resolve(reference)? {
-                Some(record) => {
-                    eprintln!("registre injoignable pour {reference}, image en cache : {error}");
-                    Ok(record)
-                }
-                None => Err(error).with_context(|| {
-                    format!(
-                        "téléchargement de {reference} (guest/build-images.sh l'a-t-il poussé ?)"
-                    )
-                }),
-            },
-        }
+        pull_or_cached(&self.puller, reference)
+            .await
+            .context("guest/build-images.sh a-t-il poussé les images invitées ?")
     }
 
     /// Vrai si la VM d'infrastructure `id` tourne.

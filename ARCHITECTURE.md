@@ -30,7 +30,7 @@
    (DNS, bindings, audit, and metadata) in `~/.oasys/state/oasys.lilia`.
    Application data remains in project services.
 
-## 2. The two execution topologies
+## 2. Execution topologies
 
 ### 2.1 `apple/container` Kubernetes
 
@@ -80,10 +80,50 @@ in the [CRI documentation](docs/oasys-cri/DECISIONS.md).
 `Engine` trait ([src/engine.rs](src/engine.rs)): compare, apply, locate the
 synced workspace, open loopback ports, reload secrets, and observe. They handle
 manifests, plans and snapshots, never Kubernetes objects.
-[`KubernetesEngine`](src/engine/kubernetes.rs) is the only implementation and
-serves both topologies. `branch` needs no engine, since it only derives another
-manifest. `env render`, `platform`, `stack`, `gateway`, `cluster` and `cri` are
-Kubernetes commands and stay outside the interface.
+The manifest chooses the implementation: [`KubernetesEngine`](src/engine/kubernetes.rs)
+by default, which serves both topologies above, or
+[`NativeEngine`](src/engine/native.rs) with `engine = "native"`. `branch` needs
+no engine, since it only derives another manifest. `env render`, `platform`,
+`stack`, `gateway`, `cluster` and `cri` are Kubernetes commands and stay outside
+the interface.
+
+### 2.4 Native engine
+
+Without Kubernetes, an application is one micro-VM and nothing else runs besides
+two processes on macOS:
+
+```text
+macOS
+├── oasys native serve (Rust) : supervisor, one task per application
+├── oasys-vmd (Swift)         : second instance, own socket and network
+└── <namespace>.<app> × N     : one VM per application
+```
+
+`apply` compiles the manifest into `~/.oasys/native/environments/<namespace>.json`
+(mode 0600: it holds secret values), starts the supervisor if needed, and waits
+for the applications to run. The file is the whole contract: the supervisor reads
+it twice a second and brings the machines closer to it. An application whose
+compiled specification changes gets a new machine; one that ends or cannot start
+is retried after 1 to 30 seconds.
+
+- **Restarts.** Stopping or upgrading the supervisor leaves the machines running;
+  the next one recognises them by the fingerprint in their labels. Only
+  `oasys native down` stops them, before oasys-vmd.
+- **Network.** 10.245.0.0/16. macOS sometimes keeps the network of a daemon that is
+  gone (`vmnet_network_create: 1001`); the engine then moves to the next subnet, up
+  to 10.249.0.0/16, and gives the applications new addresses.
+- **Names.** Every machine mounts the environment's `hosts` file, so `api`,
+  `api.<namespace>` and `api.<namespace>.svc.cluster.local` resolve as they do on
+  Kubernetes. There is no service address: a name leads to the machine itself.
+- **Firewall.** The nftables ruleset is applied before the application starts.
+  Only the Mac and the machines of the same environment get in. Egress is enforced
+  too, unlike on the Oasys CRI: `dns-only` (the default) and `deny` reject the
+  Internet at once, and `allow-all` needs a `network.mode` other than `strict`.
+- **State.** `state.lilia` holds addresses and images, and belongs to the
+  supervisor alone. Development caches are sparse disks that outlive the machine
+  and go away with the application.
+- **Missing.** Shared services, routes, tunnels, runners, metrics, replicas and
+  zero-downtime updates are refused by name, never ignored.
 
 ## 3. Network and environment isolation
 
@@ -162,6 +202,7 @@ covers hibernation recovery, macOS signing, and upgrades.
 | Platform and exposure | `platform`, `stack`, `grafana`, `gateway` |
 | Identity | `login`, `auth`, `device` |
 | Micro-VM runtime | `cri`, `service`, `upgrade`, `vm image` |
+| Native engine | `native` |
 
 Run `oasys <command> --help` for the exact contract of a given version. The
 [README](README.md) provides entry paths, while the

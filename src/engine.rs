@@ -2,9 +2,11 @@
 //!
 //! `plan`, `apply`, `dev` and `watch` go through [`Engine`] and see only the manifest and the types
 //! below. Everything that knows about Kubernetes objects, namespaces on disk or `kubectl` stays
-//! behind it, in [`kubernetes`]. `branch` needs no engine: it only derives another manifest.
+//! behind it, in [`kubernetes`]; [`native`] does
+//! without. `branch` needs no engine: it only derives another manifest.
 
 pub mod kubernetes;
+pub mod native;
 
 use crate::config::Manifest;
 use crate::watch_logs::{LogFilter, LogLine};
@@ -15,6 +17,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::process::Child;
 use std::time::Duration;
+use tokio::runtime::Runtime;
 use tokio::sync::mpsc::Sender;
 
 pub trait Engine {
@@ -51,14 +54,22 @@ pub struct Observers {
     pub snapshots: Sender<Snapshot>,
 }
 
-/// Processes each holding a loopback port open, stopped with their owner.
-pub struct PortForwards(Vec<Child>);
+/// Whatever holds the loopback ports open, stopped with its owner.
+#[derive(Default)]
+pub struct PortForwards {
+    processes: Vec<Child>,
+    /// Runtime whose tasks relay the connections.
+    relay: Option<Runtime>,
+}
 
 impl Drop for PortForwards {
     fn drop(&mut self) {
-        for child in &mut self.0 {
+        for child in &mut self.processes {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(relay) = self.relay.take() {
+            relay.shutdown_background();
         }
     }
 }

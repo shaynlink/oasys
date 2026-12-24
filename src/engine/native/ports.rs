@@ -1,0 +1,208 @@
+//! Connections from the Mac to an application, relayed by oasys-vmd: it alone needs the macOS
+//! permission to reach the machines' network.
+
+use super::store::{Layout, app_key};
+use crate::config::{Manifest, WorkloadReadinessConfig};
+use crate::engine::PortForwards;
+use anyhow::{Context, Result, bail};
+use oasys_vmd_client::proto::{PortForwardChunk, port_forward_chunk::Kind};
+use oasys_vmd_client::{PortForwardStream, VmdClient};
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const BUFFER: usize = 64 * 1024;
+/// Enough for the status line of an HTTP response.
+const MAX_STATUS_LINE: usize = 1024;
+
+/// Opens the ports of `network.local` on the loopback interface.
+pub fn forward(layout: &Layout, manifest: &Manifest) -> Result<PortForwards> {
+    let ports = manifest
+        .network
+        .local
+        .iter()
+        .filter(|local| local.enabled)
+        .flat_map(|local| &local.expose_ports);
+    let mut listeners = Vec::new();
+    for port in ports {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port.host_port))
+            .with_context(|| format!("port local 127.0.0.1:{}", port.host_port))?;
+        listener.set_nonblocking(true)?;
+        println!(
+            "[dev] local uniquement: http://127.0.0.1:{} -> {}/{}",
+            port.host_port, port.service, port.target_port
+        );
+        let machine = app_key(&manifest.namespace(), &port.service);
+        listeners.push((listener, machine, port.target_port));
+    }
+    if listeners.is_empty() {
+        return Ok(PortForwards::default());
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("runtime Tokio")?;
+    for (listener, machine, port) in listeners {
+        let _context = runtime.enter();
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        runtime.spawn(accept(listener, layout.vmd_socket(), machine, port));
+    }
+    Ok(PortForwards {
+        processes: Vec::new(),
+        relay: Some(runtime),
+    })
+}
+
+async fn accept(listener: tokio::net::TcpListener, vmd: PathBuf, machine: String, port: u16) {
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                eprintln!("[dev] connexion locale refusée : {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let (vmd, machine) = (vmd.clone(), machine.clone());
+        tokio::spawn(async move {
+            let relayed = async {
+                let vmd = VmdClient::connect(vmd).await?;
+                relay(vmd.port_forward(&machine, port.into()).await?, stream).await
+            };
+            if let Err(error) = relayed.await {
+                eprintln!("[dev] {machine}:{port} : {error:#}");
+            }
+        });
+    }
+}
+
+/// Copies both ways until the application closes the connection.
+async fn relay(forward: PortForwardStream, stream: TcpStream) -> Result<()> {
+    let PortForwardStream { input, mut output } = forward;
+    let (mut reader, mut writer) = stream.into_split();
+    let upload = async move {
+        let mut buffer = vec![0; BUFFER];
+        while let Ok(read) = reader.read(&mut buffer).await
+            && read > 0
+        {
+            let chunk = PortForwardChunk {
+                kind: Some(Kind::Data(buffer[..read].to_vec())),
+            };
+            if input.send(chunk).await.is_err() {
+                break;
+            }
+        }
+        // The client is done sending, but may still be reading the response.
+        drop(input);
+        std::future::pending::<()>().await;
+    };
+    let download = async move {
+        while let Some(chunk) = output.message().await? {
+            if let Some(Kind::Data(data)) = chunk.kind {
+                writer.write_all(&data).await?;
+            }
+        }
+        writer.shutdown().await?;
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        result = download => result,
+        () = upload => Ok(()),
+    }
+}
+
+/// Checks that the application answers its readiness request with a success or a redirection.
+pub async fn probe(
+    vmd: &VmdClient,
+    machine: &str,
+    readiness: &WorkloadReadinessConfig,
+) -> Result<()> {
+    let port = readiness.port.context("sonde sans port")?;
+    let check = async {
+        let PortForwardStream { input, mut output } =
+            vmd.port_forward(machine, port.into()).await?;
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: localhost:{port}\r\nUser-Agent: oasys\r\nConnection: close\r\n\r\n",
+            readiness.path
+        );
+        input
+            .send(PortForwardChunk {
+                kind: Some(Kind::Data(request.into_bytes())),
+            })
+            .await?;
+        let mut response = Vec::new();
+        while let Some(chunk) = output.message().await? {
+            if let Some(Kind::Data(data)) = chunk.kind {
+                response.extend(data);
+            }
+            if response.contains(&b'\n') || response.len() > MAX_STATUS_LINE {
+                break;
+            }
+        }
+        match http_status(&response) {
+            Some(200..=399) => Ok(()),
+            Some(status) => bail!("{} répond {status}", readiness.path),
+            None => bail!("le port {port} ne répond pas en HTTP"),
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(readiness.timeout_seconds.into()), check)
+        .await
+        .with_context(|| format!("pas de réponse en {} s", readiness.timeout_seconds))?
+}
+
+fn http_status(response: &[u8]) -> Option<u16> {
+    let line = response.split(|byte| *byte == b'\n').next()?;
+    let mut words = std::str::from_utf8(line).ok()?.split_whitespace();
+    words.next()?.strip_prefix("HTTP/")?;
+    words.next()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_reads_the_status_line() {
+        assert_eq!(http_status(b"HTTP/1.1 204 No Content\r\nA: b"), Some(204));
+        assert_eq!(http_status(b"HTTP/1.0 503\r\n"), Some(503));
+        assert_eq!(http_status(b"SSH-2.0-OpenSSH\r\n"), None);
+        assert_eq!(http_status(b""), None);
+    }
+
+    #[test]
+    fn a_taken_local_port_is_reported() {
+        let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let manifest = Manifest::from_hcl(&format!(
+            r#"
+project "demo" {{
+  environment = "dev"
+  domain = "demo.test"
+}}
+network {{
+  mode = "local"
+  local {{
+    enabled = true
+    expose_ports = [{{ service = "api", host_port = {port}, target_port = 80 }}]
+  }}
+}}
+app "api" {{
+  image = "x"
+  port = 80
+}}
+"#
+        ))
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let layout = Layout::new(&crate::state::OasysPaths {
+            root: home.path().into(),
+        });
+        let Err(error) = forward(&layout, &manifest) else {
+            panic!("port déjà pris accepté");
+        };
+        assert!(error.to_string().contains(&port.to_string()));
+    }
+}

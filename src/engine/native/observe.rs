@@ -1,0 +1,155 @@
+//! Logs and periodic snapshots of the native engine, for `oasys watch`.
+
+use super::store::{AppStatus, Layout, Phase, SUPERVISOR, Status, VMD};
+use crate::cri_infra::daemon_pid;
+use crate::engine::{ApiState, ObserveRequest, Observers, PodHealth, PodState, PodUsage, Snapshot};
+use crate::watch_logs::LogFollower;
+use anyhow::{Context, Result};
+use oasys_vmd_client::VmdClient;
+use std::collections::HashMap;
+use std::time::Duration;
+use tokio::sync::mpsc::Sender;
+
+pub fn observe(layout: &Layout, request: ObserveRequest, observers: Observers) -> Result<()> {
+    let files = [SUPERVISOR, VMD].map(|name| (layout.daemons.log_file(name), name.to_string()));
+    let follower = LogFollower::new(files, layout.pod_logs(), request.filter, request.history);
+    std::thread::Builder::new()
+        .name("oasys-watch-logs".into())
+        .spawn(move || follower.run(&observers.logs))
+        .context("thread de lecture des journaux")?;
+    tokio::spawn(poll(layout.clone(), request.interval, observers.snapshots));
+    Ok(())
+}
+
+/// Cumulative counters of a machine, to compute rates from one snapshot to the next.
+#[derive(Clone, Copy)]
+struct Counters {
+    timestamp_ns: i64,
+    cpu_ns: u64,
+    energy_mj: Option<u64>,
+}
+
+async fn poll(layout: Layout, interval: Duration, snapshots: Sender<Snapshot>) {
+    let mut counters = HashMap::new();
+    let mut pods = Vec::new();
+    loop {
+        let (api, processes) = read(&layout, &mut pods).await;
+        let usage = usage(&layout, &mut counters).await.ok();
+        let snapshot = Snapshot {
+            processes,
+            api,
+            nodes: Vec::new(),
+            pods: pods.clone(),
+            usage,
+            warnings: Vec::new(),
+        };
+        if snapshots.send(snapshot).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+/// Refreshes `pods`, which keep their last known state when the supervisor does not answer.
+async fn read(layout: &Layout, pods: &mut Vec<PodState>) -> (ApiState, Vec<(String, bool)>) {
+    let layout = layout.clone();
+    let answer = tokio::task::spawn_blocking(move || {
+        let processes = [SUPERVISOR, VMD].map(|name| {
+            (
+                name.to_string(),
+                daemon_pid(&layout.daemons, name).is_some(),
+            )
+        });
+        (layout.status(), processes.to_vec())
+    })
+    .await;
+    let (status, processes) = match answer {
+        Ok(answer) => answer,
+        Err(error) => return (ApiState::Down(error.to_string()), Vec::new()),
+    };
+    let api = match status {
+        Ok(Some(Status { problem, apps, .. })) => {
+            *pods = apps.values().map(pod_state).collect();
+            problem.map_or(ApiState::Up, ApiState::Down)
+        }
+        Ok(None) => ApiState::Down("superviseur arrêté (oasys native up)".into()),
+        Err(error) => ApiState::Down(format!("{error:#}")),
+    };
+    (api, processes)
+}
+
+fn pod_state(app: &AppStatus) -> PodState {
+    PodState {
+        name: format!("{}/{}", app.namespace, app.app),
+        health: match app.phase {
+            Phase::Ready => PodHealth::Ready,
+            Phase::Starting | Phase::Running => PodHealth::Pending,
+            Phase::Failing => PodHealth::Failing,
+        },
+        reason: super::describe(app),
+        restarts: app.restarts,
+    }
+}
+
+async fn usage(layout: &Layout, counters: &mut HashMap<String, Counters>) -> Result<Vec<PodUsage>> {
+    let vmd = VmdClient::connect(layout.vmd_socket()).await?;
+    let mut usage = Vec::new();
+    for vm in vmd.list_vms(HashMap::new()).await? {
+        let Some(spec) = vm.spec else { continue };
+        // Being created or deleted: nothing to measure.
+        let Ok(stats) = vmd.vm_stats(&spec.id).await else {
+            continue;
+        };
+        let now = Counters {
+            timestamp_ns: stats.timestamp_ns,
+            cpu_ns: stats.cpu_ns,
+            energy_mj: stats.energy_mj,
+        };
+        let before = counters.insert(spec.id.clone(), now);
+        usage.push(PodUsage {
+            name: spec.id.replacen('.', "/", 1),
+            cpu: before.and_then(|before| cores(before, now)),
+            watts: before.and_then(|before| watts(before, now)),
+            memory: (stats.host_footprint_bytes > 0).then_some(stats.host_footprint_bytes),
+            configured_memory: spec.memory_mib << 20,
+        });
+    }
+    Ok(usage)
+}
+
+fn elapsed_ns(before: Counters, now: Counters) -> Option<f64> {
+    let elapsed = now.timestamp_ns - before.timestamp_ns;
+    (elapsed > 0).then_some(elapsed as f64)
+}
+
+/// `None` after a restart, when the counter starts over.
+fn cores(before: Counters, now: Counters) -> Option<f64> {
+    let used = now.cpu_ns.checked_sub(before.cpu_ns)?;
+    Some(used as f64 / elapsed_ns(before, now)?)
+}
+
+fn watts(before: Counters, now: Counters) -> Option<f64> {
+    let used = now.energy_mj?.checked_sub(before.energy_mj?)?;
+    Some(used as f64 * 1e6 / elapsed_ns(before, now)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rates_need_two_growing_counters() {
+        let at = |seconds: i64, cpu_ns, energy_mj| Counters {
+            timestamp_ns: seconds * 1_000_000_000,
+            cpu_ns,
+            energy_mj,
+        };
+        let before = at(1, 1_000_000_000, Some(500));
+        let after = at(3, 2_000_000_000, Some(4_500));
+        assert_eq!(cores(before, after), Some(0.5));
+        assert_eq!(watts(before, after), Some(2.0));
+        assert_eq!(cores(after, at(5, 0, None)), None);
+        assert_eq!(watts(before, at(3, 2_000_000_000, None)), None);
+        assert_eq!(cores(before, before), None);
+    }
+}

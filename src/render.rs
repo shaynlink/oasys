@@ -109,7 +109,7 @@ pub(crate) const PENDING_VALUE: &str = "a-generer-par-oasys-apply";
 
 /// Whether resolving a project may generate and record what it lacks.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Missing {
+pub(crate) enum Missing {
     Generate,
     Placeholder,
 }
@@ -206,7 +206,7 @@ fn random_key() -> String {
 
 /// Values of every application secret, never emitted to output. Generated keys live in the local
 /// control-plane state so re-rendering never rotates application encryption material.
-fn project_secrets(
+pub(crate) fn project_secrets(
     paths: &OasysPaths,
     manifest: &Manifest,
     missing: Missing,
@@ -827,7 +827,9 @@ fn shell_command(command: &[String]) -> String {
         .join(" ")
 }
 
-fn render_dev_supervisor_configmap(ns: &str, workload: &WorkloadConfig, dev: &DevConfig) -> String {
+/// Script that installs, builds, migrates and runs an application from `/workspace`, again each
+/// time its sources change.
+pub(crate) fn dev_entrypoint(dev: &DevConfig) -> String {
     let watch_paths = if dev.watch.is_empty() {
         vec![".".to_string()]
     } else {
@@ -857,7 +859,8 @@ fn render_dev_supervisor_configmap(ns: &str, workload: &WorkloadConfig, dev: &De
         shell_command(&dev.migrate)
     };
     lines.extend([
-        format!("fingerprint() {{ find {find_paths} -type f -printf '%p %s %T@\\n' 2>/dev/null | sort | sha256sum; }}"),
+        // `stat` rather than `find -printf`, which BusyBox (Alpine) does not have.
+        format!("fingerprint() {{ find {find_paths} -type f -exec stat -c '%n %s %y' {{}} + 2>/dev/null | sort | sha256sum; }}"),
         "child=".to_string(),
         "stop_child() { if [ -n \"$child\" ]; then kill -TERM \"$child\" 2>/dev/null || true; wait \"$child\" 2>/dev/null || true; child=; fi; }".to_string(),
         "trap 'stop_child; exit 0' TERM INT".to_string(),
@@ -878,10 +881,14 @@ fn render_dev_supervisor_configmap(ns: &str, workload: &WorkloadConfig, dev: &De
         "  sleep 1".to_string(),
         "done".to_string(),
     ]);
+    lines.join("\n")
+}
+
+fn render_dev_supervisor_configmap(ns: &str, workload: &WorkloadConfig, dev: &DevConfig) -> String {
     format!(
         "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: oasys-dev-{}\n  namespace: {ns}\ndata:\n  entrypoint.sh: |\n{}\n",
         workload.name,
-        indent_block(&lines.join("\n"), 4)
+        indent_block(&dev_entrypoint(dev), 4)
     )
 }
 

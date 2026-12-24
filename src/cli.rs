@@ -24,7 +24,7 @@ pub enum Command {
     Init(InitArgs),
     /// Valide un manifeste oasys.hcl ou oasys.yaml
     Validate(ManifestFileArg),
-    /// Compare un manifeste au cluster, sans rien modifier ni sur le cluster ni dans ~/.oasys
+    /// Compare un manifeste à ce qui tourne, sans rien modifier, pas même dans ~/.oasys
     Plan(PlanArgs),
     /// Applique les différences annoncées par `oasys plan` ; relancé, ne change plus rien
     Apply(ApplyArgs),
@@ -121,6 +121,11 @@ pub enum Command {
     },
     /// Suit en direct l'état du cluster, les métriques et les journaux ; notifie les erreurs
     Watch(WatchArgs),
+    /// Moteur natif : une micro-VM par application, sans Kubernetes (`engine = "native"`)
+    Native {
+        #[command(subcommand)]
+        action: NativeCommand,
+    },
     /// Agents launchd qui gardent registre, cluster et gateway en marche (redémarrage inclus)
     Service {
         #[command(subcommand)]
@@ -682,6 +687,24 @@ pub enum CacheCommand {
         #[arg(long)]
         include_sources: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NativeCommand {
+    /// Relance les environnements déjà appliqués, par exemple après un redémarrage du Mac
+    Up,
+    /// État des applications
+    Status,
+    /// Arrête toutes les VM et les démons, sans oublier les environnements
+    Down,
+    /// Arrête un environnement et supprime ses caches, ses journaux et sa copie des sources
+    Remove {
+        /// <projet>-<environnement>
+        namespace: String,
+    },
+    /// Superviseur lancé en arrière-plan par `oasys apply`
+    #[command(hide = true)]
+    Serve,
 }
 
 #[derive(Debug, Subcommand)]

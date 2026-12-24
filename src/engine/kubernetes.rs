@@ -60,7 +60,7 @@ impl Engine for KubernetesEngine<'_> {
     /// Bindings are explicit in the manifest and never become ingress routes or tunnel candidates
     /// by themselves.
     fn forward_ports(&self, manifest: &Manifest) -> Result<PortForwards> {
-        let mut forwards = PortForwards(Vec::new());
+        let mut forwards = PortForwards::default();
         let Some(local) = manifest
             .network
             .local
@@ -90,7 +90,7 @@ impl Engine for KubernetesEngine<'_> {
                         port.host_port, port.service, port.target_port
                     )
                 })?;
-            forwards.0.push(child);
+            forwards.processes.push(child);
             println!(
                 "[dev] local uniquement: http://127.0.0.1:{} -> {}/{}",
                 port.host_port, port.service, port.target_port
@@ -130,7 +130,7 @@ impl Engine for KubernetesEngine<'_> {
             );
         }
         let poller = Poller::new(self.paths)?;
-        let follower = LogFollower::new(self.paths, request.filter, request.history);
+        let follower = LogFollower::cluster(self.paths, request.filter, request.history);
         std::thread::Builder::new()
             .name("oasys-watch-logs".into())
             .spawn(move || follower.run(&observers.logs))

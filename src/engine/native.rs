@@ -1,0 +1,383 @@
+//! Environments run by Oasys itself, without Kubernetes: each application is a micro-VM.
+//!
+//! `apply` writes what must run in `~/.oasys/native/environments` and makes sure a supervisor is
+//! there to carry it out. The supervisor owns its own oasys-vmd, apart from the one of `oasys cri`:
+//! both engines can run at the same time.
+
+mod machine;
+mod network;
+mod observe;
+mod ports;
+mod spec;
+mod store;
+mod supervisor;
+
+pub use supervisor::serve;
+
+use super::{Action, Engine, ObserveRequest, Observers, PortForwards, ProjectPlan};
+use crate::config::Manifest;
+use crate::cri_infra::{daemon_pid, start_daemon, stop_daemon};
+use crate::render::{Missing, project_secrets};
+use crate::state::OasysPaths;
+use anyhow::{Context, Result, bail};
+use oasys_cri_state::CriStore;
+use spec::{EnvironmentSpec, compile, diff};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use store::{AppStatus, Layout, Phase, SUPERVISOR, Status, VMD, app_key, current_build, remove};
+use tokio::task::JoinSet;
+
+const POLL: Duration = Duration::from_millis(300);
+/// An application that does not even last this long is reported as failing by `oasys apply`.
+const SETTLE: Duration = Duration::from_secs(2);
+/// Beyond, `oasys native down` gives up on a machine.
+const STOP_LIMIT: Duration = Duration::from_secs(45);
+
+pub struct NativeEngine<'a> {
+    paths: &'a OasysPaths,
+    layout: Layout,
+}
+
+impl<'a> NativeEngine<'a> {
+    pub fn new(paths: &'a OasysPaths) -> Self {
+        Self {
+            paths,
+            layout: Layout::new(paths),
+        }
+    }
+
+    fn compile(&self, manifest: &Manifest, missing: Missing) -> Result<EnvironmentSpec> {
+        compile(manifest, project_secrets(self.paths, manifest, missing)?)
+    }
+
+    /// Records the environment, then waits until every application of `names` runs.
+    fn converge(
+        &self,
+        namespace: &str,
+        environment: &EnvironmentSpec,
+        names: &BTreeSet<String>,
+    ) -> Result<()> {
+        self.layout.write_environment(namespace, environment)?;
+        self.start_supervisor()?;
+        let expected = names
+            .iter()
+            .filter_map(|name| {
+                let app = environment.apps.get(name)?;
+                Some((app_key(namespace, name), app.fingerprint()))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut shown = BTreeMap::new();
+        let mut settled: Option<Instant> = None;
+        loop {
+            let status = self.layout.status()?.with_context(|| {
+                format!(
+                    "le superviseur s'est arrêté, journal : {}",
+                    self.log(SUPERVISOR)
+                )
+            })?;
+            if let Some(problem) = status.problem {
+                bail!("{problem} (journal : {})", self.log(SUPERVISOR));
+            }
+            let mut running = 0;
+            for (key, fingerprint) in &expected {
+                let Some(app) = status
+                    .apps
+                    .get(key)
+                    .filter(|app| app.fingerprint == *fingerprint)
+                else {
+                    continue;
+                };
+                if app.phase == Phase::Failing {
+                    bail!(
+                        "{} : {} (journal : {}). Oasys réessaie en arrière-plan",
+                        app.app,
+                        app.detail,
+                        self.layout.app_log(namespace, &app.app).display()
+                    );
+                }
+                if app.phase != Phase::Starting {
+                    running += 1;
+                }
+                let line = describe(app);
+                if shown.get(key) != Some(&line) {
+                    println!("  {} : {line}", app.app);
+                    shown.insert(key, line);
+                }
+            }
+            if running < expected.len() {
+                settled = None;
+            } else if expected.is_empty()
+                || settled.get_or_insert_with(Instant::now).elapsed() >= SETTLE
+            {
+                return Ok(());
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    fn log(&self, daemon: &str) -> String {
+        self.layout.daemons.log_file(daemon).display().to_string()
+    }
+
+    /// Starts the supervisor, or replaces the one of another build of `oasys`.
+    fn start_supervisor(&self) -> Result<()> {
+        self.layout.ensure()?;
+        // Two commands started together must not start two supervisors.
+        let lock = File::create(self.layout.daemons.dir("run").join("supervisor.lock"))?;
+        lock.lock().context("verrou du superviseur natif")?;
+        match self.layout.status() {
+            Ok(Some(status)) if status.build == current_build()? => return Ok(()),
+            Ok(None) => {}
+            // Another build may not even describe its status the same way.
+            Ok(Some(_)) | Err(_) => {
+                stop_daemon(&self.layout.daemons, SUPERVISOR);
+            }
+        }
+        start_daemon(
+            &self.layout.daemons,
+            SUPERVISOR,
+            &std::env::current_exe().context("chemin de l'exécutable oasys")?,
+            &[
+                "--home".into(),
+                self.paths.root.display().to_string(),
+                "native".into(),
+                "serve".into(),
+            ],
+            &self.layout.status_socket(),
+        )?;
+        Ok(())
+    }
+
+    /// `oasys native up`: brings back every applied environment, after a restart of the Mac.
+    pub fn up(&self) -> Result<()> {
+        self.start_supervisor()?;
+        for (namespace, environment) in self.layout.environments()? {
+            println!("{namespace} : {} application(s)", environment.apps.len());
+        }
+        println!("superviseur en marche ; suivi : oasys native status");
+        Ok(())
+    }
+
+    /// `oasys native down`: stops everything. Environments stay recorded for `up`.
+    pub fn down(&self) -> Result<()> {
+        // First, so that it does not restart what is being stopped.
+        stop_daemon(&self.layout.daemons, SUPERVISOR);
+        if daemon_pid(&self.layout.daemons, VMD).is_some()
+            && let Some(subnet) = self.layout.subnet()?
+        {
+            let runtime = tokio::runtime::Runtime::new().context("runtime Tokio")?;
+            let stopped = runtime.block_on(async {
+                let store = Arc::new(CriStore::open(&self.layout.state())?);
+                let host = Arc::new(machine::Host::open(&self.layout, store, subnet).await?);
+                let keys = host.machines().await?;
+                let count = keys.len();
+                let mut stops = JoinSet::new();
+                for key in keys {
+                    let host = host.clone();
+                    stops.spawn(async move {
+                        // A machine can die while it stops: the next attempt finds it stopped.
+                        tokio::time::timeout(STOP_LIMIT, host.stop_surely(&key))
+                            .await
+                            .with_context(|| format!("{key} ne s'arrête pas"))
+                    });
+                }
+                while let Some(result) = stops.join_next().await {
+                    result??;
+                }
+                // Not only this engine's: macOS keeps the network of a daemon that dies with VMs.
+                let left = host.vmd.list_vms(HashMap::new()).await?;
+                if !left.is_empty() {
+                    bail!(
+                        "{} VM encore présentes, oasys-vmd reste en marche",
+                        left.len()
+                    );
+                }
+                anyhow::Ok(count)
+            })?;
+            stop_daemon(&self.layout.daemons, VMD);
+            println!("{stopped} VM arrêtée(s)");
+        }
+        println!("moteur natif arrêté ; oasys native up relance les environnements");
+        Ok(())
+    }
+
+    /// `oasys native remove`: stops an environment and deletes what the engine kept of it.
+    pub fn remove(&self, namespace: &str) -> Result<()> {
+        let environment = self
+            .layout
+            .environment(namespace)?
+            .with_context(|| format!("environnement inconnu du moteur natif : {namespace}"))?;
+        self.layout.remove_environment(namespace)?;
+        // Even when nothing runs: it alone gives back addresses and caches.
+        self.start_supervisor()?;
+        loop {
+            let status = self.layout.status()?.with_context(|| {
+                format!(
+                    "le superviseur s'est arrêté, journal : {}",
+                    self.log(SUPERVISOR)
+                )
+            })?;
+            if let Some(problem) = status.problem {
+                bail!("{problem} (journal : {})", self.log(SUPERVISOR));
+            }
+            if status.synced && !status.apps.values().any(|app| app.namespace == namespace) {
+                break;
+            }
+            std::thread::sleep(POLL);
+        }
+        // Caches too: those of an application pruned while no supervisor ran are still there.
+        for name in ["workspaces", "network", "caches"] {
+            let directory = self.layout.daemons.dir(name).join(namespace);
+            remove(std::fs::remove_dir_all(directory))?;
+        }
+        for app in environment.apps.keys() {
+            remove(std::fs::remove_dir_all(
+                self.layout.app_logs(namespace, app),
+            ))?;
+        }
+        println!("{namespace} supprimé ; ses secrets générés sont conservés");
+        Ok(())
+    }
+
+    /// `oasys native status`.
+    pub fn status(&self) -> Result<()> {
+        let Some(Status { problem, apps, .. }) = self.layout.status()? else {
+            println!("superviseur arrêté ; oasys native up le relance");
+            return Ok(());
+        };
+        if let Some(problem) = problem {
+            println!("problème : {problem}");
+        }
+        if apps.is_empty() {
+            println!("aucune application");
+        }
+        for app in apps.values() {
+            println!(
+                "{}/{}  {}  {}  redémarrages : {}",
+                app.namespace,
+                app.app,
+                app.address,
+                describe(app),
+                app.restarts
+            );
+        }
+        Ok(())
+    }
+}
+
+fn describe(app: &AppStatus) -> String {
+    let phase = match app.phase {
+        Phase::Starting => "démarrage",
+        Phase::Running => "en marche",
+        Phase::Ready => "prête",
+        Phase::Failing => "en échec",
+    };
+    if app.detail.is_empty() {
+        phase.into()
+    } else {
+        format!("{phase} ({})", app.detail)
+    }
+}
+
+impl Engine for NativeEngine<'_> {
+    fn plan(&self, manifest: &Manifest) -> Result<ProjectPlan> {
+        let wanted = self.compile(manifest, Missing::Placeholder)?;
+        let current = self.layout.environment(&manifest.namespace())?;
+        Ok(diff(current.as_ref(), &wanted))
+    }
+
+    fn apply(&self, manifest: &Manifest, prune: bool) -> Result<()> {
+        let namespace = manifest.namespace();
+        let mut wanted = self.compile(manifest, Missing::Generate)?;
+        self.layout.ensure()?;
+        let current = self.layout.environment(&namespace)?;
+        let plan = diff(current.as_ref(), &wanted);
+        let names = wanted.apps.keys().cloned().collect();
+        for change in &plan.changes {
+            if change.action == Action::Delete && !prune {
+                println!(
+                    "  {} n'est plus déclarée : --prune la supprime",
+                    change.resource
+                );
+            } else {
+                println!("{} {}", change.action.symbol(), change.resource);
+            }
+        }
+        if !prune && let Some(current) = current {
+            for (name, app) in current.apps {
+                wanted.apps.entry(name).or_insert(app);
+            }
+        }
+        self.converge(&namespace, &wanted, &names)?;
+        println!("{namespace} est en marche sur le moteur natif");
+        Ok(())
+    }
+
+    fn workspace(&self, manifest: &Manifest) -> PathBuf {
+        self.layout.workspace(&manifest.namespace())
+    }
+
+    fn forward_ports(&self, manifest: &Manifest) -> Result<PortForwards> {
+        ports::forward(&self.layout, manifest)
+    }
+
+    fn reload_secrets(&self, manifest: &Manifest, changed: &BTreeSet<&str>) -> Result<()> {
+        let namespace = manifest.namespace();
+        let mut environment = self
+            .layout
+            .environment(&namespace)?
+            .with_context(|| format!("{namespace} n'est pas appliqué"))?;
+        let mut restarted = BTreeSet::new();
+        for (secret, values) in project_secrets(self.paths, manifest, Missing::Generate)? {
+            if !changed.contains(secret.as_str()) {
+                continue;
+            }
+            for (name, app) in &mut environment.apps {
+                if let Some(current) = app.secrets.get_mut(&secret) {
+                    current.clone_from(&values);
+                    restarted.insert(name.clone());
+                }
+            }
+        }
+        self.converge(&namespace, &environment, &restarted)
+    }
+
+    fn observe(&self, request: ObserveRequest, observers: Observers) -> Result<()> {
+        observe::observe(&self.layout, request, observers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_reads_without_creating_anything() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = OasysPaths {
+            root: home.path().join("oasys"),
+        };
+        let manifest = Manifest::from_hcl(
+            r#"
+project "demo" {
+  environment = "dev"
+  domain = "demo.test"
+  engine = "native"
+}
+secret "app" { generate = ["KEY"] }
+app "api" {
+  image = "example/api"
+  port = 80
+  env_from = ["app"]
+}
+"#,
+        )
+        .unwrap();
+        let plan = NativeEngine::new(&paths).plan(&manifest).unwrap();
+        assert_eq!(plan.changes.len(), 2);
+        assert!(!paths.root.exists());
+    }
+}

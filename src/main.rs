@@ -47,16 +47,17 @@ use anyhow::{Result, bail};
 use clap::{Parser, ValueEnum};
 use cli::{
     AuthCommand, BranchCommand, CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand,
-    DevArgs, DeviceCommand, DnsCommand, EnvCommand, GatewayCommand, GrafanaCommand, NetworkCommand,
-    PlatformCommand, ServiceCommand, StackCommand, StateCommand, TunnelCommand, VmCommand,
-    VmImageBuild, VmImageCommand, WatchCommand,
+    DevArgs, DeviceCommand, DnsCommand, EnvCommand, GatewayCommand, GrafanaCommand, NativeCommand,
+    NetworkCommand, PlatformCommand, ServiceCommand, StackCommand, StateCommand, TunnelCommand,
+    VmCommand, VmImageBuild, VmImageCommand, WatchCommand,
 };
 use cluster::ClusterSpec;
 use config::{
-    ConfigError, Manifest, default_hcl_template, default_manifest_template, normalize_tld,
+    ConfigError, EngineKind, Manifest, default_hcl_template, default_manifest_template,
+    normalize_tld,
 };
 use dns::DnsStore;
-use engine::{Engine, kubernetes::KubernetesEngine};
+use engine::{Engine, kubernetes::KubernetesEngine, native::NativeEngine};
 use gateway::GatewayOptions;
 use grafana::{GRAFANA_NAMESPACE, GrafanaBuildRecord, GrafanaBuildSpec, GrafanaDeploySpec};
 use internal_db::{
@@ -214,6 +215,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Dev(_) => "dev",
         Command::Tunnel { .. } => "tunnel",
         Command::Watch(_) => "watch",
+        Command::Native { .. } => "native",
         Command::Branch { .. } => "branch",
         Command::Ca { .. } => "ca",
         Command::Device { .. } => "device",
@@ -236,9 +238,16 @@ fn command_name(cmd: &Command) -> &'static str {
     }
 }
 
+/// The engine the manifest asks for.
+fn engine_for<'a>(paths: &'a OasysPaths, manifest: &Manifest) -> Box<dyn Engine + 'a> {
+    match manifest.engine {
+        EngineKind::Kubernetes => Box::new(KubernetesEngine::new(paths)),
+        EngineKind::Native => Box::new(NativeEngine::new(paths)),
+    }
+}
+
 fn run_cli(cli: Cli) -> Result<()> {
     let paths = OasysPaths::resolve(cli.home.as_deref())?;
-    let engine = KubernetesEngine::new(&paths);
 
     match cli.command {
         Command::Doctor(args) => {
@@ -298,7 +307,8 @@ fn run_cli(cli: Cli) -> Result<()> {
             );
         }
         Command::Plan(args) => {
-            let plan = engine.plan(&Manifest::load(&args.file)?)?;
+            let manifest = Manifest::load(&args.file)?;
+            let plan = engine_for(&paths, &manifest).plan(&manifest)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
@@ -309,7 +319,8 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
         }
         Command::Apply(args) => {
-            engine.apply(&Manifest::load(&args.file)?, args.prune)?;
+            let manifest = Manifest::load(&args.file)?;
+            engine_for(&paths, &manifest).apply(&manifest, args.prune)?;
         }
         Command::Dev(DevArgs {
             file,
@@ -320,7 +331,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             let manifest = Manifest::load(&file)?;
             let project_dir = file.parent().unwrap_or_else(|| std::path::Path::new("."));
             dev::run(
-                &engine,
+                engine_for(&paths, &manifest).as_ref(),
                 &manifest,
                 project_dir,
                 dev::DevOptions {
@@ -538,6 +549,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             EnvCommand::Apply { file, dry_run } => {
                 let manifest = Manifest::load(&file)?;
+                let engine = engine_for(&paths, &manifest);
                 if dry_run {
                     println!("{}", engine.plan(&manifest)?);
                 } else {
@@ -1097,18 +1109,23 @@ fn run_cli(cli: Cli) -> Result<()> {
             Some(WatchCommand::Secrets { file, poll_ms }) => {
                 let manifest = Manifest::load(&file)?;
                 watch_secrets::watch_secrets(
-                    &engine,
+                    engine_for(&paths, &manifest).as_ref(),
                     &manifest,
                     std::time::Duration::from_millis(poll_ms.max(100)),
                 )?;
             }
             None => {
                 let mut namespaces = args.namespace;
-                if let Some(file) = &args.file {
-                    namespaces.push(Manifest::load(file)?.namespace());
-                }
+                let engine: Box<dyn Engine> = match &args.file {
+                    Some(file) => {
+                        let manifest = Manifest::load(file)?;
+                        namespaces.push(manifest.namespace());
+                        engine_for(&paths, &manifest)
+                    }
+                    None => Box::new(KubernetesEngine::new(&paths)),
+                };
                 watch::watch(
-                    &engine,
+                    engine.as_ref(),
                     watch::WatchOptions {
                         filter: watch_logs::LogFilter {
                             namespaces,
@@ -1121,6 +1138,13 @@ fn run_cli(cli: Cli) -> Result<()> {
                     },
                 )?;
             }
+        },
+        Command::Native { action } => match action {
+            NativeCommand::Up => NativeEngine::new(&paths).up()?,
+            NativeCommand::Status => NativeEngine::new(&paths).status()?,
+            NativeCommand::Down => NativeEngine::new(&paths).down()?,
+            NativeCommand::Remove { namespace } => NativeEngine::new(&paths).remove(&namespace)?,
+            NativeCommand::Serve => engine::native::serve(&paths)?,
         },
         Command::Service { action } => match action {
             ServiceCommand::Install {

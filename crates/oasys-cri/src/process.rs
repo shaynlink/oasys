@@ -11,46 +11,14 @@ pub fn rootfs_target(container_id: &str) -> String {
     format!("/run/oasys/rootfs/{container_id}")
 }
 
-/// Ligne de commande effective selon les règles Kubernetes :
-/// `command` remplace l'ENTRYPOINT (et ignore le CMD de l'image), `args` remplace le CMD.
-pub fn effective_args(image: &RuntimeConfig, command: &[String], args: &[String]) -> Vec<String> {
-    let mut out = if command.is_empty() {
-        image.entrypoint.clone()
-    } else {
-        command.to_vec()
-    };
-    if !args.is_empty() {
-        out.extend(args.iter().cloned());
-    } else if command.is_empty() {
-        out.extend(image.cmd.iter().cloned());
-    }
-    out
-}
-
 /// Environnement : celui de l'image, surchargé clé par clé par celui du conteneur.
 pub fn effective_env(image: &RuntimeConfig, envs: &[cri::KeyValue]) -> Vec<String> {
-    let mut out: Vec<(String, String)> = image
-        .env
-        .iter()
-        .map(|kv| match kv.split_once('=') {
-            Some((k, v)) => (k.to_string(), v.to_string()),
-            None => (kv.clone(), String::new()),
-        })
-        .collect();
-    for kv in envs {
-        let value = String::from_utf8_lossy(&kv.value).into_owned();
-        match out.iter_mut().find(|(k, _)| *k == kv.key) {
-            Some(slot) => slot.1 = value,
-            None => out.push((kv.key.clone(), value)),
-        }
-    }
-    if !out.iter().any(|(k, _)| k == "PATH") {
-        out.push((
-            "PATH".into(),
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
-        ));
-    }
-    out.into_iter().map(|(k, v)| format!("{k}={v}")).collect()
+    image.environment(envs.iter().map(|kv| {
+        (
+            kv.key.clone(),
+            String::from_utf8_lossy(&kv.value).into_owned(),
+        )
+    }))
 }
 
 /// Utilisateur : `runAsUser`/`runAsGroup` priment sur le `USER` numérique de l'image.
@@ -59,19 +27,13 @@ pub fn effective_user(
     image: &RuntimeConfig,
     security: Option<&cri::LinuxContainerSecurityContext>,
 ) -> Result<proto::User> {
-    let (image_user, image_group) = match image.user.split_once(':') {
-        Some((u, g)) => (u, Some(g)),
-        None => (image.user.as_str(), None),
+    let image = image.user();
+    let mut user = proto::User {
+        uid: image.uid,
+        gid: image.gid,
+        username: image.name,
+        ..Default::default()
     };
-    let mut user = proto::User::default();
-    match image_user.parse::<u32>() {
-        Ok(uid) => user.uid = uid,
-        Err(_) if image_user.is_empty() => {}
-        Err(_) => user.username = image.user.clone(),
-    }
-    if let Some(gid) = image_group.and_then(|g| g.parse::<u32>().ok()) {
-        user.gid = gid;
-    }
     if let Some(security) = security {
         if let Some(uid) = &security.run_as_user {
             user.uid = u32::try_from(uid.value).map_err(|_| {
@@ -244,21 +206,7 @@ pub fn stop_signal(requested: i32, image: &RuntimeConfig) -> i32 {
     if requested > 0 {
         return requested;
     }
-    let name = image.stop_signal.trim_start_matches("SIG");
-    if let Ok(number) = name.parse::<i32>() {
-        return number;
-    }
-    match name {
-        "HUP" => 1,
-        "INT" => 2,
-        "QUIT" => 3,
-        "KILL" => 9,
-        "USR1" => 10,
-        "USR2" => 12,
-        "WINCH" => 28,
-        "PWR" => 30,
-        _ => 15,
-    }
+    image.stop_signal()
 }
 
 /// Spécification du processus principal d'un conteneur.
@@ -274,7 +222,7 @@ pub struct ContainerProcess<'a> {
 
 pub fn container_process(input: ContainerProcess<'_>) -> Result<proto::ProcessSpec> {
     let config = input.config;
-    let args = effective_args(input.image, &config.command, &config.args);
+    let args = input.image.command(&config.command, &config.args);
     if args.is_empty() {
         return Err(CriError::InvalidArgument(
             "aucune commande : ni command/args ni ENTRYPOINT/CMD dans l'image".into(),
@@ -367,27 +315,6 @@ mod tests {
 
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn kubernetes_command_semantics() {
-        let img = image();
-        assert_eq!(
-            effective_args(&img, &[], &[]),
-            strings(&["/entry.sh", "serve", "--port=80"])
-        );
-        assert_eq!(
-            effective_args(&img, &[], &strings(&["debug"])),
-            strings(&["/entry.sh", "debug"])
-        );
-        assert_eq!(
-            effective_args(&img, &strings(&["sh"]), &[]),
-            strings(&["sh"])
-        );
-        assert_eq!(
-            effective_args(&img, &strings(&["sh", "-c"]), &strings(&["true"])),
-            strings(&["sh", "-c", "true"])
-        );
     }
 
     #[test]
