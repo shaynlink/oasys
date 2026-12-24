@@ -1,7 +1,10 @@
 //! Routes of the native environments, as `oasys gateway serve` follows them.
 
 use super::ports::{accept, listen};
+use super::spec::RouteSpec;
+use super::sso::{self, AccountDirectory};
 use super::store::{Layout, app_key};
+use crate::platform::PLATFORM_NAMESPACE;
 use crate::state::OasysPaths;
 use anyhow::Result;
 use std::collections::HashMap;
@@ -12,8 +15,16 @@ use tokio::task::JoinHandle;
 pub struct NativeRoute {
     pub host: String,
     pub namespace: String,
-    pub app: String,
-    pub port: u16,
+    pub spec: RouteSpec,
+}
+
+/// What the gateway has to know of this engine.
+pub struct NativeTable {
+    /// Address answering for each host.
+    pub routes: Vec<(String, SocketAddr, RouteSpec)>,
+    /// oauth2-proxy, which says who is signed in.
+    pub judge: Option<SocketAddr>,
+    pub accounts: Option<AccountDirectory>,
 }
 
 /// Relays from the loopback interface to the applications, one per port.
@@ -51,30 +62,60 @@ impl NativeRoutes {
                     .map(|(host, route)| NativeRoute {
                         host,
                         namespace: namespace.clone(),
-                        app: route.app,
-                        port: route.port,
+                        spec: route,
                     }),
             );
         }
         Ok(routes)
     }
 
-    /// Address answering for each host. Opens the missing relays and closes the others; must be
-    /// called from within a Tokio runtime.
-    pub fn sync(&mut self) -> Result<Vec<(String, SocketAddr)>> {
-        let mut addresses = Vec::new();
+    /// Opens the missing relays and closes the others; must be called from within a Tokio runtime.
+    pub fn sync(&mut self) -> Result<NativeTable> {
         let mut relays = HashMap::new();
-        for route in self.list()? {
-            let key = (app_key(&route.namespace, &route.app), route.port);
-            let relay = match relays.remove(&key).or_else(|| self.relays.remove(&key)) {
-                Some(relay) => relay,
-                None => self.open(&key)?,
-            };
-            addresses.push((route.host, relay.address));
-            relays.insert(key, relay);
+        let mut table = NativeTable {
+            routes: Vec::new(),
+            judge: None,
+            accounts: None,
+        };
+        let platform = self.layout.environment(PLATFORM_NAMESPACE)?;
+        for NativeRoute {
+            host,
+            namespace,
+            spec,
+        } in self.list()?
+        {
+            let address = self.relay(&mut relays, &namespace, &spec.app, spec.port)?;
+            if spec.app == sso::POCKET_ID
+                && let Some(platform) = &platform
+            {
+                table.accounts = AccountDirectory::new(platform, address);
+            }
+            table.routes.push((host, address, spec));
+        }
+        if platform.is_some_and(|platform| platform.apps.contains_key(sso::PROXY)) {
+            let judge = self.relay(&mut relays, PLATFORM_NAMESPACE, sso::PROXY, sso::PROXY_PORT)?;
+            table.judge = Some(judge);
         }
         self.relays = relays;
-        Ok(addresses)
+        Ok(table)
+    }
+
+    /// Address of the relay to an application, which joins `kept`.
+    fn relay(
+        &mut self,
+        kept: &mut HashMap<(String, u16), Relay>,
+        namespace: &str,
+        app: &str,
+        port: u16,
+    ) -> Result<SocketAddr> {
+        let key = (app_key(namespace, app), port);
+        let relay = match kept.remove(&key).or_else(|| self.relays.remove(&key)) {
+            Some(relay) => relay,
+            None => self.open(&key)?,
+        };
+        let address = relay.address;
+        kept.insert(key, relay);
+        Ok(address)
     }
 
     fn open(&self, (machine, port): &(String, u16)) -> Result<Relay> {
@@ -103,7 +144,7 @@ mod tests {
         let mut routes = NativeRoutes::new(&OasysPaths {
             root: home.path().into(),
         });
-        assert!(routes.sync().unwrap().is_empty());
+        assert!(routes.sync().unwrap().routes.is_empty());
 
         let manifest = Manifest::from_hcl(
             r#"
@@ -125,13 +166,15 @@ app "web" {
             .layout
             .write_environment("demo-dev", &environment)
             .unwrap();
-        let first = routes.sync().unwrap();
+        let first = routes.sync().unwrap().routes;
         assert_eq!(first.len(), 2);
         assert_eq!(first[0].1, first[1].1, "un seul relais par application");
-        assert_eq!(routes.sync().unwrap(), first);
+        let again = routes.sync().unwrap();
+        assert_eq!(again.routes, first);
+        assert!(again.judge.is_none() && again.accounts.is_none());
 
         routes.layout.remove_environment("demo-dev").unwrap();
-        assert!(routes.sync().unwrap().is_empty());
+        assert!(routes.sync().unwrap().routes.is_empty());
         // An aborted relay closes its port when the runtime gets to it.
         let closed = async {
             while tokio::net::TcpStream::connect(first[0].1).await.is_ok() {

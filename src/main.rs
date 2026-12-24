@@ -1083,7 +1083,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 for route in &native {
                     println!(
                         "  {:<28} -> {}/{} :{} (natif)",
-                        route.host, route.namespace, route.app, route.port
+                        route.host, route.namespace, route.spec.app, route.spec.port
                     );
                 }
                 let routes = kube_client::OasysKubeClient::connect(None)

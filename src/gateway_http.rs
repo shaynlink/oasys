@@ -38,8 +38,9 @@ pub enum AuthMode {
     /// L'application gère elle-même l'authentification (ou n'en a pas besoin).
     #[default]
     Open,
-    /// Session oauth2-proxy exigée (forward-auth).
-    Sso,
+    /// Session oauth2-proxy exigée (forward-auth), jugée à cette adresse. Sans adresse, rien ne
+    /// passe : une application protégée n'est jamais servie sans SSO.
+    Sso(Option<SocketAddr>),
 }
 
 /// Une route active : adresse locale du port-forward et règles d'accès.
@@ -68,8 +69,6 @@ pub struct ConnInfo {
 }
 
 pub type RouteTable = Arc<RwLock<HashMap<String, Route>>>;
-/// Hôte d'oauth2-proxy (`oasys.dev/auth-endpoint`), découvert avec les routes.
-pub type SsoEndpoint = Arc<RwLock<Option<String>>>;
 
 /// En-têtes d'identité : jamais acceptés du client.
 const IDENTITY_HEADERS: &[&str] = &[
@@ -117,7 +116,6 @@ const SSO_IDENTITY: &[(&str, &str)] = &[
 #[derive(Clone)]
 pub struct Proxy {
     routes: RouteTable,
-    sso: SsoEndpoint,
     client: Client<HttpConnector, Body>,
     /// Client TLS des upstreams https : Root CA Oasys seule.
     upstream_tls: Option<TlsConnector>,
@@ -295,7 +293,6 @@ impl Proxy {
     /// `root_ca_pem` : Root CA Oasys, seule autorité acceptée des upstreams https.
     pub fn new(
         routes: RouteTable,
-        sso: SsoEndpoint,
         https_port: u16,
         root_ca_pem: Option<&str>,
         device_headers: Option<DeviceHeaders>,
@@ -307,7 +304,6 @@ impl Proxy {
         let upstream_tls = root_ca_pem.and_then(upstream_tls_connector);
         Self {
             routes,
-            sso,
             client,
             upstream_tls,
             device_headers,
@@ -353,13 +349,6 @@ impl Proxy {
 
     fn route(&self, host: &str) -> Option<Route> {
         self.routes.read().ok()?.get(host).cloned()
-    }
-
-    /// Hôte et route d'oauth2-proxy (`oasys.dev/auth-endpoint`), s'il est joignable.
-    fn sso_route(&self) -> Option<(String, Route)> {
-        let host = self.sso.read().ok()?.clone()?;
-        let route = self.route(&host)?;
-        Some((host, route))
     }
 
     /// Hôte demandant un certificat d'appareil (SNI) : seules les routes qui le consomment, pour
@@ -408,15 +397,21 @@ impl Proxy {
 
         // Session oauth2-proxy propre à chaque hôte : un cookie sur `.<tld>` est refusé par les
         // navigateurs (TLD non public), donc `/oauth2/*` est servi sur l'hôte protégé lui-même.
-        if route.auth == AuthMode::Sso && req.uri().path().starts_with("/oauth2/") {
-            return match self.sso_route() {
-                Some((_, sso_route)) => self.forward(req, &host, &sso_route, conn.peer).await,
-                None => sso_unavailable(),
-            };
-        }
         let mut set_cookies = Vec::new();
-        if route.auth == AuthMode::Sso {
-            match self.forward_auth(&req, &host, port).await {
+        if let AuthMode::Sso(judge) = route.auth {
+            let Some(judge) = judge else {
+                return sso_unavailable();
+            };
+            let judge = Route {
+                addr: judge,
+                auth: AuthMode::Open,
+                device_identity: false,
+                tls_upstream: false,
+            };
+            if req.uri().path().starts_with("/oauth2/") {
+                return self.forward(req, &host, &judge, conn.peer).await;
+            }
+            match self.forward_auth(&req, &judge, &host, port).await {
                 SsoDecision::Allow {
                     identity,
                     set_cookies: cookies,
@@ -466,17 +461,14 @@ impl Proxy {
     async fn forward_auth(
         &self,
         req: &Request<Incoming>,
+        judge: &Route,
         host: &str,
         port: Option<u16>,
     ) -> SsoDecision {
-        let Some((sso_host, sso_route)) = self.sso_route() else {
-            // Fermé par défaut : une application protégée n'est jamais servie sans SSO.
-            return SsoDecision::Deny(sso_unavailable());
-        };
         // L'hôte d'origine : le cookie de session est propre à cet hôte.
         let mut check = Request::builder()
             .method(Method::GET)
-            .uri(format!("http://{}/oauth2/auth", sso_route.addr))
+            .uri(format!("http://{}/oauth2/auth", judge.addr))
             .header(header::HOST, host)
             .header("x-forwarded-proto", "https")
             .header("x-forwarded-host", host)
@@ -492,7 +484,7 @@ impl Proxy {
                 "Oasys Gateway : requête invalide.\n".into(),
             ));
         };
-        let resp = match self.send(check, &sso_route, host).await {
+        let resp = match self.send(check, judge, host).await {
             Ok(resp) => resp,
             Err(_) => {
                 return SsoDecision::Deny(text(
@@ -534,7 +526,9 @@ impl Proxy {
             }
             s @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => SsoDecision::Deny(text(
                 s,
-                format!("Oasys Gateway : connexion requise (https://{sso_host}).\n"),
+                format!(
+                    "Oasys Gateway : connexion requise (ouvre https://{host} dans un navigateur).\n"
+                ),
             )),
             other => SsoDecision::Deny(text(
                 StatusCode::BAD_GATEWAY,

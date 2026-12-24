@@ -14,13 +14,15 @@ mod ports;
 mod postgres;
 mod routes;
 mod spec;
+mod sso;
 mod store;
 mod supervisor;
 mod valkey;
 
 pub use logs::LogQuery;
 pub use postgres::Postgres;
-pub use routes::NativeRoutes;
+pub use routes::{NativeRoutes, NativeTable};
+pub use sso::{AccountDirectory, verify_accounts};
 pub use supervisor::serve;
 
 use super::{Action, Engine, ObserveRequest, Observers, PortForwards, ProjectPlan};
@@ -102,6 +104,12 @@ impl<'a> NativeEngine<'a> {
             .map_or_else(Vec::new, service_variables);
         let secrets = project_secrets(self.paths, manifest, missing)?;
         let environment = compile(manifest, secrets, variables)?;
+        if let Some(host) = sso::HOSTS
+            .iter()
+            .find(|h| environment.routes.contains_key(**h))
+        {
+            bail!("{host} est réservé à la connexion d'Oasys");
+        }
         let namespace = manifest.namespace();
         for (other, applied) in self.layout.environments()? {
             let taken = |host: &&String| applied.routes.contains_key(*host);
@@ -246,18 +254,26 @@ impl<'a> NativeEngine<'a> {
                 let host = Arc::new(machine::Host::open(&self.layout, store, subnet).await?);
                 let keys = host.machines().await?;
                 let count = keys.len();
-                let mut stops = JoinSet::new();
-                for key in keys {
-                    let host = host.clone();
-                    stops.spawn(async move {
-                        // A machine can die while it stops: the next attempt finds it stopped.
-                        tokio::time::timeout(STOP_LIMIT, host.stop_surely(&key))
-                            .await
-                            .with_context(|| format!("{key} ne s'arrête pas"))
-                    });
-                }
-                while let Some(result) = stops.join_next().await {
-                    result??;
+                // The servers last: the others still write to them while they stop.
+                let servers =
+                    [postgres::APP, valkey::APP].map(|app| app_key(PLATFORM_NAMESPACE, app));
+                let (servers, others) = keys
+                    .into_iter()
+                    .partition::<Vec<_>, _>(|key| servers.contains(key));
+                for keys in [others, servers] {
+                    let mut stops = JoinSet::new();
+                    for key in keys {
+                        let host = host.clone();
+                        stops.spawn(async move {
+                            // A machine can die while it stops: the next attempt finds it stopped.
+                            tokio::time::timeout(STOP_LIMIT, host.stop_surely(&key))
+                                .await
+                                .with_context(|| format!("{key} ne s'arrête pas"))
+                        });
+                    }
+                    while let Some(result) = stops.join_next().await {
+                        result??;
+                    }
                 }
                 // Not only this engine's: macOS keeps the network of a daemon that dies with VMs.
                 let left = host.vmd.list_vms(HashMap::new()).await?;
@@ -373,16 +389,30 @@ impl Engine for NativeEngine<'_> {
         let (wanted, credentials) = self.compile(manifest, Missing::Placeholder)?;
         let current = self.layout.environment(&manifest.namespace())?;
         let mut plan = diff(current.as_ref(), &wanted);
-        if let Some(credentials) = &credentials {
-            let platform = self.layout.environment(PLATFORM_NAMESPACE)?;
-            let platform = platform.as_ref();
-            for service in wanted.services.keys() {
-                if platform.is_some_and(|platform| platform.apps.contains_key(service)) {
-                    plan.unchanged += 1;
-                } else {
-                    plan.pending(Action::Create, format!("service/{service}"), Vec::new());
-                }
+        let mut services = wanted
+            .services
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        if sso::is_used(&wanted) {
+            services.extend([
+                postgres::APP,
+                valkey::APP,
+                sso::POCKET_ID,
+                sso::DEX,
+                sso::PROXY,
+            ]);
+        }
+        let platform = self.layout.environment(PLATFORM_NAMESPACE)?;
+        let platform = platform.as_ref();
+        for service in services {
+            if platform.is_some_and(|platform| platform.apps.contains_key(service)) {
+                plan.unchanged += 1;
+            } else {
+                plan.pending(Action::Create, format!("service/{service}"), Vec::new());
             }
+        }
+        if let Some(credentials) = &credentials {
             let valkey_admin = match InternalDb::snapshot(self.paths)? {
                 Some(state) => recorded_valkey_admin_password(&state)?,
                 None => None,
@@ -397,25 +427,43 @@ impl Engine for NativeEngine<'_> {
     fn apply(&self, manifest: &Manifest, prune: bool) -> Result<()> {
         let namespace = manifest.namespace();
         let (mut wanted, credentials) = self.compile(manifest, Missing::Generate)?;
-        if let Some(credentials) = &credentials {
-            let secrets = ensure_platform_secrets(self.paths)?;
-            let mut services = BTreeMap::new();
-            if credentials.postgres.is_some() {
-                let server = postgres::service(self.paths, &secrets.postgres_admin)?;
-                services.insert(postgres::APP.to_string(), server);
+        let current = self.layout.environment(&namespace)?;
+        let plan = diff(current.as_ref(), &wanted);
+        let names = wanted.apps.keys().cloned().collect();
+        if !prune && let Some(current) = current {
+            for (name, app) in current.apps {
+                wanted.apps.entry(name).or_insert(app);
             }
-            if credentials.redis.is_some() {
-                services.insert(valkey::APP.to_string(), valkey::service(&secrets)?);
+            for (host, route) in current.routes {
+                wanted.routes.entry(host).or_insert(route);
             }
-            self.start_services(services)?;
+        }
+        let sso = sso::is_used(&wanted);
+        let secrets = if sso || credentials.is_some() {
+            Some(ensure_platform_secrets(self.paths)?)
+        } else {
+            None
+        };
+        if let Some(secrets) = &secrets {
+            let uses = |service: &str| sso || wanted.services.contains_key(service);
+            self.start_services(|| {
+                let mut services = BTreeMap::new();
+                if uses(postgres::APP) {
+                    let server = postgres::service(self.paths, &secrets.postgres_admin)?;
+                    services.insert(postgres::APP.to_string(), server);
+                }
+                if uses(valkey::APP) {
+                    services.insert(valkey::APP.to_string(), valkey::service(secrets)?);
+                }
+                Ok(services)
+            })?;
+        }
+        if let (Some(credentials), Some(secrets)) = (&credentials, &secrets) {
             let shell = Shell::new(&self.layout)?;
             for summary in provision_backends(&shell, credentials, &secrets.valkey_admin)? {
                 println!("~ {summary}");
             }
         }
-        let current = self.layout.environment(&namespace)?;
-        let plan = diff(current.as_ref(), &wanted);
-        let names = wanted.apps.keys().cloned().collect();
         for change in &plan.changes {
             if change.action == Action::Delete && !prune {
                 println!(
@@ -426,18 +474,20 @@ impl Engine for NativeEngine<'_> {
                 println!("{} {}", change.action.symbol(), change.resource);
             }
         }
-        if !prune && let Some(current) = current {
-            for (name, app) in current.apps {
-                wanted.apps.entry(name).or_insert(app);
-            }
-            for (host, route) in current.routes {
-                wanted.routes.entry(host).or_insert(route);
-            }
+        if sso && let Some(secrets) = &secrets {
+            // First, for its hosts to be known. Until the sign-in runs, the gateway refuses them.
+            self.layout.write_environment(&namespace, &wanted)?;
+            self.start_sso(secrets)?;
         }
         self.converge(&namespace, &wanted, &names, Until::Running)?;
         println!("{namespace} est en marche sur le moteur natif");
         for (host, route) in &wanted.routes {
-            println!("  https://{host} -> {}", route.app);
+            let access = if route.sso {
+                " (connexion requise)"
+            } else {
+                ""
+            };
+            println!("  https://{host} -> {}{access}", route.app);
         }
         Ok(())
     }

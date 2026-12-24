@@ -38,6 +38,15 @@ pub struct EnvironmentSpec {
 pub struct RouteSpec {
     pub app: String,
     pub port: u16,
+    /// Only lets signed-in people through.
+    #[serde(default)]
+    pub sso: bool,
+    /// The application serves this host with a certificate of its own, inside its environment too.
+    #[serde(default)]
+    pub tls: bool,
+    /// Receives the identity of the device certificate, if the browser presents one.
+    #[serde(default)]
+    pub device_identity: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,7 +68,13 @@ pub struct AppSpec {
     pub caches: Vec<DevCacheConfig>,
     /// Where to mount a disk that outlives the application itself. Only a shared service has one.
     pub data: Option<String>,
+    /// Contents by name, readable in `FILES`. Only a shared service has some.
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
 }
+
+/// Directory of the machine holding the files of its specification.
+pub const FILES: &str = "/etc/oasys";
 
 /// How to know that an application can be used.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,23 +154,26 @@ fn routes(manifest: &Manifest) -> BTreeMap<String, RouteSpec> {
     let apps = manifest.workloads.iter().flat_map(|app| {
         app.routes
             .iter()
-            .map(move |host| (host, app.name.as_str(), app.port))
+            .map(move |host| (host, app.name.as_str(), app.port, app.sso))
     });
     let routers = manifest.routers.iter().filter_map(|router| {
         let app = manifest
             .workloads
             .iter()
             .find(|app| app.name == router.service)?;
-        Some((&router.host, app.name.as_str(), app.port))
+        Some((&router.host, app.name.as_str(), app.port, router.sso))
     });
     apps.chain(routers)
-        .map(|(host, app, port)| {
+        .map(|(host, app, port, sso)| {
             let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
             (
                 host,
                 RouteSpec {
                     app: app.into(),
                     port,
+                    sso,
+                    tls: false,
+                    device_identity: false,
                 },
             )
         })
@@ -273,6 +291,7 @@ fn compile_app(
             .as_ref()
             .map_or_else(Vec::new, |dev| dev.caches.clone()),
         data: None,
+        files: BTreeMap::new(),
     })
 }
 
@@ -375,7 +394,10 @@ pub fn diff(current: Option<&EnvironmentSpec>, wanted: &EnvironmentSpec) -> Proj
     }
     for (host, route) in &wanted.routes {
         let resource = format!("route/{host}");
-        let target = |route: &RouteSpec| format!("{}:{}", route.app, route.port);
+        let target = |route: &RouteSpec| {
+            let access = if route.sso { " (sso)" } else { "" };
+            format!("{}:{}{access}", route.app, route.port)
+        };
         match routes.get(host) {
             None => plan.pending(Action::Create, resource, Vec::new()),
             Some(before) if before == route => plan.unchanged += 1,

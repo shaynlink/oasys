@@ -1,6 +1,6 @@
 //! One application is one micro-VM: its image, its disks and its only process.
 
-use super::spec::AppSpec;
+use super::spec::{AppSpec, FILES};
 use super::store::{Layout, VMD, app_key, create_dir, remove};
 use crate::cri_infra::{
     VmdBuilder, daemon_pid, find_binary, pull_or_cached, socket_ready, start_daemon,
@@ -56,6 +56,7 @@ const TOOLS_DISK: &str = "oasys-tools";
 pub const GUEST_ROOTFS: &str = "/run/oasys/rootfs/app";
 const GUEST_CACHE: &str = "/run/oasys/cache";
 const GUEST_DATA: &str = "/run/oasys/data";
+const GUEST_FILES: &str = "/run/oasys/files";
 const GUEST_NETWORK: &str = "/run/oasys/network";
 const GUEST_WORKSPACE: &str = "/run/oasys/workspace";
 /// Apparent size of a cache or data disk: a sparse file.
@@ -323,6 +324,29 @@ impl Host {
         Ok(Some(path))
     }
 
+    /// The user of the image reads the files, whoever it is; on the Mac, only their owner reaches
+    /// them.
+    fn write_files(&self, app: &App) -> Result<()> {
+        let directory = self.layout.app_files(&app.namespace, &app.name);
+        remove(fs::remove_dir_all(&directory))?;
+        if app.spec.files.is_empty() {
+            return Ok(());
+        }
+        create_dir(&directory)?;
+        fs::set_permissions(
+            self.layout.daemons.dir("files"),
+            fs::Permissions::from_mode(0o700),
+        )?;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))?;
+        for (name, contents) in &app.spec.files {
+            let path = directory.join(name);
+            fs::write(&path, contents)
+                .with_context(|| format!("écriture de {}", path.display()))?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        }
+        Ok(())
+    }
+
     /// Starts the machine then the application. `step` reports what is going on.
     pub async fn boot(&self, app: &App, ruleset: &str, step: impl Fn(&str)) -> Result<()> {
         step("image en préparation");
@@ -334,6 +358,7 @@ impl Host {
         let tools = self.tools().await?;
         let cache = self.cache_disk(app).await?;
         let data = self.data_disk(app).await?;
+        self.write_files(app)?;
         let key = app.key();
         let root = self
             .images
@@ -406,6 +431,12 @@ impl Host {
                 GUEST_WORKSPACE,
             ));
         }
+        if !app.spec.files.is_empty() {
+            mounts.push(share(
+                self.layout.app_files(&app.namespace, &app.name),
+                GUEST_FILES,
+            ));
+        }
         let gateway = self.ipam.gateway().to_string();
         proto::VmSpec {
             id: app.key(),
@@ -460,6 +491,9 @@ impl Host {
         let mut mounts = vec![mount(format!("{GUEST_NETWORK}/hosts"), "/etc/hosts", true)];
         if app.spec.workspace {
             mounts.push(mount(GUEST_WORKSPACE.into(), "/workspace", true));
+        }
+        if !app.spec.files.is_empty() {
+            mounts.push(mount(GUEST_FILES.into(), FILES, true));
         }
         for cache in &app.spec.caches {
             let source = format!("{GUEST_CACHE}/{}", cache.name);
@@ -575,6 +609,7 @@ impl Host {
         self.ipam.release(&app_key(namespace, app))?;
         remove(fs::remove_dir_all(self.layout.app_caches(namespace, app)))?;
         remove(fs::remove_dir_all(self.layout.app_logs(namespace, app)))?;
+        remove(fs::remove_dir_all(self.layout.app_files(namespace, app)))?;
         Ok(())
     }
 }

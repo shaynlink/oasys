@@ -117,6 +117,7 @@ fn server(certificate: String, key: String, password: String) -> AppSpec {
             env: vec![PATH.into()],
         }),
         workspace: false,
+        files: BTreeMap::new(),
         caches: Vec::new(),
         data: Some(DATA.into()),
     }
@@ -193,7 +194,7 @@ impl<'a> Postgres<'a> {
             return Ok(());
         }
         self.engine
-            .start_services(BTreeMap::from([(APP.to_string(), server)]))
+            .start_services(|| Ok(BTreeMap::from([(APP.to_string(), server)])))
     }
 
     fn binding(&self, namespace: &str) -> Result<PostgresBinding> {

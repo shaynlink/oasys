@@ -150,7 +150,17 @@ is retried after 1 to 30 seconds.
 - **Logs.** oasys-vmd writes what each application prints to a file of the Mac, set aside
   at 10 MiB with one predecessor kept. `oasys native logs` merges and filters these files,
   without a log server; `native remove` deletes those of its environment.
-- **Missing.** Other shared services, single sign-on, runners, metrics, replicas and
+- **Sign-in.** A route with `sso = true` is only served to signed-in people
+  ([`sso.rs`](src/engine/native/sso.rs)). Pocket ID, Dex and oauth2-proxy are shared
+  services with the same configuration as on Kubernetes, but their own hosts,
+  `passkey.oasys` and `sso.oasys`: those of a cluster on the same Mac, which `kubectl`
+  depends on, stay its own. Dex only sends people back to the protected hosts of the
+  recorded environments, so a new one restarts it. Without oauth2-proxy the gateway
+  refuses protected routes. The gateway also gives each Pocket ID account its verified
+  `@mail.oasys` address within five seconds, the task of a CronJob on Kubernetes.
+  `native down` stops the data servers last: a Pocket ID that cannot sign off refuses to
+  start again for about a minute, which still happens after a crash.
+- **Missing.** Other shared services, runners, metrics, replicas and
   zero-downtime updates are refused by name, never ignored.
 
 ## 3. Network and environment isolation

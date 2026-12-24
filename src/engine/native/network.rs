@@ -7,14 +7,21 @@ use std::fmt::Write;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 /// `/etc/hosts` of every machine of an environment: applications answer to the names Kubernetes
-/// would give them. Each one comes as its namespace, its name and its address.
-pub fn hosts<'a>(apps: impl IntoIterator<Item = (&'a str, &'a str, Ipv4Addr)>) -> String {
+/// would give them. Each one comes as its namespace, its name and its address. `public` are the
+/// hosts that applications serve themselves, certificate included.
+pub fn hosts<'a>(
+    apps: impl IntoIterator<Item = (&'a str, &'a str, Ipv4Addr)>,
+    public: impl IntoIterator<Item = (&'a str, Ipv4Addr)>,
+) -> String {
     let mut out = String::from("127.0.0.1 localhost\n::1 localhost\n");
     for (namespace, app, address) in apps {
         let _ = writeln!(
             out,
             "{address} {app} {app}.{namespace} {app}.{namespace}.svc {app}.{namespace}.svc.cluster.local"
         );
+    }
+    for (host, address) in public {
+        let _ = writeln!(out, "{address} {host}");
     }
     out
 }
@@ -103,7 +110,9 @@ mod tests {
 
     #[test]
     fn applications_keep_their_kubernetes_names() {
-        let hosts = hosts([("demo-dev", "api", API), ("demo-dev", "web", WEB)]);
+        let apps = [("demo-dev", "api", API), ("demo-dev", "web", WEB)];
+        assert!(hosts(apps, [("sso.demo", WEB)]).ends_with("\n10.245.0.3 sso.demo\n"));
+        let hosts = hosts(apps, []);
         assert!(hosts.contains("10.245.0.2 api api.demo-dev api.demo-dev.svc "));
         assert_eq!(hosts.lines().count(), 4);
     }

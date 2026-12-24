@@ -60,6 +60,7 @@ pub fn service(secrets: &PlatformSecrets) -> Result<AppSpec> {
             ],
         }),
         workspace: false,
+        files: BTreeMap::new(),
         caches: Vec::new(),
         data: Some("/data".into()),
     })

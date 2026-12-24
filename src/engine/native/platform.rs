@@ -3,7 +3,7 @@
 use super::exec::exec;
 use super::spec::{AppSpec, EnvironmentSpec};
 use super::store::{Layout, Phase, app_key};
-use super::{NativeEngine, Until, postgres, valkey};
+use super::{NativeEngine, Until, postgres, sso, valkey};
 use crate::config::EgressPolicy;
 use crate::kube_client::ExecOutput;
 use crate::platform::PLATFORM_NAMESPACE;
@@ -25,8 +25,12 @@ fn app(backend: Backend) -> &'static str {
 }
 
 impl NativeEngine<'_> {
-    /// Starts services, or brings them up to date, and waits until they answer.
-    pub(super) fn start_services(&self, services: BTreeMap<String, AppSpec>) -> Result<()> {
+    /// Starts services, or brings them up to date, and waits until they answer. No other project
+    /// changes the shared environment between the call to `services` and the end.
+    pub(super) fn start_services(
+        &self,
+        services: impl FnOnce() -> Result<BTreeMap<String, AppSpec>>,
+    ) -> Result<()> {
         self.layout.ensure()?;
         // Two projects applied together must not forget each other's services.
         let lock = File::create(self.layout.daemons.dir("run").join("platform.lock"))?;
@@ -45,8 +49,10 @@ impl NativeEngine<'_> {
                 routes: BTreeMap::new(),
                 apps: BTreeMap::new(),
             });
+        let services = services()?;
         let names = services.keys().cloned().collect();
         platform.apps.extend(services);
+        platform.routes = sso::routes(&platform.apps);
         self.converge(PLATFORM_NAMESPACE, &platform, &names, Until::Ready)
     }
 }

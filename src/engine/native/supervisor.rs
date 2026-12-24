@@ -175,7 +175,15 @@ impl Supervisor {
         }
         let mut wanted = BTreeMap::new();
         for (namespace, environment) in &environments {
-            let hosts = hosts(visible(namespace, environment, &addresses));
+            let public = environment
+                .routes
+                .iter()
+                .filter(|(_, route)| route.tls)
+                .filter_map(|(host, route)| {
+                    let address = addresses.get(&(namespace.clone(), route.app.clone()))?;
+                    Some((host.as_str(), *address))
+                });
+            let hosts = hosts(visible(namespace, environment, &addresses), public);
             self.layout.write_hosts(namespace, &hosts)?;
             for (name, spec) in &environment.apps {
                 let app = App {

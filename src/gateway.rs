@@ -1,9 +1,7 @@
 use crate::config::validate_dns_name;
 use crate::dns::{DnsStore, serve_dns};
-use crate::engine::native::NativeRoutes;
-use crate::gateway_http::{
-    AuthMode, ConnInfo, DeviceIdentity, Proxy, Route, RouteTable, SsoEndpoint,
-};
+use crate::engine::native::{AccountDirectory, NativeRoutes, NativeTable, verify_accounts};
+use crate::gateway_http::{AuthMode, ConnInfo, DeviceIdentity, Proxy, Route, RouteTable};
 use crate::pki::{ensure_domain_cert, init_root_ca};
 use crate::state::OasysPaths;
 use anyhow::{Context, Result};
@@ -27,6 +25,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio_rustls::LazyConfigAcceptor;
 
 /// Port HTTPS du gateway (443 y est redirigé par pf sur la boucle locale).
@@ -112,22 +111,40 @@ impl Publisher {
         }
     }
 
-    fn sync_native(&self, native: &mut NativeRoutes) {
+    fn sync_native(
+        &self,
+        native: &mut NativeRoutes,
+        directory: &watch::Sender<Option<AccountDirectory>>,
+    ) {
         match native.sync() {
-            Ok(addresses) => {
-                let routes = addresses
+            Ok(NativeTable {
+                routes,
+                judge,
+                accounts,
+            }) => {
+                let routes = routes
                     .into_iter()
-                    .map(|(host, addr)| {
+                    .map(|(host, addr, route)| {
+                        let auth = if route.sso {
+                            AuthMode::Sso(judge)
+                        } else {
+                            AuthMode::Open
+                        };
                         let route = Route {
                             addr,
-                            auth: AuthMode::Open,
-                            device_identity: false,
-                            tls_upstream: false,
+                            auth,
+                            device_identity: route.device_identity,
+                            tls_upstream: route.tls,
                         };
                         (host, route)
                     })
                     .collect();
                 self.publish(|sources| sources.native = routes);
+                directory.send_if_modified(|current| {
+                    let changed = *current != accounts;
+                    *current = accounts;
+                    changed
+                });
             }
             Err(error) => eprintln!("Routes du moteur natif : {error:#}"),
         }
@@ -453,7 +470,7 @@ pub fn parse_ingress_list(
                 .map(str::trim)
         };
         let auth = match annotation(AUTH_ANNOTATION) {
-            Some("sso") => AuthMode::Sso,
+            Some("sso") => AuthMode::Sso(None),
             _ => AuthMode::Open,
         };
         let device_identity = annotation(DEVICE_IDENTITY_ANNOTATION) == Some("true");
@@ -683,7 +700,6 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
 
     runtime.block_on(async move {
         let routes: RouteTable = Arc::new(RwLock::new(HashMap::new()));
-        let sso: SsoEndpoint = Arc::new(RwLock::new(None));
         let forwards: ForwardMap = Arc::new(Mutex::new(HashMap::new()));
 
         let publisher = Arc::new(Publisher {
@@ -694,23 +710,26 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
         });
         let native_publisher = Arc::clone(&publisher);
         let mut native = NativeRoutes::new(paths);
+        let (directory, accounts) = watch::channel(None);
+        tokio::spawn(verify_accounts(paths.clone(), accounts));
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(NATIVE_SYNC);
             loop {
                 ticker.tick().await;
                 // Lit et écrit des fichiers : les connexions en cours ne doivent pas l'attendre.
-                tokio::task::block_in_place(|| native_publisher.sync_native(&mut native));
+                tokio::task::block_in_place(|| {
+                    native_publisher.sync_native(&mut native, &directory);
+                });
             }
         });
         // À part : `kubectl` peut attendre longtemps un cluster arrêté.
-        let sync_sso = Arc::clone(&sso);
         let sync_forwards = Arc::clone(&forwards);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(KUBERNETES_SYNC);
             loop {
                 ticker.tick().await;
                 tokio::task::block_in_place(|| {
-                    sync_ingress_routes(&publisher, &sync_sso, &sync_forwards);
+                    sync_ingress_routes(&publisher, &sync_forwards);
                 });
             }
         });
@@ -722,7 +741,6 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
             .ok();
         let proxy = Proxy::new(
             Arc::clone(&routes),
-            Arc::clone(&sso),
             opts.https_port,
             root_ca.as_deref(),
             device_headers,
@@ -797,13 +815,13 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
     })
 }
 
-fn sync_ingress_routes(publisher: &Publisher, sso: &SsoEndpoint, forwards: &ForwardMap) {
+fn sync_ingress_routes(publisher: &Publisher, forwards: &ForwardMap) {
     let Ok(discovered) = discover_ingress_routes() else {
         return;
     };
 
-    let mut new_routes = HashMap::new();
-    let mut sso_host = None;
+    let mut new_routes = HashMap::<String, Route>::new();
+    let mut judge = None;
     let Ok(mut fwd_guard) = forwards.lock() else {
         return;
     };
@@ -827,7 +845,7 @@ fn sync_ingress_routes(publisher: &Publisher, sso: &SsoEndpoint, forwards: &Forw
             && let Ok(addr) = format!("127.0.0.1:{}", fwd.local_port).parse()
         {
             if route.auth_endpoint {
-                sso_host.get_or_insert_with(|| route.host.clone());
+                judge.get_or_insert(addr);
             }
             new_routes.insert(
                 route.host,
@@ -841,10 +859,12 @@ fn sync_ingress_routes(publisher: &Publisher, sso: &SsoEndpoint, forwards: &Forw
         }
     }
 
-    publisher.publish(|sources| sources.kubernetes = new_routes);
-    if let Ok(mut sso_guard) = sso.write() {
-        *sso_guard = sso_host;
+    for route in new_routes.values_mut() {
+        if let AuthMode::Sso(address) = &mut route.auth {
+            *address = judge;
+        }
     }
+    publisher.publish(|sources| sources.kubernetes = new_routes);
 }
 
 fn spawn_port_forward(ns: &str, service: &str, target_port: u16) -> Option<ManagedForward> {

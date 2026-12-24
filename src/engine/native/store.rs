@@ -106,6 +106,11 @@ impl Layout {
             .join(format!("{app}.ext4"))
     }
 
+    /// Files of a shared service, which its machine mounts.
+    pub fn app_files(&self, namespace: &str, app: &str) -> PathBuf {
+        self.daemons.dir("files").join(namespace).join(app)
+    }
+
     fn environment_file(&self, namespace: &str) -> PathBuf {
         self.daemons
             .dir("environments")

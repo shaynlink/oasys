@@ -71,7 +71,11 @@ public enum NetworkConfigurator {
             guard let agent = agent as? Vminitd else {
                 throw VmdError.failedPrecondition("l'agent de la vm \(request.vmID) ne règle pas de sysctl")
             }
-            try await agent.sysctl(settings: ["net.ipv4.conf.all.route_localnet": "1"])
+            // Une VM ne sert qu'à son application : elle ouvre 443 sans être root, comme sous Docker.
+            try await agent.sysctl(settings: [
+                "net.ipv4.conf.all.route_localnet": "1",
+                "net.ipv4.ip_unprivileged_port_start": "0",
+            ])
         }
     }
 }

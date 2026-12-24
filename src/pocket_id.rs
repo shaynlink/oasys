@@ -3,17 +3,18 @@
 //! TLS (Root CA Oasys) pour que son issuer `https://id.<tld>` soit le même depuis le Mac et depuis
 //! Dex, et les sondes du chart parlent HTTP clair sur ce port.
 
-use crate::kube_client::OasysKubeClient;
 use crate::pki::ensure_domain_cert;
 use crate::platform::PlatformContext;
 use crate::platform_shared::{
-    AUTH_NAMESPACE, DEX_HOST, POSTGRES_CONSUMERS, PlatformSecrets, postgres_uri, public_url,
+    AUTH_NAMESPACE, POSTGRES_CONSUMERS, PlatformSecrets, postgres_uri, public_url,
 };
 use crate::render::{indent_block, render_tls_secret};
 use anyhow::{Context, Result, bail};
 use http::{Method, Request, StatusCode};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 pub const POCKET_ID_HOST: &str = "id";
@@ -423,17 +424,18 @@ spec:
     ))
 }
 
-/// Connecteur Dex « Passkey » : Dex délègue l'authentification à Pocket ID.
-pub fn dex_connector(secrets: &PlatformSecrets, tld: &str) -> Result<Value> {
+/// Connecteur Dex « Passkey » : Dex délègue l'authentification à Pocket ID. Les deux adresses sont
+/// les issuers de Pocket ID et de Dex.
+pub fn dex_connector(secrets: &PlatformSecrets, pocket_id: &str, dex: &str) -> Result<Value> {
     Ok(json!({
         "type": "oidc",
         "id": DEX_CONNECTOR_ID,
         "name": "Passkey",
         "config": {
-            "issuer": issuer(tld),
+            "issuer": pocket_id,
             "clientID": DEX_CLIENT_ID,
             "clientSecret": secrets.oidc_client_secret(DEX_CLIENT_SECRET_KEY)?,
-            "redirectURI": dex_callback(tld),
+            "redirectURI": dex_callback(dex),
             "scopes": ["openid", "profile", "email", "groups"],
             "getUserInfo": true,
             "insecureEnableGroups": true,
@@ -445,12 +447,69 @@ pub fn dex_connector(secrets: &PlatformSecrets, tld: &str) -> Result<Value> {
     }))
 }
 
-fn dex_callback(tld: &str) -> String {
-    format!("{}/dex/callback", public_url(DEX_HOST, tld))
+fn dex_callback(dex: &str) -> String {
+    format!("{dex}/callback")
 }
 
-fn api_request(
-    secrets: &PlatformSecrets,
+/// Adresse interne d'un compte : celle qu'il a déjà, sinon une adresse libre tirée de son nom.
+/// Même règle que le réconciliateur du cluster. `taken` reçoit l'adresse attribuée.
+pub fn internal_address(account: &Account, taken: &mut HashSet<String>) -> String {
+    let current = account.email.to_lowercase();
+    if is_internal(&current) {
+        return current;
+    }
+    let mut name = String::new();
+    for c in account.username.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            name.push(c);
+        } else if !name.is_empty() && !name.ends_with('-') {
+            name.push('-');
+        }
+    }
+    let id = |length| {
+        let id = account.id.to_lowercase();
+        id.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(length)
+            .collect::<String>()
+    };
+    let name = match name.trim_end_matches('-') {
+        "" => format!("user-{}", id(12)),
+        name => name.to_string(),
+    };
+    let mut address = format!("{name}@{INTERNAL_MAIL_DOMAIN}");
+    if taken.contains(&address) {
+        address = format!("{name}-{}@{INTERNAL_MAIL_DOMAIN}", id(8));
+    }
+    taken.insert(address.clone());
+    address
+}
+
+/// `email` en minuscules.
+pub fn is_internal(email: &str) -> bool {
+    email
+        .strip_suffix(INTERNAL_MAIL_DOMAIN)
+        .is_some_and(|local| local.ends_with('@'))
+}
+
+/// Compte de Pocket ID, tel que son API d'administration le décrit.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub id: String,
+    pub username: String,
+    #[serde(default, deserialize_with = "null_is_empty")]
+    pub email: String,
+    #[serde(default)]
+    pub email_verified: bool,
+}
+
+fn null_is_empty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+pub fn api_request(
+    api_key: &str,
     method: Method,
     path: &str,
     body: Option<&Value>,
@@ -458,7 +517,7 @@ fn api_request(
     let builder = Request::builder()
         .method(method)
         .uri(path)
-        .header("x-api-key", &secrets.pocket_id_api_key)
+        .header("x-api-key", api_key)
         .header("accept", "application/json");
     Ok(match body {
         Some(body) => builder
@@ -469,19 +528,14 @@ fn api_request(
 }
 
 /// Inscrit Dex comme client OIDC de Pocket ID (idempotent) : identifiant `dex`, callback de Dex,
-/// secret généré par Oasys. Pocket ID est joint par le proxy de service de l'apiserver.
+/// secret généré par Oasys. `send` transmet une requête à Pocket ID ; `dex` est l'issuer de Dex.
 pub fn ensure_dex_client(
-    client: &OasysKubeClient,
+    send: impl Fn(Request<Vec<u8>>) -> Result<(StatusCode, String)>,
     secrets: &PlatformSecrets,
-    tld: &str,
+    dex: &str,
 ) -> Result<()> {
-    let service = format!("https:{POCKET_ID_SERVICE}:{POCKET_ID_HTTPS_PORT}");
     let call = |method: Method, path: &str, body: Option<&Value>| {
-        client.service_proxy(
-            AUTH_NAMESPACE,
-            &service,
-            api_request(secrets, method, path, body)?,
-        )
+        send(api_request(&secrets.pocket_id_api_key, method, path, body)?)
     };
     let path = format!("/api/admin/clients/{DEX_CLIENT_ID}");
 
@@ -506,7 +560,7 @@ pub fn ensure_dex_client(
     let client_body = json!({
         "id": DEX_CLIENT_ID,
         "name": "Oasys (Dex)",
-        "callbackURLs": [dex_callback(tld)],
+        "callbackURLs": [dex_callback(dex)],
         "isPublic": false,
         "pkceEnabled": false,
         "skipConsent": true
@@ -570,7 +624,8 @@ mod tests {
 
     #[test]
     fn dex_connector_points_at_pocket_id() {
-        let connector = dex_connector(&secrets(), "oasys").unwrap();
+        let connector =
+            dex_connector(&secrets(), &issuer("oasys"), "https://dex.oasys/dex").unwrap();
         assert_eq!(connector["config"]["issuer"], "https://id.oasys");
         assert_eq!(
             connector["config"]["redirectURI"],
@@ -592,8 +647,28 @@ mod tests {
     }
 
     #[test]
+    fn accounts_get_one_internal_address_each() {
+        let account = |id: &str, username: &str, email: &str| Account {
+            id: id.into(),
+            username: username.into(),
+            email: email.into(),
+            email_verified: false,
+        };
+        let mut taken = HashSet::from(["ada@mail.oasys".to_string()]);
+        let mut address =
+            |id, username, email| internal_address(&account(id, username, email), &mut taken);
+        assert_eq!(address("1", "x", "Ada@mail.oasys"), "ada@mail.oasys");
+        assert_eq!(address("2", "Ada", "a@b.c"), "ada-2@mail.oasys");
+        assert_eq!(address("3", "Jean  Dupont!", ""), "jean-dupont@mail.oasys");
+        assert_eq!(address("4-F", "é", ""), "user-4f@mail.oasys");
+        // Le domaine d'un autre, qui finit pareil, n'est pas le nôtre.
+        assert!(!is_internal("a@notmail.oasys"));
+    }
+
+    #[test]
     fn api_requests_carry_the_static_key() {
-        let req = api_request(&secrets(), Method::GET, "/api/admin/clients/dex", None).unwrap();
+        let req =
+            api_request(&"a".repeat(32), Method::GET, "/api/admin/clients/dex", None).unwrap();
         assert_eq!(req.headers()["x-api-key"], "a".repeat(32).as_str());
     }
 }

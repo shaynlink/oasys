@@ -367,6 +367,9 @@ pub struct WorkloadConfig {
     pub replicas: u32,
     #[serde(default)]
     pub routes: Vec<String>,
+    /// Requires a sign-in on every route of the application. Native engine only.
+    #[serde(default)]
+    pub sso: bool,
     /// Named Oasys application Secrets injected into this workload.
     #[serde(default)]
     pub env_from: Vec<String>,
@@ -463,6 +466,9 @@ pub struct RouterConfig {
     pub service: String,
     #[serde(default = "default_router_path")]
     pub path: String,
+    /// Requires a sign-in, on a web router only. Native engine only.
+    #[serde(default)]
+    pub sso: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -640,6 +646,7 @@ impl Manifest {
                 ports: app.ports,
                 replicas: app.replicas,
                 routes: app.routes.into_iter().chain(app.route).collect(),
+                sso: app.sso,
                 env_from: app.env_from,
                 env: app.env,
                 resources: app.resources,
@@ -667,6 +674,7 @@ impl Manifest {
                 host: router.host,
                 service: router.service,
                 path: router.path,
+                sso: router.sso,
             })
             .collect();
         let tunnels = labeled_blocks::<HclTunnel>(root, "tunnel")?
@@ -856,6 +864,12 @@ impl Manifest {
             for route in &w.routes {
                 validate_dns_name(route)?;
             }
+            if w.sso && w.routes.is_empty() {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "workload {:?}: sso protège des routes, et il n'en déclare aucune",
+                    w.name
+                )));
+            }
             if let Some(dev) = &w.dev {
                 if dev.sync.trim().is_empty() {
                     return Err(ConfigError::InvalidHcl(format!(
@@ -946,6 +960,14 @@ impl Manifest {
             }
         }
 
+        // Refused rather than ignored: the routes would be open.
+        let protected = self.workloads.iter().any(|w| w.sso) || self.routers.iter().any(|r| r.sso);
+        if protected && self.engine != EngineKind::Native {
+            return Err(ConfigError::InvalidHcl(
+                "sso = true demande le moteur natif (engine = \"native\")".into(),
+            ));
+        }
+
         let mut public_hosts = self
             .workloads
             .iter()
@@ -982,6 +1004,12 @@ impl Manifest {
                 return Err(ConfigError::InvalidHcl(format!(
                     "router {:?}: service inconnu: {:?}",
                     router.name, router.service
+                )));
+            }
+            if router.sso && router.kind != RouterKind::Web {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "router {:?}: sso ne s'applique qu'à un router web",
+                    router.name
                 )));
             }
             if !router.path.starts_with('/') || router.path.contains('\n') {
@@ -1140,6 +1168,8 @@ struct HclApp {
     #[serde(default)]
     routes: Vec<String>,
     #[serde(default)]
+    sso: bool,
+    #[serde(default)]
     env_from: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
@@ -1172,6 +1202,8 @@ struct HclRouter {
     service: String,
     #[serde(default = "default_router_path")]
     path: String,
+    #[serde(default)]
+    sso: bool,
 }
 
 #[derive(Debug, Deserialize)]

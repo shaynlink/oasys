@@ -453,8 +453,26 @@ They survive restarts, but Oasys does not back them up.
 `route`, `routes` and `router` hosts are served by `oasys gateway serve`, next to those
 of a cluster if there is one. The gateway finds them within two seconds of `apply`. A
 host declared on both engines leads to the native one, and two native environments
-cannot share a host. Routes are open: the gateway's single sign-on still needs the
-cluster. `oasys tunnel quick` works while `oasys dev` runs.
+cannot share a host. `oasys tunnel quick` works while `oasys dev` runs.
+
+Routes are open unless the application, or a `web` router, asks for a sign-in:
+
+```hcl
+app "admin" {
+  image = "example/admin"
+  port  = 8080
+  route = "admin.shop.oasys"
+  sso   = true
+}
+```
+
+The first `apply` that needs it starts Pocket ID, Dex and oauth2-proxy, in three more
+VMs that use about 1 GB together. Create the first account on
+`https://passkey.oasys/setup`, with a passkey; one sign-in then opens every protected
+site. `oasys device enroll` works too. The application receives `X-Forwarded-User` and
+`X-Forwarded-Email`, which a visitor cannot forge through the gateway. A port opened by
+`network.local` bypasses the sign-in. Accounts are separate from those of a cluster, and
+Oasys does not back them up. The Kubernetes engine refuses `sso = true`.
 
 `oasys dev` shows what the applications write, on both engines. After a failed build it
 waits for a change, or 30 seconds, before trying again.
