@@ -419,6 +419,10 @@ pub enum BranchCommand {
         /// du checkout principal) ; jamais l'adresse d'une base externe
         #[arg(long)]
         import_secrets: bool,
+        /// Part d'une copie de la base PostgreSQL du projet au lieu d'une base vide (moteur natif) ;
+        /// avec --import-secrets, copie aussi les secrets générés, qui peuvent la chiffrer
+        #[arg(long)]
+        clone_data: bool,
     },
 }
 
@@ -776,6 +780,13 @@ pub enum NativePostgresCommand {
     Import {
         /// <projet>-<environnement>
         namespace: String,
+    },
+    /// Remplace la base d'un environnement par une copie de celle d'un autre, qui n'est que lue
+    Clone {
+        /// Environnement copié, <projet>-<environnement>
+        source: String,
+        /// Environnement dont la base est remplacée, après l'avoir sauvegardée
+        target: String,
     },
     /// Supprime la base d'un environnement déjà retiré, après une dernière sauvegarde
     Drop {

@@ -125,12 +125,19 @@ fn split_branch(
     output: &std::path::Path,
     force: bool,
     import_secrets: bool,
+    clone_data: bool,
 ) -> Result<()> {
     let manifest = Manifest::load(file)?;
     let project_dir = file.parent().unwrap_or_else(|| std::path::Path::new("."));
     let branch = branch::git_branch(project_dir, name)?;
     let siblings = branch::local_branches(project_dir);
-    let plan = branch::split(&manifest, &branch, &siblings, &paths.secrets_dir())?;
+    let mut plan = branch::split(&manifest, &branch, &siblings, &paths.secrets_dir())?;
+    if clone_data {
+        if engine::choose(paths, &plan.manifest)? != EngineKind::Native {
+            bail!("--clone-data demande le moteur natif (engine = \"native\" dans le manifeste)");
+        }
+        plan.clone_data(&manifest)?;
+    }
     if output.exists() && !force {
         bail!(
             "{} existe déjà (utilise --force pour le régénérer)",
@@ -196,6 +203,18 @@ fn split_branch(
                 } else {
                     ", ou relance avec --force --import-secrets pour copier ceux du projet"
                 }
+            );
+        }
+    }
+    if let Some(source) = plan.manifest.cloned_namespace() {
+        println!("Base: copie de celle de {source}, au premier démarrage");
+        if import_secrets {
+            for key in render::copy_generated_secrets(paths, &manifest, &plan.manifest)? {
+                println!("  secret {key} déjà généré pour la branche, conservé");
+            }
+        } else if plan.manifest.secrets.iter().any(|s| !s.generate.is_empty()) {
+            println!(
+                "  ses secrets générés diffèrent de ceux de {source}: ce que la base chiffre avec eux reste illisible, sauf avec --import-secrets"
             );
         }
     }
@@ -358,6 +377,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 output,
                 force,
                 import_secrets,
+                clone_data,
             } => split_branch(
                 &paths,
                 &file,
@@ -365,6 +385,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 &output,
                 force,
                 import_secrets,
+                clone_data,
             )?,
         },
         Command::Ca { action } => match action {
@@ -1188,6 +1209,9 @@ fn run_cli(cli: Cli) -> Result<()> {
                         postgres.restore(&namespace, &file)?;
                     }
                     NativePostgresCommand::Import { namespace } => postgres.import(&namespace)?,
+                    NativePostgresCommand::Clone { source, target } => {
+                        postgres.clone(&source, &target)?;
+                    }
                     NativePostgresCommand::Drop { namespace } => {
                         postgres.drop_database(&namespace)?;
                     }

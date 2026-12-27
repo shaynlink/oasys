@@ -206,6 +206,50 @@ fn random_key() -> String {
 
 /// Values of every application secret, never emitted to output. Generated keys live in the local
 /// control-plane state so re-rendering never rotates application encryption material.
+/// Gives `target` the generated secrets of `source` it has no value for yet: data copied from one
+/// to the other may be encrypted with them. Returns those `target` keeps with another value.
+pub(crate) fn copy_generated_secrets(
+    paths: &OasysPaths,
+    source: &Manifest,
+    target: &Manifest,
+) -> Result<Vec<String>> {
+    let mut kept = Vec::new();
+    for secret in &target.secrets {
+        let file =
+            |manifest: &Manifest| paths.generated_secret_file(&manifest.namespace(), &secret.name);
+        let known = read_generated(&file(source))?.values;
+        let mut own = read_generated(&file(target))?;
+        let before = own.values.len();
+        for key in &secret.generate {
+            let Some(value) = known.get(key) else {
+                continue;
+            };
+            if own
+                .values
+                .entry(key.clone())
+                .or_insert_with(|| value.clone())
+                != value
+            {
+                kept.push(format!("{}.{key}", secret.name));
+            }
+        }
+        if own.values.len() > before {
+            write_secret_file(&file(target), &serde_json::to_string(&own)?)?;
+        }
+    }
+    Ok(kept)
+}
+
+fn read_generated(path: &Path) -> Result<GeneratedProjectSecret> {
+    if !path.exists() {
+        return Ok(GeneratedProjectSecret::default());
+    }
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("Lecture du secret généré impossible: {}", path.display()))?;
+    serde_json::from_str(&raw)
+        .with_context(|| format!("Secret généré invalide: {}", path.display()))
+}
+
 pub(crate) fn project_secrets(
     paths: &OasysPaths,
     manifest: &Manifest,
@@ -219,17 +263,7 @@ pub(crate) fn project_secrets(
             _ => BTreeMap::new(),
         };
         let state_path = paths.generated_secret_file(&namespace, &secret.name);
-        let mut generated: GeneratedProjectSecret = if state_path.exists() {
-            serde_json::from_str(&fs::read_to_string(&state_path).with_context(|| {
-                format!(
-                    "Lecture du secret généré impossible: {}",
-                    state_path.display()
-                )
-            })?)
-            .with_context(|| format!("Secret généré invalide: {}", state_path.display()))?
-        } else {
-            GeneratedProjectSecret::default()
-        };
+        let mut generated = read_generated(&state_path)?;
         let mut values = BTreeMap::new();
 
         for key in &secret.keys {
@@ -313,7 +347,7 @@ pub(crate) fn render_files(
     manifest: &Manifest,
     inputs: &ProjectInputs,
 ) -> Result<Vec<RenderedFile>> {
-    manifest.refuse_sso()?;
+    manifest.refuse_native_only()?;
     let ns = manifest.namespace();
     let creds = &inputs.credentials;
     let mut files = Vec::new();
@@ -1058,6 +1092,45 @@ spec:
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn a_copy_of_generated_secrets_never_replaces_a_value() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = OasysPaths {
+            root: home.path().to_path_buf(),
+        };
+        let manifest = |environment: &str| {
+            Manifest::from_hcl(&format!(
+                r#"
+project "shop" {{
+  environment = "{environment}"
+  domain      = "shop.test"
+}}
+secret "app" {{ generate = ["KEY", "OTHER"] }}
+app "api" {{
+  image    = "example/api"
+  port     = 80
+  env_from = ["secret.app"]
+}}
+"#
+            ))
+            .unwrap()
+        };
+        let (source, target) = (manifest("dev"), manifest("feat"));
+        let write = |manifest: &Manifest, body: &str| {
+            let file = paths.generated_secret_file(&manifest.namespace(), "app");
+            write_secret_file(&file, body).unwrap();
+        };
+        let copy = || copy_generated_secrets(&paths, &source, &target).unwrap();
+        assert!(copy().is_empty(), "rien à copier");
+
+        write(&source, r#"{"values":{"KEY":"a","OTHER":"b"}}"#);
+        write(&target, r#"{"values":{"KEY":"own"}}"#);
+        assert_eq!(copy(), ["app.KEY"]);
+        let values = project_secrets(&paths, &target, Missing::Placeholder).unwrap();
+        assert_eq!(values[0].1["KEY"], "own");
+        assert_eq!(values[0].1["OTHER"], "b");
+    }
 
     #[test]
     fn a_failed_build_waits_for_a_change() {

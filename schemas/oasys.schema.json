@@ -110,6 +110,10 @@
             "extensions": {
               "type": "array",
               "items": { "type": "string" }
+            },
+            "clone_from": {
+              "type": "string",
+              "description": "Environment of the same project whose database is copied when this one is created (native engine)"
             }
           }
         },

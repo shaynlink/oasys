@@ -16,11 +16,13 @@ use crate::platform::PLATFORM_NAMESPACE;
 use crate::platform_shared::{POSTGRES_CLUSTER, POSTGRES_HOST, POSTGRES_PORT};
 use crate::provision::{Backend, BackendShell};
 use crate::services::{
-    PostgresBinding, random_secret, recorded_service_credentials, render_postgres_provisioning_sql,
+    PostgresBinding, recorded_service_credentials, render_postgres_provisioning_sql,
 };
 use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use time::OffsetDateTime;
@@ -57,15 +59,21 @@ exec docker-entrypoint.sh postgres \
   -c shared_buffers=64MB -c work_mem=4MB -c max_connections=120
 "#;
 
-/// Restores the dump read on stdin into `$1`, owned by `$2`. The project's role creates everything
+/// Fills `$1`, owned by `$2`, with a copy of the database `$3`, or with the dump read on stdin when
+/// `$3` is empty. The project's role creates everything
 /// but the extensions, which only the superuser may install, in a schema that may come from the
 /// dump. The dump goes through a file, on the data disk, because its contents are read twice.
 const RESTORE: &str = r#"set -eu
 database=$1
 owner=$2
+source=$3
 work=$(mktemp -d /var/lib/postgresql/data/oasys-restore.XXXXXX)
 trap 'rm -rf "$work"' EXIT
-cat > "$work/dump"
+if [ -n "$source" ]; then
+  pg_dump --username=postgres --format=custom --compress=lz4 --dbname="$source" --file="$work/dump"
+else
+  cat > "$work/dump"
+fi
 pg_restore --list "$work/dump" > "$work/all"
 entry='^[0-9]+; [0-9]+ [0-9]+'
 grep -E "$entry SCHEMA - " "$work/all" > "$work/schemas" || true
@@ -129,6 +137,13 @@ fn server(certificate: String, key: String, password: String) -> AppSpec {
     }
 }
 
+/// What a database is filled with.
+enum Contents<'a> {
+    Dump(File),
+    /// Another database of the server, which is only read, even while applications use it.
+    Database(&'a str),
+}
+
 impl Shell<'_> {
     /// Output of a SQL script, stopped at its first error. Its text never appears in messages: it
     /// may hold a password.
@@ -161,6 +176,11 @@ impl Shell<'_> {
         Ok(String::from_utf8_lossy(&stdout).into_owned())
     }
 
+    /// Whether the server answers and has no such database yet.
+    pub(super) fn misses(&self, database: &str) -> Result<bool> {
+        Ok(self.is_ready(Backend::Postgres)? && !self.exists(database)?)
+    }
+
     fn exists(&self, database: &str) -> Result<bool> {
         let rows = self.sql(&format!(
             "SELECT 1 FROM pg_database WHERE datname = '{database}';"
@@ -181,7 +201,7 @@ fn dump_command(database: &str) -> [String; 5] {
 }
 
 /// Writes a file in one step, readable by its owner only, and never over another one.
-fn save(path: &Path, write: impl FnOnce(std::fs::File) -> Result<()>) -> Result<()> {
+fn save(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Result<()> {
     let directory = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -320,15 +340,72 @@ impl<'a> Postgres<'a> {
     /// saved then replaced only once everything went well.
     pub fn restore(&self, namespace: &str, dump: &Path) -> Result<()> {
         let binding = self.binding(namespace)?;
-        let file =
-            std::fs::File::open(dump).with_context(|| format!("lecture de {}", dump.display()))?;
+        let file = File::open(dump).with_context(|| format!("lecture de {}", dump.display()))?;
         self.ready()?;
-        let suffix = random_secret(12).to_lowercase();
+        self.replace(namespace, &binding, Contents::Dump(file))?;
+        println!("{} restaurée depuis {}", binding.database, dump.display());
+        Ok(())
+    }
+
+    /// `oasys native postgres clone`: starts over from the current data of another environment.
+    pub fn clone(&self, source: &str, target: &str) -> Result<()> {
+        if source == target {
+            bail!("{source} ne peut pas être copié sur lui-même");
+        }
+        let binding = self.binding(target)?;
+        self.ready()?;
+        self.copy(source, target, &binding)
+    }
+
+    /// Creates the database of an environment as a copy, unless it is there already. It appears
+    /// complete or not at all: a failed copy is tried again by the next `apply`.
+    pub(super) fn create_from(
+        &self,
+        source: &str,
+        target: &str,
+        binding: &PostgresBinding,
+    ) -> Result<()> {
+        if self.shell.exists(&binding.database)? {
+            return Ok(());
+        }
+        println!("  copie de la base de {source}…");
+        self.copy(source, target, binding)
+    }
+
+    fn copy(&self, source: &str, target: &str, binding: &PostgresBinding) -> Result<()> {
+        let from = self.binding(source)?.database;
+        if !self.shell.exists(&from)? {
+            bail!("{source} n'a pas de base sur le moteur natif : `oasys apply` la crée");
+        }
+        self.replace(target, binding, Contents::Database(&from))?;
+        println!("{} copiée depuis {from}", binding.database);
+        Ok(())
+    }
+
+    /// One command at a time creates and deletes temporary databases: those left under their names
+    /// are then never in use.
+    fn lock(&self) -> Result<File> {
+        let lock = File::create(self.layout.daemons.dir("run").join("databases.lock"))?;
+        if lock.try_lock().is_err() {
+            println!("  une autre copie de base est en cours, attente…");
+            lock.lock().context("verrou des copies de bases")?;
+        }
+        Ok(lock)
+    }
+
+    fn replace(
+        &self,
+        namespace: &str,
+        binding: &PostgresBinding,
+        contents: Contents,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let suffix = suffix(&binding.database);
         let restored = PostgresBinding {
-            database: format!("oasys_restore_{suffix}"),
+            database: restored(&suffix),
             ..binding.clone()
         };
-        let result = self.restore_next_to(&binding, &restored, file, namespace, &suffix);
+        let result = self.fill_next_to(binding, &restored, contents, namespace, &suffix);
         if result.is_err() {
             // Whatever the step that failed, the project finds its database as it was.
             let undo = format!(
@@ -339,22 +416,27 @@ impl<'a> Postgres<'a> {
                 eprintln!("nettoyage de {} impossible : {error:#}", restored.database);
             }
         }
-        result?;
-        println!("{} restaurée depuis {}", binding.database, dump.display());
-        Ok(())
+        result
     }
 
-    fn restore_next_to(
+    fn fill_next_to(
         &self,
         current: &PostgresBinding,
         restored: &PostgresBinding,
-        dump: std::fs::File,
+        contents: Contents,
         namespace: &str,
         suffix: &str,
     ) -> Result<()> {
         self.shell
+            .sql(&discard(suffix))
+            .context("nettoyage d'une copie interrompue")?;
+        self.shell
             .sql(&render_postgres_provisioning_sql(restored))
-            .context("création de la base à restaurer")?;
+            .context("création de la nouvelle base")?;
+        let (source, dump) = match contents {
+            Contents::Dump(file) => ("", Some(tokio::fs::File::from_std(file))),
+            Contents::Database(source) => (source, None),
+        };
         let args = [
             "/bin/sh",
             "-c",
@@ -362,14 +444,23 @@ impl<'a> Postgres<'a> {
             "restore",
             &restored.database,
             &restored.username,
+            source,
         ]
         .map(String::from);
-        let dump = tokio::fs::File::from_std(dump);
-        let (code, stderr) =
-            self.shell
-                .exec(Backend::Postgres, &args, dump, &mut tokio::io::sink())?;
+        let mut output = tokio::io::sink();
+        let (code, stderr) = match dump {
+            Some(dump) => self
+                .shell
+                .exec(Backend::Postgres, &args, dump, &mut output)?,
+            None => self
+                .shell
+                .exec(Backend::Postgres, &args, tokio::io::empty(), &mut output)?,
+        };
         if code != 0 {
-            bail!("pg_restore a échoué (code {code}) : {}", stderr.trim());
+            bail!(
+                "copie des données échouée (code {code}) : {}",
+                stderr.trim()
+            );
         }
         let (name, next) = (&current.database, &restored.database);
         if !self.shell.exists(name)? {
@@ -382,9 +473,8 @@ impl<'a> Postgres<'a> {
             .context("fermeture des connexions")?;
         self.backup(namespace, None)
             .context("sauvegarde de la base à remplacer")?;
-        let replaced = format!("oasys_replaced_{suffix}");
         self.shell
-            .sql(&swap(current, next, &replaced))
+            .sql(&swap(current, next, &replaced(suffix)))
             .context("remplacement de la base")?;
         Ok(())
     }
@@ -405,9 +495,12 @@ impl<'a> Postgres<'a> {
             bail!("{} n'existe pas", binding.database);
         }
         self.backup(namespace, None)?;
+        let _lock = self.lock()?;
         self.shell.sql(&format!(
-            "DROP DATABASE {} WITH (FORCE);\nDROP ROLE IF EXISTS {};\n",
-            binding.database, binding.username
+            "{}DROP DATABASE {} WITH (FORCE);\nDROP ROLE IF EXISTS {};\n",
+            discard(&suffix(&binding.database)),
+            binding.database,
+            binding.username
         ))?;
         println!("{} supprimée", binding.database);
         Ok(())
@@ -453,6 +546,32 @@ COMMIT;
 DROP DATABASE {replaced} WITH (FORCE);
 "
     )
+}
+
+/// What tells the temporary databases of a database from those of others, always the same for the
+/// next command to find them.
+fn suffix(database: &str) -> String {
+    hex::encode(Sha256::digest(database.as_bytes()))[..12].to_owned()
+}
+
+/// Name of a database being filled.
+fn restored(suffix: &str) -> String {
+    format!("oasys_restore_{suffix}")
+}
+
+/// Deletes what a command killed halfway left: databases as large as the real one, which also keep
+/// their role from being deleted.
+fn discard(suffix: &str) -> String {
+    format!(
+        "DROP DATABASE IF EXISTS {} WITH (FORCE);\nDROP DATABASE IF EXISTS {} WITH (FORCE);\n",
+        restored(suffix),
+        replaced(suffix)
+    )
+}
+
+/// Name a database takes just before it is deleted.
+fn replaced(suffix: &str) -> String {
+    format!("oasys_replaced_{suffix}")
 }
 
 /// Sorts like the dates it stands for.
@@ -505,6 +624,15 @@ mod tests {
         let position = |text: &str| sql.find(text).unwrap();
         assert!(position("ALTER ROLE u_demo LOGIN") < position("COMMIT"));
         assert!(position("COMMIT") < position("DROP DATABASE oasys_replaced_x"));
+    }
+
+    #[test]
+    fn an_interrupted_copy_is_found_again() {
+        assert_eq!(suffix("db_demo"), suffix("db_demo"));
+        assert_ne!(suffix("db_demo"), suffix("db_other"));
+        let sql = discard(&suffix("db_demo"));
+        assert!(sql.contains(&restored(&suffix("db_demo"))));
+        assert!(sql.contains(&replaced(&suffix("db_demo"))));
     }
 
     #[test]

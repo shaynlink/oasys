@@ -119,6 +119,10 @@ is retried after 1 to 30 seconds.
 - **Names.** Every machine mounts the environment's `hosts` file, so `api`,
   `api.<namespace>` and `api.<namespace>.svc.cluster.local` resolve as they do on
   Kubernetes. A name leads to the machine itself, unless several may answer for it.
+- **Copies of a database.** `clone_from` names another environment of the project. `apply` fills
+  a database under a temporary name with `pg_dump` and `pg_restore`, inside the server's machine,
+  then renames it: the target exists complete or not at all, and the source is never locked. A
+  `CREATE DATABASE … TEMPLATE` would be faster but refuses a source with open connections.
 - **Replicas and updates.** [`rollout.rs`](src/engine/native/rollout.rs) compares the
   machines of an application with the wanted version, and says which ones to start and stop
   next: one that answers only stops if enough others do. An application with several replicas,

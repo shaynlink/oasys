@@ -538,6 +538,16 @@ impl Engine for NativeEngine<'_> {
             };
             let valkey_admin = valkey_admin.as_deref().unwrap_or(PENDING_VALUE);
             let shell = Shell::new(&self.layout)?;
+            if let (Some(source), Some(binding)) =
+                (manifest.cloned_namespace(), &credentials.postgres)
+                && shell.misses(&binding.database)?
+            {
+                plan.pending(
+                    Action::Create,
+                    format!("data/{}", manifest.namespace()),
+                    vec![format!("copie de la base de {source}")],
+                );
+            }
             plan_backends(&mut plan, &shell, credentials, valkey_admin)?;
         }
         Ok(plan)
@@ -594,6 +604,12 @@ impl Engine for NativeEngine<'_> {
             })?;
         }
         if let (Some(credentials), Some(secrets)) = (&credentials, &secrets) {
+            // Before the applications start, and create their tables in an empty database.
+            if let (Some(source), Some(binding)) =
+                (manifest.cloned_namespace(), &credentials.postgres)
+            {
+                Postgres::new(self)?.create_from(&source, &namespace, binding)?;
+            }
             let shell = Shell::new(&self.layout)?;
             for summary in provision_backends(&shell, credentials, &secrets.valkey_admin)? {
                 println!("~ {summary}");

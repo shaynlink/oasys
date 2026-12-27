@@ -276,7 +276,7 @@ shares nothing with the source one:
 | --- | --- | --- |
 | Namespace | `disblock-dev` | `disblock-dev-<hash>` |
 | Domain | `hooks.disblock.oasys` | `hooks.feat-v1-blog.disblock.oasys` |
-| PostgreSQL | its own role and database | another role, an **empty** database |
+| PostgreSQL | its own role and database | another role, an **empty** database, or a copy with `--clone-data` |
 | Valkey | keys `disblock:dev:*` | another user, keys `disblock:dev-<hash>:*` |
 | Generated secrets | retained | generated anew |
 | Build caches, synced sources | per pod, per namespace | per pod, per namespace |
@@ -308,8 +308,36 @@ generated `oasys.branch.yaml` does not replace the HCL source: keep it in
 `.gitignore`. Regenerate it with `--force` after editing the source; use `--name`
 for a detached `HEAD` or a directory outside Git.
 
-Nothing removes a branch environment automatically: delete its namespace, then
-its database and role, once the branch is finished.
+On the native engine, a branch can start from the project's data instead of an empty
+database:
+
+```bash
+oasys branch split --file oasys.hcl --clone-data --import-secrets
+```
+
+The generated manifest then holds `clone_from: dev`. The first `apply` copies the database
+of that environment before it starts the applications; the source keeps running and is only
+read, and what the branch writes or migrates stays in the copy. Later applies leave the
+database alone. To start over from the current data:
+
+```bash
+oasys native postgres clone shop-dev shop-dev-1a2b3c4d   # source, then the one replaced
+```
+
+Data is often encrypted with a generated secret. `--clone-data` with `--import-secrets`
+copies those too, unless the branch already has its own; without it, such data stays
+unreadable in the branch. Think about what the copy makes the branch do: with readable
+tokens, two environments may run the same bot or send the same e-mails. Keys kept in Valkey
+are never copied.
+
+Nothing removes a branch environment automatically. Once the branch is finished:
+
+```bash
+oasys native remove shop-dev-1a2b3c4d
+oasys native postgres drop shop-dev-1a2b3c4d     # keeps a last backup
+```
+
+On Kubernetes, delete its namespace, then its database and role.
 
 ### Shared backends
 
@@ -461,6 +489,7 @@ Databases are never deleted by `apply` or `native remove`.
 oasys native postgres list                      # databases and their size
 oasys native postgres backup shop-dev           # to ~/.oasys/backups/native/shop-dev/
 oasys native postgres restore shop-dev a.dump   # saves the current database, then replaces it
+oasys native postgres clone shop-dev shop-test  # replaces the second one with a copy of the first
 oasys native postgres forward shop-dev          # prints a URL for psql or a GUI on the Mac
 oasys native postgres drop shop-dev             # after `native remove`, with a last backup
 ```

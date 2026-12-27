@@ -286,6 +286,10 @@ pub struct PostgresServiceConfig {
     pub connection_limit: u32,
     #[serde(default)]
     pub extensions: Vec<String>,
+    /// Environment of the same project whose database is copied when this one is created. Never
+    /// that of another project: a manifest reaches its own data only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clone_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -725,19 +729,32 @@ impl Manifest {
         })
     }
 
-    /// Returns the deterministic Kubernetes namespace for this project environment.
-    /// Kubernetes would leave the protected routes open: refused rather than ignored.
-    pub fn refuse_sso(&self) -> Result<(), ConfigError> {
+    /// Kubernetes would leave the protected routes open and the database empty: refused rather than
+    /// ignored.
+    pub fn refuse_native_only(&self) -> Result<(), ConfigError> {
         if self.workloads.iter().any(|w| w.sso) || self.routers.iter().any(|r| r.sso) {
             return Err(ConfigError::InvalidHcl(
                 "sso = true demande le moteur natif (engine = \"native\")".into(),
             ));
         }
+        if self.cloned_namespace().is_some() {
+            return Err(ConfigError::InvalidHcl(
+                "postgres.clone_from demande le moteur natif (engine = \"native\")".into(),
+            ));
+        }
         Ok(())
     }
 
+    /// Returns the deterministic Kubernetes namespace for this project environment.
     pub fn namespace(&self) -> String {
         format!("{}-{}", self.project, self.environment)
+    }
+
+    /// Namespace of the environment whose database this one starts from.
+    pub fn cloned_namespace(&self) -> Option<String> {
+        let postgres = self.services.postgres.as_ref().filter(|p| p.enabled)?;
+        let environment = postgres.clone_from.as_ref()?;
+        Some(format!("{}-{environment}", self.project))
     }
 
     /// Returns the primary FQDN (`<host>.<tld>`).
@@ -829,6 +846,19 @@ impl Manifest {
 
         for extension in self.services.postgres.iter().flat_map(|p| &p.extensions) {
             validate_prefix("services.postgres.extensions", extension)?;
+        }
+        if let Some(source) = self
+            .services
+            .postgres
+            .as_ref()
+            .and_then(|postgres| postgres.clone_from.as_ref())
+        {
+            validate_identifier("services.postgres.clone_from", source, 20)?;
+            if *source == self.environment {
+                return Err(ConfigError::InvalidHcl(
+                    "postgres.clone_from désigne l'environnement lui-même".into(),
+                ));
+            }
         }
 
         if let Some(prefix) = self
@@ -965,7 +995,7 @@ impl Manifest {
         }
 
         if self.engine == Some(EngineKind::Kubernetes) {
-            self.refuse_sso()?;
+            self.refuse_native_only()?;
         }
 
         let mut public_hosts = self
@@ -1597,6 +1627,7 @@ workloads:
             enabled: true,
             connection_limit: 20,
             extensions: vec![extension.into()],
+            clone_from: None,
         };
         m.services.postgres = Some(postgres("uuid-ossp"));
         m.validate().unwrap();
@@ -1605,6 +1636,40 @@ workloads:
             m.validate(),
             Err(ConfigError::InvalidPrefix { .. })
         ));
+    }
+
+    #[test]
+    fn a_database_is_cloned_within_the_project_and_by_the_native_engine_only() {
+        let manifest = |source: &str, engine: &str| {
+            Manifest::from_hcl(&format!(
+                r#"
+project "shop" {{
+  environment = "feat"
+  domain      = "shop.test"
+  engine      = "{engine}"
+}}
+postgres "main" {{
+  enabled    = true
+  clone_from = "{source}"
+}}
+app "api" {{
+  image = "example/api"
+  port  = 80
+}}
+"#
+            ))
+        };
+        let native = manifest("dev", "native").unwrap();
+        native.validate().unwrap();
+        assert_eq!(native.cloned_namespace().as_deref(), Some("shop-dev"));
+        for (source, engine) in [
+            ("dev", "kubernetes"),
+            ("feat", "native"),
+            ("../x", "native"),
+        ] {
+            let refused = manifest(source, engine).unwrap().validate();
+            assert!(refused.is_err(), "{source} {engine}");
+        }
     }
 
     #[test]
