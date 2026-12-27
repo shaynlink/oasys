@@ -3,6 +3,7 @@
 
 use crate::config::EgressPolicy;
 use oasys_net::render_loopback_table;
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -34,21 +35,25 @@ pub struct Policy {
     pub egress: EgressPolicy,
     /// Shared services it uses.
     pub services: Vec<SocketAddrV4>,
-    /// Port it serves to other environments, and their machines.
-    pub clients: Option<(u16, Vec<Ipv4Addr>)>,
+    /// Ports it serves to other environments, and their machines.
+    pub clients: BTreeMap<u16, Vec<Ipv4Addr>>,
 }
 
 /// Complete nftables ruleset of a machine, applied atomically by `nft -f`. `gateway` is the Mac: it
 /// forwards ports, checks readiness and answers DNS.
 pub fn ruleset(policy: &Policy, gateway: Ipv4Addr) -> String {
     let peers = set(&policy.peers);
-    let clients = match &policy.clients {
-        Some((port, clients)) if !clients.is_empty() => format!(
-            "    ip saddr {{ {} }} tcp dport {port} accept\n",
-            set(clients)
-        ),
-        _ => String::new(),
-    };
+    let clients = policy
+        .clients
+        .iter()
+        .filter(|(_, clients)| !clients.is_empty())
+        .map(|(port, clients)| {
+            format!(
+                "    ip saddr {{ {} }} tcp dport {port} accept\n",
+                set(clients)
+            )
+        })
+        .collect::<String>();
     let out = match policy.egress {
         EgressPolicy::AllowAll => String::new(),
         EgressPolicy::DnsOnly | EgressPolicy::Deny => {
@@ -150,14 +155,14 @@ mod tests {
         assert!(ruleset(&client, GATEWAY).contains("ip daddr 10.245.0.9 tcp dport 5432 accept"));
         let mut server = Policy {
             peers: vec![DATABASE],
-            clients: Some((5432, vec![API])),
+            clients: BTreeMap::from([(5432, vec![API])]),
             ..Default::default()
         };
         assert!(
             ruleset(&server, GATEWAY).contains("ip saddr { 10.245.0.2 } tcp dport 5432 accept")
         );
         // An empty set would be a syntax error, and leave the machine without a firewall.
-        server.clients = Some((5432, Vec::new()));
+        server.clients.insert(5432, Vec::new());
         assert!(!ruleset(&server, GATEWAY).contains("dport 5432"));
     }
 }

@@ -116,6 +116,8 @@ fn application(image: &str, command: &[&str], memory_mib: u64, readiness: Readin
         data: None,
         files: BTreeMap::new(),
         job: false,
+        root: false,
+        targets: false,
     }
 }
 

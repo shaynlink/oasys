@@ -1,7 +1,8 @@
 //! One application is one micro-VM: its image, its disks and its only process.
 
+use super::metrics::TARGETS;
 use super::spec::{AppSpec, FILES};
-use super::store::{Layout, VMD, app_key, create_dir, remove};
+use super::store::{Layout, TARGETS_FILE, VMD, app_key, create_dir, remove};
 use crate::cri_infra::{
     VmdBuilder, daemon_pid, find_binary, pull_or_cached, socket_ready, start_daemon,
 };
@@ -497,6 +498,10 @@ impl Host {
         if !app.spec.files.is_empty() {
             mounts.push(mount(GUEST_FILES.into(), FILES, true));
         }
+        if app.spec.targets {
+            let source = format!("{GUEST_NETWORK}/{TARGETS_FILE}");
+            mounts.push(mount(source, TARGETS, true));
+        }
         for cache in &app.spec.caches {
             let source = format!("{GUEST_CACHE}/{}", cache.name);
             mounts.push(mount(source, &cache.mount_path, false));
@@ -509,7 +514,17 @@ impl Host {
             // Docker sets up its networks with it, and the image has none.
             mounts.push(mount(GUEST_NFT.into(), "/usr/local/sbin/nft", true));
         }
-        let user = image.config.user();
+        let user = if app.spec.root {
+            proto::User::default()
+        } else {
+            let user = image.config.user();
+            proto::User {
+                uid: user.uid,
+                gid: user.gid,
+                username: user.name,
+                ..Default::default()
+            }
+        };
         proto::ProcessSpec {
             vm_id: app.key(),
             process_id: APP.into(),
@@ -517,12 +532,7 @@ impl Host {
             args,
             env: image.config.environment(app.spec.variables()),
             cwd: image.config.working_dir.clone(),
-            user: Some(proto::User {
-                uid: user.uid,
-                gid: user.gid,
-                username: user.name,
-                ..Default::default()
-            }),
+            user: Some(user),
             rootfs_target: GUEST_ROOTFS.into(),
             mounts,
             log_path: self

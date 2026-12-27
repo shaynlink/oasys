@@ -167,7 +167,12 @@ is retried after 1 to 30 seconds.
   a job goes on while another supervisor replaces this one. A machine is only withdrawn once
   GitHub confirms that it has no job. After a crash, GitHub refuses a new listener for a few
   minutes, and the engine tries again until then.
-- **Missing.** Other shared services, metrics, replicas and
+- **Metrics.** The supervisor rewrites the list of applications to scrape in a file that the
+  shared Prometheus mounts and reads again by itself, so another project restarts nothing
+  ([`metrics.rs`](src/engine/native/metrics.rs)). The firewalls let it reach the declared ports,
+  and nothing else. The supervisor also sends it the consumption of the machines every 15
+  seconds, through oasys-vmd: the Mac opens no port for it.
+- **Missing.** Other shared services, dashboards, profiles, replicas and
   zero-downtime updates are refused by name, never ignored.
 
 ## 3. Network and environment isolation

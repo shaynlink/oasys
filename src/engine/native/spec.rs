@@ -1,5 +1,6 @@
 //! What an environment must run, compiled from its manifest: the only thing the supervisor reads.
 
+use super::metrics::MetricsSpec;
 use super::runners::{self, RunnerSpec};
 use super::{postgres, valkey};
 use crate::config::{
@@ -35,6 +36,9 @@ pub struct EnvironmentSpec {
     pub apps: BTreeMap<String, AppSpec>,
     #[serde(default)]
     pub runners: BTreeMap<String, RunnerSpec>,
+    /// By application. Kept out of `AppSpec`: scraping an application does not restart it.
+    #[serde(default)]
+    pub metrics: BTreeMap<String, MetricsSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +82,13 @@ pub struct AppSpec {
     /// others, which this field must not restart.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub job: bool,
+    /// Runs as root instead of the user of the image, which could not write to a new data disk.
+    /// Only for a shared service.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root: bool,
+    /// Gets the list of the applications to scrape. Only for the shared Prometheus.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub targets: bool,
 }
 
 /// Directory of the machine holding the files of its specification.
@@ -131,8 +142,8 @@ fn unsupported(manifest: &Manifest) -> Vec<String> {
         if app.replicas != 1 {
             found.push(format!("app {} : replicas = {}", app.name, app.replicas));
         }
-        if app.metrics.is_some() {
-            found.push(format!("app {} : metrics", app.name));
+        if app.metrics.as_ref().is_some_and(|metrics| metrics.profiles) {
+            found.push(format!("app {} : metrics.profiles", app.name));
         }
         if app
             .strategy
@@ -251,6 +262,16 @@ pub fn compile(
         .map(|(_, app, port)| (app.to_string(), port))
         .collect(),
         routes: routes(manifest),
+        metrics: manifest
+            .workloads
+            .iter()
+            .filter_map(|app| Some((app, app.metrics.as_ref()?)))
+            .map(|(app, metrics)| {
+                let spec = MetricsSpec::compile(app, metrics)
+                    .with_context(|| format!("app {}", app.name))?;
+                Ok((app.name.clone(), spec))
+            })
+            .collect::<Result<_>>()?,
         apps: manifest
             .workloads
             .iter()
@@ -315,6 +336,8 @@ fn compile_app(
         data: None,
         files: BTreeMap::new(),
         job: false,
+        root: false,
+        targets: false,
     })
 }
 
@@ -452,6 +475,22 @@ pub fn diff(current: Option<&EnvironmentSpec>, wanted: &EnvironmentSpec) -> Proj
     {
         plan.pending(Action::Delete, format!("route/{host}"), Vec::new());
     }
+    let no_metrics = BTreeMap::new();
+    let metrics = current.map_or(&no_metrics, |current| &current.metrics);
+    for (name, spec) in &wanted.metrics {
+        let resource = format!("metrics/{name}");
+        match metrics.get(name) {
+            None => plan.pending(Action::Create, resource, Vec::new()),
+            Some(before) if before == spec => plan.unchanged += 1,
+            Some(before) => plan.pending(Action::Update, resource, changed_fields(before, spec)),
+        }
+    }
+    for name in metrics
+        .keys()
+        .filter(|name| !wanted.metrics.contains_key(*name))
+    {
+        plan.pending(Action::Delete, format!("metrics/{name}"), Vec::new());
+    }
     plan
 }
 
@@ -511,7 +550,7 @@ app "web" {
   image = "example/web"
   port = 80
   replicas = 2
-  metrics {}
+  metrics { profiles = true }
 }
 "#,
         );
@@ -519,7 +558,11 @@ app "web" {
             panic!("manifeste accepté");
         };
         let error = error.to_string();
-        for part in ["service kafka", "app web : replicas = 2", "metrics"] {
+        for part in [
+            "service kafka",
+            "app web : replicas = 2",
+            "metrics.profiles",
+        ] {
             assert!(error.contains(part), "{part} absent de {error}");
         }
         assert!(!error.contains("nats"), "{error}");
@@ -635,6 +678,31 @@ router "hooks" {
                 .unwrap()
                 .action,
             Action::Delete
+        );
+    }
+
+    #[test]
+    fn metrics_do_not_restart_their_application() {
+        let app = |metrics: &str| {
+            compiled(&format!(
+                "app \"api\" {{\n image = \"x\"\n port = 8080\n {metrics}\n}}\n"
+            ))
+        };
+        let (before, after) = (app(""), app("metrics {}"));
+        assert_eq!(after.metrics["api"].port, 8080);
+        assert_eq!(after.metrics["api"].path, "/metrics");
+        assert!(before.apps == after.apps);
+        let plan = diff(Some(&before), &after);
+        assert_eq!(plan.changes.len(), 1);
+        assert_eq!(plan.changes[0].resource, "metrics/api");
+        assert_eq!(
+            diff(Some(&after), &before).changes[0].action,
+            Action::Delete
+        );
+        let elsewhere = app("metrics {\n port = 9100\n path = \"/stats\"\n}");
+        assert_eq!(
+            diff(Some(&after), &elsewhere).changes[0].details,
+            ["path", "port"]
         );
     }
 

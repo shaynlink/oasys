@@ -405,9 +405,8 @@ the VM-less Darwin runtime with trusted code: it shares the host network.
 
 `engine = "native"` runs each application of the manifest in a micro-VM managed
 by Oasys itself. It is experimental, and limited to applications, routes, tunnels,
-Linux runners, PostgreSQL and Valkey for now: a manifest that enables another shared service, or
-declares metrics or several replicas, is refused with the list of what is
-missing.
+metrics, Linux runners, PostgreSQL and Valkey for now: a manifest that enables another shared
+service, or declares several replicas, is refused with the list of what is missing.
 
 ```hcl
 project "shop" {
@@ -504,6 +503,27 @@ administer the repository; the keys of a GitHub App work too (`github_app_id`,
 downloaded for the first job, which waits for it. `oasys native logs shop-dev/my-mac` shows
 the last machine that failed. Only `linux-dind` exists here: the macOS, Windows, Darwin and
 `linux-kubernetes` modes still need the cluster.
+
+An application that serves Prometheus metrics says so with a `metrics` block, as on Kubernetes:
+
+```hcl
+app "api" {
+  image = "example/api"
+  port  = 8080
+  metrics {}                # /metrics on the port of the application, unless path or port says so
+}
+```
+
+The first one starts a Prometheus shared by all projects, in a VM of up to 512 MiB, which keeps
+15 days of figures, or 4 GB. It also receives the CPU time, memory and energy of every VM, jobs of
+runners included, under `oasys_vm_*` names. It is only open to the Mac:
+
+```bash
+oasys native metrics             # which applications answer, and links to the graphs
+```
+
+Series have a `namespace` and an `app` label. There is no Grafana on this engine, and
+`profiles = true` is refused.
 
 `oasys dev` shows what the applications write, on both engines. After a failed build it
 waits for a change, or 30 seconds, before trying again.

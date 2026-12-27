@@ -119,6 +119,8 @@ fn server(certificate: String, key: String, password: String) -> AppSpec {
         workspace: false,
         files: BTreeMap::new(),
         job: false,
+        root: false,
+        targets: false,
         caches: Vec::new(),
         data: Some(DATA.into()),
     }

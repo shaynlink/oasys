@@ -49,6 +49,7 @@ impl NativeEngine<'_> {
                 routes: BTreeMap::new(),
                 apps: BTreeMap::new(),
                 runners: BTreeMap::new(),
+                metrics: BTreeMap::new(),
             });
         let services = services()?;
         let names = services.keys().cloned().collect();

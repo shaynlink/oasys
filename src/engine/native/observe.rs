@@ -6,6 +6,7 @@ use crate::engine::{ApiState, ObserveRequest, Observers, PodHealth, PodState, Po
 use crate::watch_logs::LogFollower;
 use anyhow::{Context, Result};
 use oasys_vmd_client::VmdClient;
+use oasys_vmd_client::proto::VmStats;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
@@ -91,27 +92,56 @@ fn pod_state(app: &AppStatus) -> PodState {
     }
 }
 
-async fn usage(layout: &Layout, counters: &mut HashMap<String, Counters>) -> Result<Vec<PodUsage>> {
-    let vmd = VmdClient::connect(layout.vmd_socket()).await?;
-    let mut usage = Vec::new();
+/// What a machine has used so far.
+pub struct Machine {
+    /// `app_key` of its application.
+    pub key: String,
+    pub configured_memory: u64,
+    pub stats: VmStats,
+}
+
+impl Machine {
+    /// Memory it takes on the Mac, unknown right after it starts.
+    pub fn footprint(&self) -> Option<u64> {
+        let bytes = self.stats.host_footprint_bytes;
+        (bytes > 0).then_some(bytes)
+    }
+}
+
+pub async fn machines(vmd: &VmdClient) -> Result<Vec<Machine>> {
+    let mut machines = Vec::new();
     for vm in vmd.list_vms(HashMap::new()).await? {
         let Some(spec) = vm.spec else { continue };
         // Being created or deleted: nothing to measure.
         let Ok(stats) = vmd.vm_stats(&spec.id).await else {
             continue;
         };
+        machines.push(Machine {
+            key: spec.id,
+            configured_memory: spec.memory_mib << 20,
+            stats,
+        });
+    }
+    Ok(machines)
+}
+
+async fn usage(layout: &Layout, counters: &mut HashMap<String, Counters>) -> Result<Vec<PodUsage>> {
+    let vmd = VmdClient::connect(layout.vmd_socket()).await?;
+    let mut usage = Vec::new();
+    for machine in machines(&vmd).await? {
+        let stats = &machine.stats;
         let now = Counters {
             timestamp_ns: stats.timestamp_ns,
             cpu_ns: stats.cpu_ns,
             energy_mj: stats.energy_mj,
         };
-        let before = counters.insert(spec.id.clone(), now);
+        let before = counters.insert(machine.key.clone(), now);
         usage.push(PodUsage {
-            name: spec.id.replacen('.', "/", 1),
+            name: machine.key.replacen('.', "/", 1),
             cpu: before.and_then(|before| cores(before, now)),
             watts: before.and_then(|before| watts(before, now)),
-            memory: (stats.host_footprint_bytes > 0).then_some(stats.host_footprint_bytes),
-            configured_memory: spec.memory_mib << 20,
+            memory: machine.footprint(),
+            configured_memory: machine.configured_memory,
         });
     }
     Ok(usage)

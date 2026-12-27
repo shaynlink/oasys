@@ -120,6 +120,8 @@ impl RunnerSpec {
             data: None,
             files: BTreeMap::new(),
             job: true,
+            root: false,
+            targets: false,
         }
     }
 }

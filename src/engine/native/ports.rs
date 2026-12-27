@@ -158,35 +158,42 @@ async fn probe_http(
 ) -> Result<()> {
     let port = readiness.port.context("sonde sans port")?;
     let check = async {
-        let PortForwardStream { input, mut output } =
-            vmd.port_forward(machine, port.into()).await?;
         let request = format!(
             "GET {} HTTP/1.1\r\nHost: localhost:{port}\r\nUser-Agent: oasys\r\nConnection: close\r\n\r\n",
             readiness.path
         );
-        input
-            .send(PortForwardChunk {
-                kind: Some(Kind::Data(request.into_bytes())),
-            })
-            .await?;
-        let mut response = Vec::new();
-        while let Some(chunk) = output.message().await? {
-            if let Some(Kind::Data(data)) = chunk.kind {
-                response.extend(data);
-            }
-            if response.contains(&b'\n') || response.len() > MAX_STATUS_LINE {
-                break;
-            }
-        }
-        match http_status(&response) {
-            Some(200..=399) => Ok(()),
-            Some(status) => bail!("{} répond {status}", readiness.path),
-            None => bail!("le port {port} ne répond pas en HTTP"),
+        match http_status_of(vmd, machine, port, request).await? {
+            200..=399 => Ok(()),
+            status => bail!("{} répond {status}", readiness.path),
         }
     };
     tokio::time::timeout(Duration::from_secs(readiness.timeout_seconds.into()), check)
         .await
         .with_context(|| format!("pas de réponse en {} s", readiness.timeout_seconds))?
+}
+
+/// Sends a complete HTTP request to an application, and reads no further than the status.
+pub async fn http_status_of(
+    vmd: &VmdClient,
+    machine: &str,
+    port: u16,
+    request: String,
+) -> Result<u16> {
+    let PortForwardStream { input, mut output } = vmd.port_forward(machine, port.into()).await?;
+    for part in request.as_bytes().chunks(BUFFER) {
+        let kind = Some(Kind::Data(part.to_vec()));
+        input.send(PortForwardChunk { kind }).await?;
+    }
+    let mut response = Vec::new();
+    while let Some(chunk) = output.message().await? {
+        if let Some(Kind::Data(data)) = chunk.kind {
+            response.extend(data);
+        }
+        if response.contains(&b'\n') || response.len() > MAX_STATUS_LINE {
+            break;
+        }
+    }
+    http_status(&response).with_context(|| format!("le port {port} ne répond pas en HTTP"))
 }
 
 fn http_status(response: &[u8]) -> Option<u16> {

@@ -3,6 +3,7 @@
 //! to this process, which catches up by itself.
 
 use super::machine::{App, Host, ensure_vmd};
+use super::metrics::{self, report, target_list};
 use super::network::{Policy, hosts, ruleset};
 use super::ports::probe;
 use super::runners::{End, Order, Pool, Record, declared};
@@ -138,6 +139,17 @@ impl Supervisor {
         let listener = UnixListener::bind(&socket)
             .with_context(|| format!("ouverture de {}", socket.display()))?;
         tokio::spawn(publish(listener, self.board.clone()));
+        let (board, server) = (
+            self.board.clone(),
+            app_key(PLATFORM_NAMESPACE, metrics::APP),
+        );
+        tokio::spawn(report(self.layout.clone(), move || {
+            let status = board.lock();
+            status
+                .apps
+                .get(&server)
+                .is_some_and(|app| app.phase == Phase::Ready)
+        }));
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -299,6 +311,8 @@ impl Supervisor {
                 addresses.insert((namespace.clone(), name.clone()), address);
             }
         }
+        self.layout
+            .write_targets(&target_list(&targets(&environments, &addresses)))?;
         let mut wanted = BTreeMap::new();
         for (namespace, environment) in &environments {
             let public = environment
@@ -411,6 +425,17 @@ impl Supervisor {
 /// Addresses by namespace and application.
 type Addresses = BTreeMap<(String, String), Ipv4Addr>;
 
+fn targets<'a>(
+    environments: &'a BTreeMap<String, EnvironmentSpec>,
+    addresses: &Addresses,
+) -> Vec<metrics::Target<'a>> {
+    metrics::targets(environments, |namespace, app| {
+        addresses
+            .get(&(namespace.to_string(), app.to_string()))
+            .copied()
+    })
+}
+
 /// Applications an environment knows by name: its own, then the shared services it uses.
 fn visible<'a>(
     namespace: &'a str,
@@ -463,13 +488,24 @@ fn policy(
                 Some(SocketAddrV4::new(*addresses.get(&key)?, *port))
             })
             .collect(),
-        clients: None,
+        clients: BTreeMap::new(),
     };
     if namespace == PLATFORM_NAMESPACE {
         for (client, environment) in environments {
             if let Some(port) = environment.services.get(app) {
-                let (_, clients) = policy.clients.get_or_insert((*port, Vec::new()));
+                let clients = policy.clients.entry(*port).or_default();
                 clients.extend(of(client));
+            }
+        }
+    }
+    let server = (PLATFORM_NAMESPACE.to_string(), metrics::APP.to_string());
+    if let Some(server_address) = addresses.get(&server) {
+        for target in targets(environments, addresses) {
+            if (namespace, app) == (PLATFORM_NAMESPACE, metrics::APP) {
+                policy.services.push(target.address);
+            } else if (namespace, app) == (target.namespace, target.app) {
+                let clients = policy.clients.entry(target.address.port()).or_default();
+                clients.push(*server_address);
             }
         }
     }
@@ -673,6 +709,7 @@ mod tests {
                 .map(|name| (name.to_string(), app("x").spec))
                 .collect(),
             runners: BTreeMap::new(),
+            metrics: BTreeMap::new(),
         };
         let environments = BTreeMap::from([
             ("one".to_string(), environment(&[("db", 5432)], &["api"])),
@@ -688,7 +725,7 @@ mod tests {
         let policy = |namespace, app| policy(namespace, app, &environments, &addresses);
         assert_eq!(
             policy(PLATFORM_NAMESPACE, "db").clients,
-            Some((5432, vec![ip(2)]))
+            BTreeMap::from([(5432, vec![ip(2)])])
         );
         assert_eq!(
             policy("one", "api").services,
@@ -702,6 +739,47 @@ mod tests {
         };
         assert_eq!(names("one"), ["api", "db"]);
         assert_eq!(names("two"), ["api"]);
+    }
+
+    #[test]
+    fn prometheus_reaches_the_declared_port_and_nothing_else() {
+        let manifest = Manifest::from_hcl(
+            "project \"demo\" {\n environment = \"dev\"\n domain = \"demo.test\"\n}\n\
+             app \"api\" {\n image = \"x\"\n port = 80\n metrics { port = 9100 }\n}\n\
+             app \"web\" {\n image = \"x\"\n port = 80\n}\n",
+        )
+        .unwrap();
+        let demo = compile(&manifest, Vec::new(), Vec::new()).unwrap();
+        let platform = EnvironmentSpec {
+            apps: BTreeMap::from([(metrics::APP.to_string(), metrics::service())]),
+            metrics: BTreeMap::new(),
+            ..demo.clone()
+        };
+        let environments = BTreeMap::from([
+            ("demo-dev".to_string(), demo),
+            (PLATFORM_NAMESPACE.to_string(), platform),
+        ]);
+        let ip = |last| Ipv4Addr::new(10, 245, 0, last);
+        let addresses = BTreeMap::from([
+            (("demo-dev".to_string(), "api".to_string()), ip(2)),
+            (("demo-dev".to_string(), "web".to_string()), ip(3)),
+            (
+                (PLATFORM_NAMESPACE.to_string(), metrics::APP.to_string()),
+                ip(4),
+            ),
+        ]);
+        let policy = |namespace, app| policy(namespace, app, &environments, &addresses);
+        assert_eq!(
+            policy("demo-dev", "api").clients,
+            BTreeMap::from([(9100, vec![ip(4)])])
+        );
+        assert!(policy("demo-dev", "web").clients.is_empty());
+        let server = policy(PLATFORM_NAMESPACE, metrics::APP);
+        assert_eq!(server.services, [SocketAddrV4::new(ip(2), 9100)]);
+        assert!(server.clients.is_empty());
+        let list = target_list(&targets(&environments, &addresses));
+        assert!(list.contains("\"10.245.0.2:9100\"") && list.contains("demo-dev/api"));
+        assert!(!list.contains("web"));
     }
 
     #[tokio::test]

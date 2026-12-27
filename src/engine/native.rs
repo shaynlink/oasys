@@ -8,6 +8,7 @@ mod exec;
 mod github;
 mod logs;
 mod machine;
+mod metrics;
 mod network;
 mod observe;
 mod platform;
@@ -469,6 +470,9 @@ impl Engine for NativeEngine<'_> {
                 sso::PROXY,
             ]);
         }
+        if !wanted.metrics.is_empty() {
+            services.insert(metrics::APP);
+        }
         let platform = self.layout.environment(PLATFORM_NAMESPACE)?;
         let platform = platform.as_ref();
         for service in services {
@@ -506,6 +510,9 @@ impl Engine for NativeEngine<'_> {
             for (name, runner) in current.runners {
                 wanted.runners.entry(name).or_insert(runner);
             }
+            for (name, metrics) in current.metrics {
+                wanted.metrics.entry(name).or_insert(metrics);
+            }
         }
         let sso = sso::is_used(&wanted);
         let secrets = if sso || credentials.is_some() {
@@ -513,16 +520,21 @@ impl Engine for NativeEngine<'_> {
         } else {
             None
         };
-        if let Some(secrets) = &secrets {
+        if secrets.is_some() || !wanted.metrics.is_empty() {
             let uses = |service: &str| sso || wanted.services.contains_key(service);
             self.start_services(|| {
                 let mut services = BTreeMap::new();
-                if uses(postgres::APP) {
-                    let server = postgres::service(self.paths, &secrets.postgres_admin)?;
-                    services.insert(postgres::APP.to_string(), server);
+                if let Some(secrets) = &secrets {
+                    if uses(postgres::APP) {
+                        let server = postgres::service(self.paths, &secrets.postgres_admin)?;
+                        services.insert(postgres::APP.to_string(), server);
+                    }
+                    if uses(valkey::APP) {
+                        services.insert(valkey::APP.to_string(), valkey::service(secrets)?);
+                    }
                 }
-                if uses(valkey::APP) {
-                    services.insert(valkey::APP.to_string(), valkey::service(secrets)?);
+                if !wanted.metrics.is_empty() {
+                    services.insert(metrics::APP.to_string(), metrics::service());
                 }
                 Ok(services)
             })?;

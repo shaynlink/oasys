@@ -713,6 +713,11 @@ pub enum NativeCommand {
         #[arg(short, long)]
         follow: bool,
     },
+    /// Ouvre les métriques des applications et la consommation des VM sur 127.0.0.1
+    Metrics {
+        #[arg(long, default_value_t = 9090)]
+        port: u16,
+    },
     /// Arrête toutes les VM et les démons, sans oublier les environnements
     Down,
     /// Arrête un environnement et supprime ses caches, ses journaux et sa copie des sources
