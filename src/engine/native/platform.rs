@@ -50,6 +50,7 @@ impl NativeEngine<'_> {
                 apps: BTreeMap::new(),
                 runners: BTreeMap::new(),
                 metrics: BTreeMap::new(),
+                scales: BTreeMap::new(),
             });
         let services = services()?;
         let names = services.keys().cloned().collect();

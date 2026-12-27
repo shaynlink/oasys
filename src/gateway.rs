@@ -124,19 +124,21 @@ impl Publisher {
             }) => {
                 let routes = routes
                     .into_iter()
-                    .map(|(host, addr, route)| {
-                        let auth = if route.sso {
+                    .map(|(addr, route)| {
+                        let spec = route.spec;
+                        let auth = if spec.sso {
                             AuthMode::Sso(judge)
                         } else {
                             AuthMode::Open
                         };
-                        let route = Route {
+                        let target = Route {
                             addr,
                             auth,
-                            device_identity: route.device_identity,
-                            tls_upstream: route.tls,
+                            device_identity: spec.device_identity,
+                            tls_upstream: spec.tls,
+                            balanced: route.balanced,
                         };
-                        (host, route)
+                        (route.host, target)
                     })
                     .collect();
                 self.publish(|sources| sources.native = routes);
@@ -854,6 +856,7 @@ fn sync_ingress_routes(publisher: &Publisher, forwards: &ForwardMap) {
                     auth: route.auth,
                     device_identity: route.device_identity,
                     tls_upstream: route.tls_upstream,
+                    balanced: false,
                 },
             );
         }
@@ -951,6 +954,7 @@ mod tests {
                 auth: AuthMode::Open,
                 device_identity: false,
                 tls_upstream: false,
+                balanced: false,
             };
             let hosts = hosts.iter().map(|host| host.to_string());
             hosts.map(|host| (host, route.clone())).collect()

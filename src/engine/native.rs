@@ -14,6 +14,7 @@ mod observe;
 mod platform;
 mod ports;
 mod postgres;
+mod rollout;
 mod routes;
 mod runners;
 mod spec;
@@ -44,7 +45,9 @@ use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
 use oasys_cri_state::CriStore;
 use platform::Shell;
+use rollout::machine_name;
 use spec::{EnvironmentSpec, compile, diff};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::path::PathBuf;
@@ -60,6 +63,8 @@ const POLL: Duration = Duration::from_millis(300);
 const SETTLE: Duration = Duration::from_secs(2);
 /// The first start of a service downloads its image and creates its data.
 const READY_LIMIT: Duration = Duration::from_secs(600);
+/// How long an update waits for its first machines to be ready.
+const UPDATE_LIMIT: Duration = Duration::from_secs(120);
 /// Beyond, `oasys native down` gives up on a machine.
 const STOP_LIMIT: Duration = Duration::from_secs(45);
 /// How long `oasys apply` waits for GitHub to accept a runner.
@@ -142,13 +147,22 @@ impl<'a> NativeEngine<'a> {
         self.start_supervisor()?;
         let expected = names
             .iter()
-            .filter_map(|name| {
-                let app = environment.apps.get(name)?;
-                Some((app_key(namespace, name), app.fingerprint()))
+            .filter_map(|name| Some((name, environment.apps.get(name)?.fingerprint())))
+            .flat_map(|(name, fingerprint)| {
+                let scale = environment.scale(name);
+                scale.slots().map(move |slot| {
+                    let machine = app_key(namespace, &machine_name(name, slot));
+                    (
+                        machine,
+                        (fingerprint.clone(), scale.replicas().contains(&slot)),
+                    )
+                })
             })
             .collect::<BTreeMap<_, _>>();
+        let replicas = expected.values().filter(|(_, replica)| *replica).count();
         let mut shown = BTreeMap::new();
         let mut settled: Option<Instant> = None;
+        let mut blocked: Option<Instant> = None;
         let started = Instant::now();
         loop {
             let status = self.layout.status()?.with_context(|| {
@@ -161,7 +175,9 @@ impl<'a> NativeEngine<'a> {
                 bail!("{problem} (journal : {})", self.log(SUPERVISOR));
             }
             let mut running = 0;
-            for (key, fingerprint) in &expected {
+            let mut starting = false;
+            let mut waiting = None;
+            for (key, (fingerprint, replica)) in &expected {
                 let Some(app) = status
                     .apps
                     .get(key)
@@ -177,17 +193,38 @@ impl<'a> NativeEngine<'a> {
                         self.layout.app_log(namespace, &app.app).display()
                     );
                 }
-                running += usize::from(match until {
-                    Until::Running => app.phase != Phase::Starting,
-                    Until::Ready => app.phase == Phase::Ready,
-                });
+                running += usize::from(
+                    *replica
+                        && match until {
+                            Until::Running => matches!(app.phase, Phase::Running | Phase::Ready),
+                            Until::Ready => app.phase == Phase::Ready,
+                        },
+                );
+                starting |= app.phase == Phase::Starting;
+                if app.phase == Phase::Running {
+                    waiting = Some(&app.app);
+                }
                 let line = describe(app);
                 if shown.get(key) != Some(&line) {
                     println!("  {} : {line}", app.app);
                     shown.insert(key, line);
                 }
             }
-            if running < expected.len() {
+            if let Some(app) = waiting
+                && running < replicas
+                && !starting
+            {
+                if blocked.get_or_insert_with(Instant::now).elapsed() > UPDATE_LIMIT {
+                    bail!(
+                        "{app} n'est pas prête après {} s : la mise à jour attend, et les machines \
+                         restantes gardent l'ancienne version (oasys native status)",
+                        UPDATE_LIMIT.as_secs()
+                    );
+                }
+            } else {
+                blocked = None;
+            }
+            if running < replicas {
                 settled = None;
             } else if expected.is_empty()
                 || until == Until::Ready
@@ -428,6 +465,7 @@ fn describe(app: &AppStatus) -> String {
         Phase::Running => "en marche",
         Phase::Ready => "prête",
         Phase::Failing => "en échec",
+        Phase::Stopping => "arrêt",
     };
     if app.detail.is_empty() {
         phase.into()
@@ -502,7 +540,12 @@ impl Engine for NativeEngine<'_> {
         let names = wanted.apps.keys().cloned().collect();
         if !prune && let Some(current) = current {
             for (name, app) in current.apps {
-                wanted.apps.entry(name).or_insert(app);
+                if let Entry::Vacant(entry) = wanted.apps.entry(name) {
+                    if let Some(scale) = current.scales.get(entry.key()) {
+                        wanted.scales.insert(entry.key().clone(), *scale);
+                    }
+                    entry.insert(app);
+                }
             }
             for (host, route) in current.routes {
                 wanted.routes.entry(host).or_insert(route);

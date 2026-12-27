@@ -114,7 +114,18 @@ is retried after 1 to 30 seconds.
   to 10.254.0.0/16, and gives the applications new addresses.
 - **Names.** Every machine mounts the environment's `hosts` file, so `api`,
   `api.<namespace>` and `api.<namespace>.svc.cluster.local` resolve as they do on
-  Kubernetes. There is no service address: a name leads to the machine itself.
+  Kubernetes. A name leads to the machine itself, unless several may answer for it.
+- **Replicas and updates.** [`rollout.rs`](src/engine/native/rollout.rs) compares the
+  machines of an application with the wanted version, and says which ones to start and stop
+  next: one that answers only stops if enough others do. An application with several replicas,
+  or a `strategy`, gets an address of its own. The nftables ruleset of each client spreads
+  the connections to it over the machines that are ready, so nothing stands in between; the
+  relays of the gateway and of `network.local` take each ready machine in turn, and the
+  gateway keeps no connection to such an application from one request to the next. A machine
+  that goes away gets no new connection for two seconds, then the usual stop signal. A ready
+  machine is set aside after three failed checks in a row, or at once if it stops. If another
+  supervisor takes over in the middle of an update, the machines still on the previous
+  version are replaced together: the application may stop answering for a few seconds.
 - **Firewall.** The nftables ruleset is applied before the application starts.
   Only the Mac and the machines of the same environment get in; a shared service also
   opens its port to the environments that enable it. Egress is enforced
@@ -172,8 +183,8 @@ is retried after 1 to 30 seconds.
   ([`metrics.rs`](src/engine/native/metrics.rs)). The firewalls let it reach the declared ports,
   and nothing else. The supervisor also sends it the consumption of the machines every 15
   seconds, through oasys-vmd: the Mac opens no port for it.
-- **Missing.** Other shared services, dashboards, profiles, replicas and
-  zero-downtime updates are refused by name, never ignored.
+- **Missing.** Other shared services, dashboards and profiles are refused by name, never
+  ignored.
 
 ## 3. Network and environment isolation
 

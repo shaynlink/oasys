@@ -6,6 +6,7 @@ use super::machine::{App, Host, ensure_vmd};
 use super::metrics::{self, report, target_list};
 use super::network::{Policy, hosts, ruleset};
 use super::ports::probe;
+use super::rollout::{Slot, application, machine_name};
 use super::runners::{End, Order, Pool, Record, declared};
 use super::spec::{EnvironmentSpec, Readiness};
 use super::store::{AppStatus, Layout, Phase, Status, app_key, current_build};
@@ -29,6 +30,8 @@ const TICK: Duration = Duration::from_millis(500);
 const RETRY: Duration = Duration::from_secs(3);
 /// Seconds between two readiness commands.
 const COMMAND_PERIOD: u64 = 2;
+/// A ready application may miss some checks, on a busy Mac for instance, before it counts as down.
+const MISSED_CHECKS: u32 = 3;
 const LOG_CHECK: Duration = Duration::from_secs(30);
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -36,6 +39,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const STABLE: Duration = Duration::from_secs(60);
 /// A job whose machine does not start is given up: GitHub gives it to another one.
 const JOB_ATTEMPTS: u32 = 3;
+/// Time for everything that sends connections to a replica to choose another one, before it stops.
+const DRAIN: Duration = Duration::from_secs(2);
 /// `oasys native down` waits a little longer than that.
 const LEAVE_LIMIT: Duration = Duration::from_secs(7);
 
@@ -43,6 +48,13 @@ const LEAVE_LIMIT: Duration = Duration::from_secs(7);
 struct Board(Arc<Mutex<Status>>);
 
 impl Board {
+    fn is_ready(&self, app: &App) -> bool {
+        self.lock()
+            .apps
+            .get(&app.key())
+            .is_some_and(|status| status.phase == Phase::Ready)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Status> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -76,11 +88,19 @@ struct Supervised {
     name: String,
     fingerprint: String,
     address: Ipv4Addr,
-    stop: watch::Sender<bool>,
+    /// Once it has to stop, how long it goes on first.
+    stop: watch::Sender<Option<Duration>>,
     ruleset: watch::Sender<String>,
     /// Key of the runner it takes a job for.
     runner: Option<String>,
     task: JoinHandle<End>,
+}
+
+/// A machine that should run.
+struct Wanted {
+    app: App,
+    rules: String,
+    runner: Option<String>,
 }
 
 struct SupervisedPool {
@@ -304,15 +324,25 @@ impl Supervisor {
         if !self.swept {
             self.end_lost_jobs(&host).await?;
         }
+        self.collect(&host, &environments).await?;
         let mut addresses = BTreeMap::new();
         for (namespace, environment) in &environments {
-            for name in environment.apps.keys() {
-                let address = host.address(&app_key(namespace, name))?;
-                addresses.insert((namespace.clone(), name.clone()), address);
+            for app in environment.apps.keys() {
+                for slot in environment.scale(app).slots() {
+                    let machine = machine_name(app, slot);
+                    let address = host.address(&app_key(namespace, &machine))?;
+                    addresses.insert((namespace.clone(), machine), address);
+                }
             }
+        }
+        // Replicas that are no longer wanted, until they stop.
+        for app in self.apps.values().filter(|app| app.runner.is_none()) {
+            let key = (app.namespace.clone(), app.name.clone());
+            addresses.entry(key).or_insert(app.address);
         }
         self.layout
             .write_targets(&target_list(&targets(&environments, &addresses)))?;
+        let mut stops = BTreeSet::new();
         let mut wanted = BTreeMap::new();
         for (namespace, environment) in &environments {
             let public = environment
@@ -323,25 +353,55 @@ impl Supervisor {
                     let address = addresses.get(&(namespace.clone(), route.app.clone()))?;
                     Some((host.as_str(), *address))
                 });
-            let hosts = hosts(visible(namespace, environment, &addresses), public);
+            let mut shared = BTreeMap::new();
+            let mut balanced = BTreeMap::new();
+            for app in environment.scales.keys() {
+                let address = host.shared_address(namespace, app)?;
+                shared.insert(app.as_str(), address);
+                let machines = self.endpoints(namespace, app, environment, &addresses);
+                balanced.insert(address, machines);
+            }
+            let hosts = hosts(visible(namespace, environment, &addresses, &shared), public);
             self.layout.write_hosts(namespace, &hosts)?;
             for (name, spec) in &environment.apps {
-                let app = App {
-                    namespace: namespace.clone(),
-                    name: name.clone(),
-                    fingerprint: spec.fingerprint(),
-                    address: addresses[&(namespace.clone(), name.clone())],
-                    spec: spec.clone(),
-                };
-                let policy = policy(namespace, name, &environments, &addresses);
-                let rules = ruleset(&policy, host.gateway());
-                wanted.insert(app.key(), (app, rules, None));
+                let fingerprint = spec.fingerprint();
+                let slots = self.slots(namespace, name, &fingerprint, &addresses);
+                let step = environment.scale(name).step(&slots);
+                let machine = |slot| machine_name(name, slot);
+                stops.extend(
+                    step.stop
+                        .iter()
+                        .map(|slot| app_key(namespace, &machine(*slot))),
+                );
+                for slot in slots.keys().chain(&step.start) {
+                    let machine = machine(*slot);
+                    let mut policy = policy(namespace, &machine, &environments, &addresses);
+                    policy.balanced.clone_from(&balanced);
+                    let app = App {
+                        namespace: namespace.clone(),
+                        fingerprint: fingerprint.clone(),
+                        address: addresses[&(namespace.clone(), machine.clone())],
+                        name: machine,
+                        spec: spec.clone(),
+                    };
+                    let machine = Wanted {
+                        rules: ruleset(&policy, host.gateway()),
+                        runner: None,
+                        app,
+                    };
+                    wanted.insert(machine.app.key(), machine);
+                }
             }
         }
         for (job, runner) in self.jobs(&host)? {
             self.layout.ensure_hosts(&job.namespace)?;
             let rules = ruleset(&job_policy(job.address), host.gateway());
-            wanted.insert(job.key(), (job, rules, Some(runner)));
+            let machine = Wanted {
+                app: job,
+                rules,
+                runner: Some(runner),
+            };
+            wanted.insert(machine.app.key(), machine);
         }
         if !self.swept {
             remove_orphans(&host, &wanted).await?;
@@ -350,53 +410,31 @@ impl Supervisor {
 
         for (key, app) in &self.apps {
             match wanted.get(key) {
-                Some((next, ruleset, _))
-                    if next.fingerprint == app.fingerprint && next.address == app.address =>
-                {
+                Some(next) if !stops.contains(key) => {
                     app.ruleset.send_if_modified(|current| {
-                        let changed = current != ruleset;
+                        let changed = *current != next.rules;
                         if changed {
-                            current.clone_from(ruleset);
+                            current.clone_from(&next.rules);
                         }
                         changed
                     });
                 }
                 _ => {
-                    app.stop.send_replace(true);
+                    let (name, _) = application(&app.name);
+                    let shared = environments
+                        .get(&app.namespace)
+                        .is_some_and(|environment| environment.scales.contains_key(name));
+                    let drain = if shared { DRAIN } else { Duration::ZERO };
+                    app.stop.send_replace(Some(drain));
                 }
             }
         }
-        let over = self
-            .apps
-            .iter()
-            .filter(|(_, app)| app.task.is_finished())
-            .map(|(key, _)| key.clone())
-            .collect::<Vec<_>>();
-        let mut ended = BTreeSet::new();
-        for key in over {
-            let Some(app) = self.apps.remove(&key) else {
-                continue;
-            };
-            if let Some(runner) = &app.runner {
-                let end = app.task.await.unwrap_or(End::Done);
-                if let Some(pool) = self.pools.get(runner) {
-                    if matches!(end, End::Failed(_)) {
-                        host.keep_log(&app.namespace, &app.name, &pool.pool.name)?;
-                    }
-                    pool.pool.end(&app.name, end)?;
-                }
-                ended.insert(key.clone());
-            } else if wanted.contains_key(&key) {
+        for (key, machine) in wanted {
+            if self.apps.contains_key(&key) {
                 continue;
             }
-            self.board.lock().apps.remove(&key);
-            host.forget(&app.namespace, &app.name)?;
-        }
-        for (key, (app, rules, runner)) in wanted {
-            if self.apps.contains_key(&key) || ended.contains(&key) {
-                continue;
-            }
-            let (stop, stopped) = watch::channel(false);
+            let Wanted { app, rules, runner } = machine;
+            let (stop, stopped) = watch::channel(None);
             let (ruleset, rules) = watch::channel(rules);
             self.apps.insert(
                 key,
@@ -420,9 +458,106 @@ impl Supervisor {
         }
         Ok(())
     }
+
+    /// Takes away the machines that have stopped. Those of a replica come back, with a new version
+    /// for instance: they keep their address, their caches and their log.
+    async fn collect(
+        &mut self,
+        host: &Host,
+        environments: &BTreeMap<String, EnvironmentSpec>,
+    ) -> Result<()> {
+        let over = self
+            .apps
+            .iter()
+            .filter(|(_, app)| app.task.is_finished())
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in over {
+            let Some(app) = self.apps.remove(&key) else {
+                continue;
+            };
+            if let Some(runner) = &app.runner {
+                let end = app.task.await.unwrap_or(End::Done);
+                if let Some(pool) = self.pools.get(runner) {
+                    if matches!(end, End::Failed(_)) {
+                        host.keep_log(&app.namespace, &app.name, &pool.pool.name)?;
+                    }
+                    pool.pool.end(&app.name, end)?;
+                }
+            } else if is_replica(environments, &app.namespace, &app.name) {
+                continue;
+            }
+            self.board.lock().apps.remove(&key);
+            host.forget(&app.namespace, &app.name)?;
+        }
+        Ok(())
+    }
+
+    /// Machines of an application, compared with its wanted version.
+    fn slots(
+        &self,
+        namespace: &str,
+        name: &str,
+        fingerprint: &str,
+        addresses: &Addresses,
+    ) -> BTreeMap<u32, Slot> {
+        let board = self.board.lock();
+        self.apps
+            .iter()
+            .filter(|(_, app)| app.runner.is_none() && app.namespace == namespace)
+            .filter_map(|(key, app)| {
+                let (application, slot) = application(&app.name);
+                let address = addresses.get(&(namespace.to_string(), app.name.clone()));
+                let stopping = app.stop.borrow().is_some();
+                let status = board.apps.get(key);
+                let state = Slot {
+                    current: app.fingerprint == fingerprint && address == Some(&app.address),
+                    ready: !stopping && status.is_some_and(|status| status.phase == Phase::Ready),
+                    stopping,
+                };
+                (application == name).then_some((slot, state))
+            })
+            .collect()
+    }
+
+    /// Machines that get the connections of an application: those that are ready or, failing that,
+    /// all its replicas. A supervisor that has just started does not know yet who is ready.
+    fn endpoints(
+        &self,
+        namespace: &str,
+        app: &str,
+        environment: &EnvironmentSpec,
+        addresses: &Addresses,
+    ) -> Vec<Ipv4Addr> {
+        let address = |slot| addresses[&(namespace.to_string(), machine_name(app, slot))];
+        let ready = self
+            .slots(namespace, app, "", addresses)
+            .into_iter()
+            .filter(|(_, slot)| slot.ready)
+            .map(|(slot, _)| address(slot))
+            .collect::<Vec<_>>();
+        if ready.is_empty() {
+            environment.scale(app).replicas().map(address).collect()
+        } else {
+            ready
+        }
+    }
 }
 
-/// Addresses by namespace and application.
+/// Whether the machine is one of the replicas of an application, rather than an addition for the
+/// time of an update.
+fn is_replica(
+    environments: &BTreeMap<String, EnvironmentSpec>,
+    namespace: &str,
+    machine: &str,
+) -> bool {
+    let (app, slot) = application(machine);
+    environments.get(namespace).is_some_and(|environment| {
+        environment.apps.contains_key(app) && environment.scale(app).replicas().contains(&slot)
+    })
+}
+
+/// Addresses by namespace and machine.
 type Addresses = BTreeMap<(String, String), Ipv4Addr>;
 
 fn targets<'a>(
@@ -436,20 +571,25 @@ fn targets<'a>(
     })
 }
 
-/// Applications an environment knows by name: its own, then the shared services it uses.
+/// Applications an environment knows by name: its own, then the shared services it uses. `shared`
+/// has the address of those that several machines run.
 fn visible<'a>(
     namespace: &'a str,
     environment: &'a EnvironmentSpec,
     addresses: &'a Addresses,
+    shared: &'a BTreeMap<&'a str, Ipv4Addr>,
 ) -> impl Iterator<Item = (&'a str, &'a str, Ipv4Addr)> {
     let own = environment.apps.keys().map(move |app| (namespace, app));
     let services = environment
         .services
         .keys()
         .map(|service| (PLATFORM_NAMESPACE, service));
-    own.chain(services).filter_map(|(namespace, app)| {
-        let address = addresses.get(&(namespace.to_string(), app.clone()))?;
-        Some((namespace, app.as_str(), *address))
+    own.chain(services).filter_map(move |(owner, app)| {
+        let address = shared
+            .get(app.as_str())
+            .filter(|_| owner == namespace)
+            .or_else(|| addresses.get(&(owner.to_string(), app.clone())))?;
+        Some((owner, app.as_str(), *address))
     })
 }
 
@@ -465,7 +605,7 @@ fn job_policy(address: Ipv4Addr) -> Policy {
 
 fn policy(
     namespace: &str,
-    app: &str,
+    machine: &str,
     environments: &BTreeMap<String, EnvironmentSpec>,
     addresses: &Addresses,
 ) -> Policy {
@@ -489,10 +629,11 @@ fn policy(
             })
             .collect(),
         clients: BTreeMap::new(),
+        balanced: BTreeMap::new(),
     };
     if namespace == PLATFORM_NAMESPACE {
         for (client, environment) in environments {
-            if let Some(port) = environment.services.get(app) {
+            if let Some(port) = environment.services.get(machine) {
                 let clients = policy.clients.entry(*port).or_default();
                 clients.extend(of(client));
             }
@@ -501,9 +642,9 @@ fn policy(
     let server = (PLATFORM_NAMESPACE.to_string(), metrics::APP.to_string());
     if let Some(server_address) = addresses.get(&server) {
         for target in targets(environments, addresses) {
-            if (namespace, app) == (PLATFORM_NAMESPACE, metrics::APP) {
+            if (namespace, machine) == (PLATFORM_NAMESPACE, metrics::APP) {
                 policy.services.push(target.address);
-            } else if (namespace, app) == (target.namespace, target.app) {
+            } else if (namespace, machine) == (target.namespace, target.machine.as_str()) {
                 let clients = policy.clients.entry(target.address.port()).or_default();
                 clients.push(*server_address);
             }
@@ -548,8 +689,8 @@ async fn publish(listener: UnixListener, board: Board) {
 }
 
 /// Ends when asked to stop, never when the supervisor goes away.
-async fn requested(stop: &mut watch::Receiver<bool>) {
-    if stop.wait_for(|stop| *stop).await.is_err() {
+async fn requested(stop: &mut watch::Receiver<Option<Duration>>) {
+    if stop.wait_for(Option::is_some).await.is_err() {
         std::future::pending::<()>().await;
     }
 }
@@ -558,7 +699,7 @@ async fn supervise(
     host: Arc<Host>,
     app: App,
     board: Board,
-    mut stop: watch::Receiver<bool>,
+    mut stop: watch::Receiver<Option<Duration>>,
     ruleset: watch::Receiver<String>,
 ) -> End {
     let mut backoff = MIN_BACKOFF;
@@ -592,6 +733,11 @@ async fn supervise(
         }
         backoff = (backoff * 2).min(MAX_BACKOFF);
     };
+    let drain = (*stop.borrow()).unwrap_or_default();
+    if !drain.is_zero() && host.is_running(&app).await.unwrap_or(false) {
+        board.set(&app, Phase::Stopping, "");
+        tokio::time::sleep(drain).await;
+    }
     host.stop_surely(&app.key()).await;
     result
 }
@@ -625,6 +771,7 @@ async fn run(
         Some(_) => board.set(app, Phase::Running, "pas encore prête"),
         None => board.set(app, Phase::Ready, ""),
     }
+    let mut missed = 0;
     let mut log_checks = tokio::time::interval(LOG_CHECK);
     let end = host.wait(app);
     tokio::pin!(end);
@@ -638,8 +785,16 @@ async fn run(
             _ = probes.tick(), if readiness.is_some() => {
                 if let Some(readiness) = readiness {
                     match probe(&host.vmd, &app.key(), readiness).await {
-                        Ok(()) => board.set(app, Phase::Ready, ""),
-                        Err(error) => board.set(app, Phase::Running, format!("{error:#}")),
+                        Ok(()) => {
+                            missed = 0;
+                            board.set(app, Phase::Ready, "");
+                        }
+                        Err(error) => {
+                            missed += 1;
+                            if missed >= MISSED_CHECKS || !board.is_ready(app) {
+                                board.set(app, Phase::Running, format!("{error:#}"));
+                            }
+                        }
                     }
                 }
             }
@@ -710,6 +865,7 @@ mod tests {
                 .collect(),
             runners: BTreeMap::new(),
             metrics: BTreeMap::new(),
+            scales: BTreeMap::new(),
         };
         let environments = BTreeMap::from([
             ("one".to_string(), environment(&[("db", 5432)], &["api"])),
@@ -732,8 +888,11 @@ mod tests {
             [SocketAddrV4::new(ip(4), 5432)]
         );
         assert!(policy("two", "api").services.is_empty());
+        let shared = BTreeMap::from([("api", ip(9))]);
+        let own = visible("one", &environments["one"], &addresses, &shared).next();
+        assert_eq!(own, Some(("one", "api", ip(9))));
         let names = |namespace: &'static str| {
-            visible(namespace, &environments[namespace], &addresses)
+            visible(namespace, &environments[namespace], &addresses, &shared)
                 .map(|(_, app, _)| app.to_string())
                 .collect::<Vec<_>>()
         };
@@ -753,6 +912,7 @@ mod tests {
         let platform = EnvironmentSpec {
             apps: BTreeMap::from([(metrics::APP.to_string(), metrics::service())]),
             metrics: BTreeMap::new(),
+            scales: BTreeMap::new(),
             ..demo.clone()
         };
         let environments = BTreeMap::from([
@@ -784,12 +944,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_vanished_supervisor_does_not_stop_applications() {
-        let (sender, mut stop) = watch::channel(false);
+        let (sender, mut stop) = watch::channel(None);
         drop(sender);
         let waited = tokio::time::timeout(Duration::from_millis(50), requested(&mut stop)).await;
         assert!(waited.is_err());
-        let (sender, mut stop) = watch::channel(false);
-        sender.send_replace(true);
+        let (sender, mut stop) = watch::channel(None);
+        sender.send_replace(Some(Duration::ZERO));
         requested(&mut stop).await;
     }
 }

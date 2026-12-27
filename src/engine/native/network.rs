@@ -37,6 +37,33 @@ pub struct Policy {
     pub services: Vec<SocketAddrV4>,
     /// Ports it serves to other environments, and their machines.
     pub clients: BTreeMap<u16, Vec<Ipv4Addr>>,
+    /// Addresses standing for several machines, each connection going to one of them at random.
+    /// None is ever without a machine.
+    pub balanced: BTreeMap<Ipv4Addr, Vec<Ipv4Addr>>,
+}
+
+/// Table that spreads connections, on the side of the client: nothing stands between machines.
+fn balancing(balanced: &BTreeMap<Ipv4Addr, Vec<Ipv4Addr>>) -> String {
+    if balanced.is_empty() {
+        return String::new();
+    }
+    let rules = balanced
+        .iter()
+        .map(|(address, machines)| {
+            let map = (0..)
+                .zip(machines)
+                .map(|(index, machine): (u32, _)| format!("{index} : {machine}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "    ip daddr {address} dnat to numgen random mod {} map {{ {map} }}\n",
+                machines.len()
+            )
+        })
+        .collect::<String>();
+    format!(
+        "table ip oasys-balance {{\n  chain output {{\n    type nat hook output priority -100; policy accept;\n{rules}  }}\n}}\n\n"
+    )
 }
 
 /// Complete nftables ruleset of a machine, applied atomically by `nft -f`. `gateway` is the Mac: it
@@ -82,7 +109,8 @@ pub fn ruleset(policy: &Policy, gateway: Ipv4Addr) -> String {
         }
     };
     format!(
-        "flush ruleset\n\ntable inet oasys-native {{\n  chain input {{\n    type filter hook input priority 0; policy drop;\n    ct state established,related accept\n    iifname \"lo\" accept\n    ip saddr {{ {gateway}, {peers} }} accept\n{clients}  }}\n  chain output {{\n    type filter hook output priority 0; policy accept;\n{out}  }}\n}}\n\n{}",
+        "flush ruleset\n\ntable inet oasys-native {{\n  chain input {{\n    type filter hook input priority 0; policy drop;\n    ct state established,related accept\n    iifname \"lo\" accept\n    ip saddr {{ {gateway}, {peers} }} accept\n{clients}  }}\n  chain output {{\n    type filter hook output priority 0; policy accept;\n{out}  }}\n}}\n\n{}{}",
+        balancing(&policy.balanced),
         render_loopback_table(gateway)
     )
 }
@@ -142,6 +170,19 @@ mod tests {
         assert!(rules(EgressPolicy::DnsOnly).contains("ip daddr 10.245.0.1 udp dport 53 accept"));
         assert!(rules(EgressPolicy::DnsOnly).contains("    reject\n"));
         assert!(!rules(EgressPolicy::AllowAll).contains("reject"));
+    }
+
+    #[test]
+    fn connections_spread_over_the_machines_of_an_address() {
+        let mut policy = Policy {
+            peers: vec![API, WEB],
+            ..Default::default()
+        };
+        assert!(!ruleset(&policy, GATEWAY).contains("numgen"));
+        policy.balanced.insert(DATABASE, vec![API, WEB]);
+        assert!(ruleset(&policy, GATEWAY).contains(
+            "ip daddr 10.245.0.9 dnat to numgen random mod 2 map { 0 : 10.245.0.2, 1 : 10.245.0.3 }\n"
+        ));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Routes of the native environments, as `oasys gateway serve` follows them.
 
-use super::ports::{accept, listen};
+use super::ports::{Destination, accept, listen};
 use super::spec::RouteSpec;
 use super::sso::{self, AccountDirectory};
 use super::store::{Layout, app_key};
@@ -12,16 +12,20 @@ use std::net::SocketAddr;
 use tokio::task::JoinHandle;
 
 /// A host name and the application it leads to.
+#[derive(Debug, PartialEq, Eq)]
 pub struct NativeRoute {
     pub host: String,
     pub namespace: String,
     pub spec: RouteSpec,
+    /// Several machines may answer, one per connection: a connection kept for the next request
+    /// would hold on to its machine, even one that stops.
+    pub balanced: bool,
 }
 
 /// What the gateway has to know of this engine.
 pub struct NativeTable {
-    /// Address answering for each host.
-    pub routes: Vec<(String, SocketAddr, RouteSpec)>,
+    /// Every route, with the address that answers for it.
+    pub routes: Vec<(SocketAddr, NativeRoute)>,
     /// oauth2-proxy, which says who is signed in.
     pub judge: Option<SocketAddr>,
     pub accounts: Option<AccountDirectory>,
@@ -62,6 +66,7 @@ impl NativeRoutes {
                     .map(|(host, route)| NativeRoute {
                         host,
                         namespace: namespace.clone(),
+                        balanced: environment.scales.contains_key(&route.app),
                         spec: route,
                     }),
             );
@@ -78,19 +83,15 @@ impl NativeRoutes {
             accounts: None,
         };
         let platform = self.layout.environment(PLATFORM_NAMESPACE)?;
-        for NativeRoute {
-            host,
-            namespace,
-            spec,
-        } in self.list()?
-        {
-            let address = self.relay(&mut relays, &namespace, &spec.app, spec.port)?;
+        for route in self.list()? {
+            let spec = &route.spec;
+            let address = self.relay(&mut relays, &route.namespace, &spec.app, spec.port)?;
             if spec.app == sso::POCKET_ID
                 && let Some(platform) = &platform
             {
                 table.accounts = AccountDirectory::new(platform, address);
             }
-            table.routes.push((host, address, spec));
+            table.routes.push((address, route));
         }
         if platform.is_some_and(|platform| platform.apps.contains_key(sso::PROXY)) {
             let judge = self.relay(&mut relays, PLATFORM_NAMESPACE, sso::PROXY, sso::PROXY_PORT)?;
@@ -118,16 +119,11 @@ impl NativeRoutes {
         Ok(address)
     }
 
-    fn open(&self, (machine, port): &(String, u16)) -> Result<Relay> {
+    fn open(&self, (app, port): &(String, u16)) -> Result<Relay> {
         let listener = tokio::net::TcpListener::from_std(listen(0)?)?;
         Ok(Relay {
             address: listener.local_addr()?,
-            task: tokio::spawn(accept(
-                listener,
-                self.layout.vmd_socket(),
-                machine.clone(),
-                *port,
-            )),
+            task: tokio::spawn(accept(listener, Destination::new(&self.layout, app, *port))),
         })
     }
 }
@@ -136,6 +132,7 @@ impl NativeRoutes {
 mod tests {
     use super::*;
     use crate::config::Manifest;
+    use crate::engine::native::rollout::ScaleSpec;
     use crate::engine::native::spec::compile;
 
     #[tokio::test]
@@ -168,16 +165,27 @@ app "web" {
             .unwrap();
         let first = routes.sync().unwrap().routes;
         assert_eq!(first.len(), 2);
-        assert_eq!(first[0].1, first[1].1, "un seul relais par application");
+        assert!(first.iter().all(|(_, route)| !route.balanced));
+        assert_eq!(first[0].0, first[1].0, "un seul relais par application");
         let again = routes.sync().unwrap();
         assert_eq!(again.routes, first);
         assert!(again.judge.is_none() && again.accounts.is_none());
+
+        let mut scaled = environment;
+        scaled.scales.insert("web".into(), ScaleSpec::default());
+        routes
+            .layout
+            .write_environment("demo-dev", &scaled)
+            .unwrap();
+        let balanced = routes.sync().unwrap().routes;
+        assert!(balanced.iter().all(|(_, route)| route.balanced));
+        assert_eq!(balanced[0].0, first[0].0);
 
         routes.layout.remove_environment("demo-dev").unwrap();
         assert!(routes.sync().unwrap().routes.is_empty());
         // An aborted relay closes its port when the runtime gets to it.
         let closed = async {
-            while tokio::net::TcpStream::connect(first[0].1).await.is_ok() {
+            while tokio::net::TcpStream::connect(first[0].0).await.is_ok() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         };

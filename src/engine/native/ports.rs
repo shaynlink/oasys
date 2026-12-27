@@ -3,14 +3,13 @@
 
 use super::exec::exec;
 use super::spec::Readiness;
-use super::store::{Layout, app_key};
+use super::store::{Layout, Phase, Status, app_key};
 use crate::config::{Manifest, WorkloadReadinessConfig};
 use crate::engine::PortForwards;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use oasys_vmd_client::proto::{PortForwardChunk, port_forward_chunk::Kind};
 use oasys_vmd_client::{PortForwardStream, VmdClient};
 use std::net::{Ipv4Addr, TcpListener};
-use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -47,7 +46,7 @@ pub fn listen(port: u16) -> Result<TcpListener> {
     Ok(listener)
 }
 
-/// Relays what each listener accepts to the port of a machine.
+/// Relays what each listener accepts to the port of an application, given by its `app_key`.
 pub fn relay_all(
     layout: &Layout,
     listeners: Vec<(TcpListener, String, u16)>,
@@ -60,10 +59,10 @@ pub fn relay_all(
         .enable_all()
         .build()
         .context("runtime Tokio")?;
-    for (listener, machine, port) in listeners {
+    for (listener, app, port) in listeners {
         let _context = runtime.enter();
         let listener = tokio::net::TcpListener::from_std(listener)?;
-        runtime.spawn(accept(listener, layout.vmd_socket(), machine, port));
+        runtime.spawn(accept(listener, Destination::new(layout, &app, port)));
     }
     Ok(PortForwards {
         processes: Vec::new(),
@@ -71,7 +70,63 @@ pub fn relay_all(
     })
 }
 
-pub async fn accept(listener: tokio::net::TcpListener, vmd: PathBuf, machine: String, port: u16) {
+/// A port of an application, whichever machines run it.
+pub struct Destination {
+    layout: Layout,
+    /// `app_key` of the application.
+    app: String,
+    port: u16,
+    /// Machines found last, for the moments when no supervisor answers.
+    machines: Vec<String>,
+    turn: usize,
+}
+
+impl Destination {
+    pub fn new(layout: &Layout, app: &str, port: u16) -> Self {
+        Self {
+            layout: layout.clone(),
+            app: app.into(),
+            port,
+            machines: vec![app.into()],
+            turn: 0,
+        }
+    }
+
+    /// Machine for the next connection: each one in turn.
+    async fn next(&mut self) -> String {
+        let layout = self.layout.clone();
+        if let Ok(Ok(Some(status))) = tokio::task::spawn_blocking(move || layout.status()).await {
+            let machines = serving(&status, &self.app);
+            if !machines.is_empty() {
+                self.machines = machines;
+            }
+        }
+        self.turn = self.turn.wrapping_add(1);
+        self.machines[self.turn % self.machines.len()].clone()
+    }
+}
+
+/// Machines of an application that are ready or, failing that, all of them.
+fn serving(status: &Status, app: &str) -> Vec<String> {
+    let machines = || {
+        status.apps.iter().filter(|(key, _)| {
+            key.strip_prefix(app)
+                .is_some_and(|slot| slot.is_empty() || slot.starts_with('.'))
+        })
+    };
+    let ready = machines()
+        .filter(|(_, machine)| machine.phase == Phase::Ready)
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>();
+    if ready.is_empty() {
+        machines().map(|(key, _)| key.clone()).collect()
+    } else {
+        ready
+    }
+}
+
+pub async fn accept(listener: tokio::net::TcpListener, mut destination: Destination) {
+    let port = destination.port;
     loop {
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
@@ -81,7 +136,8 @@ pub async fn accept(listener: tokio::net::TcpListener, vmd: PathBuf, machine: St
                 continue;
             }
         };
-        let (vmd, machine) = (vmd.clone(), machine.clone());
+        let machine = destination.next().await;
+        let vmd = destination.layout.vmd_socket();
         tokio::spawn(async move {
             let relayed = async {
                 let vmd = VmdClient::connect(vmd).await?;
@@ -115,7 +171,11 @@ async fn relay(forward: PortForwardStream, stream: TcpStream) -> Result<()> {
         std::future::pending::<()>().await;
     };
     let download = async move {
-        while let Some(chunk) = output.message().await? {
+        while let Some(chunk) = output
+            .message()
+            .await
+            .map_err(|status| anyhow!("{}", status.message()))?
+        {
             if let Some(Kind::Data(data)) = chunk.kind {
                 writer.write_all(&data).await?;
             }
@@ -185,7 +245,11 @@ pub async fn http_status_of(
         input.send(PortForwardChunk { kind }).await?;
     }
     let mut response = Vec::new();
-    while let Some(chunk) = output.message().await? {
+    while let Some(chunk) = output
+        .message()
+        .await
+        .map_err(|status| anyhow!("{}", status.message()))?
+    {
         if let Some(Kind::Data(data)) = chunk.kind {
             response.extend(data);
         }
@@ -206,6 +270,7 @@ fn http_status(response: &[u8]) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::native::store::AppStatus;
 
     #[test]
     fn readiness_reads_the_status_line() {
@@ -213,6 +278,41 @@ mod tests {
         assert_eq!(http_status(b"HTTP/1.0 503\r\n"), Some(503));
         assert_eq!(http_status(b"SSH-2.0-OpenSSH\r\n"), None);
         assert_eq!(http_status(b""), None);
+    }
+
+    #[test]
+    fn connections_go_to_the_machines_that_are_ready() {
+        let status = |phases: &[(&str, Phase)]| Status {
+            apps: phases
+                .iter()
+                .map(|(key, phase)| {
+                    let (namespace, app) = key.split_once('.').unwrap();
+                    let status = AppStatus {
+                        namespace: namespace.into(),
+                        app: app.into(),
+                        fingerprint: String::new(),
+                        phase: *phase,
+                        detail: String::new(),
+                        restarts: 0,
+                        address: String::new(),
+                    };
+                    (key.to_string(), status)
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let running = status(&[
+            ("demo-dev.api", Phase::Stopping),
+            ("demo-dev.api.2", Phase::Ready),
+            ("demo-dev.api-admin", Phase::Ready),
+        ]);
+        assert_eq!(serving(&running, "demo-dev.api"), ["demo-dev.api.2"]);
+        let starting = status(&[
+            ("demo-dev.api", Phase::Running),
+            ("demo-dev.api.2", Phase::Starting),
+        ]);
+        assert_eq!(serving(&starting, "demo-dev.api").len(), 2);
+        assert!(serving(&starting, "demo-dev.web").is_empty());
     }
 
     #[test]

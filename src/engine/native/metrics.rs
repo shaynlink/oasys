@@ -8,6 +8,7 @@
 use super::NativeEngine;
 use super::observe::{Machine, machines};
 use super::ports::{http_status_of, listen, relay_all};
+use super::rollout::{application, machine_name};
 use super::spec::{AppSpec, EnvironmentSpec, FILES, Readiness};
 use super::store::{Layout, Phase, app_key};
 use crate::config::{WorkloadConfig, WorkloadMetricsConfig, WorkloadReadinessConfig};
@@ -91,15 +92,15 @@ pub fn service() -> AppSpec {
     }
 }
 
-/// An application to scrape.
+/// A machine to scrape.
 pub struct Target<'a> {
     pub namespace: &'a str,
-    pub app: &'a str,
+    pub machine: String,
     pub address: SocketAddrV4,
     path: &'a str,
 }
 
-/// Every application to scrape, `address` giving the one of its machine.
+/// Every replica to scrape, `address` giving the one of a machine.
 pub fn targets<'a>(
     environments: &'a BTreeMap<String, EnvironmentSpec>,
     address: impl Fn(&str, &str) -> Option<Ipv4Addr>,
@@ -107,13 +108,16 @@ pub fn targets<'a>(
     let mut targets = Vec::new();
     for (namespace, environment) in environments {
         for (app, metrics) in &environment.metrics {
-            if let Some(address) = address(namespace, app) {
-                targets.push(Target {
-                    namespace,
-                    app,
-                    address: SocketAddrV4::new(address, metrics.port),
-                    path: &metrics.path,
-                });
+            for slot in environment.scale(app).replicas() {
+                let machine = machine_name(app, slot);
+                if let Some(address) = address(namespace, &machine) {
+                    targets.push(Target {
+                        namespace,
+                        machine,
+                        address: SocketAddrV4::new(address, metrics.port),
+                        path: &metrics.path,
+                    });
+                }
             }
         }
     }
@@ -130,8 +134,8 @@ pub fn target_list(targets: &[Target]) -> String {
                 "labels": {
                     "__metrics_path__": target.path,
                     "namespace": target.namespace,
-                    "app": target.app,
-                    "instance": format!("{}/{}", target.namespace, target.app)
+                    "app": application(&target.machine).0,
+                    "instance": format!("{}/{}", target.namespace, target.machine)
                 }
             })
         })
@@ -146,11 +150,13 @@ fn consumption(machines: &[Machine]) -> Value {
             .iter()
             .filter_map(|machine| {
                 let value = value(machine)?;
-                let (namespace, app) = machine.key.split_once('.')?;
+                let (namespace, name) = machine.key.split_once('.')?;
+                let instance = format!("{namespace}/{name}");
                 Some(json!({
                     "attributes": [
                         {"key": "namespace", "value": {"stringValue": namespace}},
-                        {"key": "app", "value": {"stringValue": app}}
+                        {"key": "app", "value": {"stringValue": application(name).0}},
+                        {"key": "instance", "value": {"stringValue": instance}}
                     ],
                     "timeUnixNano": machine.stats.timestamp_ns.to_string(),
                     "asDouble": value

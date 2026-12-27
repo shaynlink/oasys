@@ -1,6 +1,7 @@
 //! What an environment must run, compiled from its manifest: the only thing the supervisor reads.
 
 use super::metrics::MetricsSpec;
+use super::rollout::ScaleSpec;
 use super::runners::{self, RunnerSpec};
 use super::{postgres, valkey};
 use crate::config::{
@@ -39,6 +40,16 @@ pub struct EnvironmentSpec {
     /// By application. Kept out of `AppSpec`: scraping an application does not restart it.
     #[serde(default)]
     pub metrics: BTreeMap<String, MetricsSpec>,
+    /// By application, for those that differ from the default. Kept out of `AppSpec` too: more
+    /// replicas do not restart the others.
+    #[serde(default)]
+    pub scales: BTreeMap<String, ScaleSpec>,
+}
+
+impl EnvironmentSpec {
+    pub fn scale(&self, app: &str) -> ScaleSpec {
+        self.scales.get(app).copied().unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,18 +150,8 @@ fn unsupported(manifest: &Manifest) -> Vec<String> {
         services.openfeature.as_ref().map(|s| s.enabled),
     );
     for app in &manifest.workloads {
-        if app.replicas != 1 {
-            found.push(format!("app {} : replicas = {}", app.name, app.replicas));
-        }
         if app.metrics.as_ref().is_some_and(|metrics| metrics.profiles) {
             found.push(format!("app {} : metrics.profiles", app.name));
-        }
-        if app
-            .strategy
-            .as_ref()
-            .is_some_and(|strategy| strategy.max_unavailable == Some(0))
-        {
-            found.push(format!("app {} : strategy.max_unavailable = 0", app.name));
         }
     }
     found.extend(manifest.ci.runners.iter().filter_map(runners::unsupported));
@@ -271,6 +272,15 @@ pub fn compile(
                     .with_context(|| format!("app {}", app.name))?;
                 Ok((app.name.clone(), spec))
             })
+            .collect::<Result<_>>()?,
+        scales: manifest
+            .workloads
+            .iter()
+            .map(|app| {
+                let scale = ScaleSpec::compile(app).with_context(|| format!("app {}", app.name))?;
+                Ok((app.name.clone(), scale))
+            })
+            .filter(|scale| !matches!(scale, Ok((_, scale)) if *scale == ScaleSpec::default()))
             .collect::<Result<_>>()?,
         apps: manifest
             .workloads
@@ -430,8 +440,16 @@ pub fn diff(current: Option<&EnvironmentSpec>, wanted: &EnvironmentSpec) -> Proj
         let resource = format!("app/{name}");
         match running.get(name) {
             None => plan.pending(Action::Create, resource, Vec::new()),
-            Some(before) if before == app => plan.unchanged += 1,
-            Some(before) => plan.pending(Action::Update, resource, changed_fields(before, app)),
+            Some(before) => {
+                let mut changed = changed_fields(before, app);
+                let scale = current.map_or_else(ScaleSpec::default, |current| current.scale(name));
+                changed.extend(changed_fields(&scale, &wanted.scale(name)));
+                if changed.is_empty() {
+                    plan.unchanged += 1;
+                } else {
+                    plan.pending(Action::Update, resource, changed);
+                }
+            }
         }
     }
     for name in running
@@ -549,7 +567,6 @@ nats "main" { enabled = false }
 app "web" {
   image = "example/web"
   port = 80
-  replicas = 2
   metrics { profiles = true }
 }
 "#,
@@ -558,11 +575,7 @@ app "web" {
             panic!("manifeste accepté");
         };
         let error = error.to_string();
-        for part in [
-            "service kafka",
-            "app web : replicas = 2",
-            "metrics.profiles",
-        ] {
+        for part in ["service kafka", "metrics.profiles"] {
             assert!(error.contains(part), "{part} absent de {error}");
         }
         assert!(!error.contains("nats"), "{error}");
@@ -679,6 +692,32 @@ router "hooks" {
                 .action,
             Action::Delete
         );
+    }
+
+    #[test]
+    fn replicas_do_not_restart_their_application() {
+        let app = |scale: &str| {
+            let body = format!("app \"api\" {{\n image = \"x\"\n port = 80\n {scale}\n}}\n");
+            compile(&manifest(&body), Vec::new(), Vec::new())
+        };
+        let compiled = |scale: &str| app(scale).ok().unwrap();
+        let (one, three) = (compiled(""), compiled("replicas = 3"));
+        assert!(one.scales.is_empty() && one.apps == three.apps);
+        let plan = diff(Some(&one), &three);
+        assert_eq!(plan.changes.len(), 1);
+        assert_eq!(plan.changes[0].details, ["replicas"]);
+        assert!(diff(Some(&three), &three).changes.is_empty());
+
+        let scale = |strategy: &str| compiled(&format!("strategy {{ {strategy} }}")).scale("api");
+        assert_eq!(scale("max_unavailable = 0").surge, 1);
+        assert_eq!(scale("max_surge = 1").unavailable, 0);
+        assert_eq!(scale("max_surge = 0"), ScaleSpec::default());
+        for refused in [
+            "replicas = 0",
+            "strategy {\n max_surge = 0\n max_unavailable = 0\n}",
+        ] {
+            assert!(app(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]

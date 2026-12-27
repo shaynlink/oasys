@@ -1,6 +1,7 @@
 //! `oasys native logs`: what every application wrote, in one timeline. oasys-vmd already writes all
 //! of it on the Mac, which makes a log server unnecessary.
 
+use super::rollout::machine_name;
 use super::store::Layout;
 use crate::watch::local_time;
 use crate::watch_logs::{sanitize, split_cri};
@@ -15,7 +16,7 @@ use time::{Date, Month, OffsetDateTime};
 const POLL: Duration = Duration::from_millis(300);
 
 pub struct LogQuery {
-    /// `<project>-<environment>`, or one of its applications with `/<app>`; everything without it.
+    /// `<project>-<environment>`, or one of its applications with `/<app>`, or of its replicas; everything without it.
     pub target: Option<String>,
     pub since: Option<Duration>,
     pub grep: Option<String>,
@@ -113,14 +114,18 @@ impl LogQuery {
         for (namespace, environment) in layout.environments()? {
             // A runner keeps the log of its last machine that failed.
             for app in environment.apps.keys().chain(environment.runners.keys()) {
-                let name = format!("{namespace}/{app}");
-                let path = layout.app_log(&namespace, app);
-                let asked = self
-                    .target
-                    .as_ref()
-                    .is_none_or(|target| *target == namespace || *target == name);
-                if asked && path.is_file() {
-                    found.push((name, path));
+                let whole = format!("{namespace}/{app}");
+                for slot in environment.scale(app).slots() {
+                    let machine = machine_name(app, slot);
+                    let name = format!("{namespace}/{machine}");
+                    let path = layout.app_log(&namespace, &machine);
+                    let asked = self
+                        .target
+                        .as_ref()
+                        .is_none_or(|target| [&namespace, &whole, &name].contains(&target));
+                    if asked && path.is_file() {
+                        found.push((name, path));
+                    }
                 }
             }
         }

@@ -1,6 +1,7 @@
 //! One application is one micro-VM: its image, its disks and its only process.
 
 use super::metrics::TARGETS;
+use super::rollout::{application, machine_name};
 use super::spec::{AppSpec, FILES};
 use super::store::{Layout, TARGETS_FILE, VMD, app_key, create_dir, remove};
 use crate::cri_infra::{
@@ -64,6 +65,8 @@ const GUEST_WORKSPACE: &str = "/run/oasys/workspace";
 const GUEST_NFT: &str = "/run/oasys/tools/nft";
 /// Apparent size of a cache or data disk: a sparse file.
 const DISK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Owner of the shared address of an application: no machine has this slot.
+const SHARED_SLOT: u32 = 0;
 const STOP_GRACE: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_secs(1);
 /// A longer log is set aside, and replaces the previous one set aside.
@@ -85,6 +88,10 @@ pub struct App {
 impl App {
     pub fn key(&self) -> String {
         app_key(&self.namespace, &self.name)
+    }
+
+    fn hostname(&self) -> String {
+        self.name.replace('.', "-")
     }
 
     fn process(&self) -> proto::ProcessRef {
@@ -474,7 +481,7 @@ impl Host {
             .flatten()
             .collect(),
             dns_servers: vec![gateway],
-            hostname: app.name.clone(),
+            hostname: app.hostname(),
             ..Default::default()
         }
     }
@@ -540,7 +547,7 @@ impl Host {
                 .app_log(&app.namespace, &app.name)
                 .display()
                 .to_string(),
-            hostname: app.name.clone(),
+            hostname: app.hostname(),
             privileged: app.spec.job,
             ..Default::default()
         }
@@ -634,9 +641,18 @@ impl Host {
         Ok(())
     }
 
-    /// Drops what a removed application leaves: address, caches and logs.
+    /// Address of an application that several machines run, or take over from each other.
+    pub fn shared_address(&self, namespace: &str, app: &str) -> Result<Ipv4Addr> {
+        self.address(&app_key(namespace, &machine_name(app, SHARED_SLOT)))
+    }
+
+    /// Drops what a removed machine leaves: addresses, caches and logs.
     pub fn forget(&self, namespace: &str, app: &str) -> Result<()> {
         self.ipam.release(&app_key(namespace, app))?;
+        if let (app, 1) = application(app) {
+            let shared = machine_name(app, SHARED_SLOT);
+            self.ipam.release(&app_key(namespace, &shared))?;
+        }
         remove(fs::remove_dir_all(self.layout.app_caches(namespace, app)))?;
         remove(fs::remove_dir_all(self.layout.app_logs(namespace, app)))?;
         remove(fs::remove_dir_all(self.layout.app_files(namespace, app)))?;

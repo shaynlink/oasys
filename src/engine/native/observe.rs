@@ -84,7 +84,7 @@ fn pod_state(app: &AppStatus) -> PodState {
         name: format!("{}/{}", app.namespace, app.app),
         health: match app.phase {
             Phase::Ready => PodHealth::Ready,
-            Phase::Starting | Phase::Running => PodHealth::Pending,
+            Phase::Starting | Phase::Running | Phase::Stopping => PodHealth::Pending,
             Phase::Failing => PodHealth::Failing,
         },
         reason: super::describe(app),

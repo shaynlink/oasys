@@ -51,6 +51,8 @@ pub struct Route {
     pub device_identity: bool,
     /// L'upstream parle TLS (certificat émis par la Root CA Oasys pour l'hôte public).
     pub tls_upstream: bool,
+    /// Plusieurs machines répondent, une par connexion : aucune connexion n'est gardée.
+    pub balanced: bool,
 }
 
 /// Identité portée par un certificat d'appareil vérifié.
@@ -117,6 +119,8 @@ const SSO_IDENTITY: &[(&str, &str)] = &[
 pub struct Proxy {
     routes: RouteTable,
     client: Client<HttpConnector, Body>,
+    /// Ouvre une connexion par requête.
+    one_shot: Client<HttpConnector, Body>,
     /// Client TLS des upstreams https : Root CA Oasys seule.
     upstream_tls: Option<TlsConnector>,
     /// Noms secrets des en-têtes d'identité d'appareil (connecteur `authproxy` de Dex).
@@ -300,19 +304,23 @@ impl Proxy {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(std::time::Duration::from_secs(5)));
-        let client = Client::builder(TokioExecutor::new()).build(connector);
+        let client = Client::builder(TokioExecutor::new()).build(connector.clone());
+        let one_shot = Client::builder(TokioExecutor::new())
+            .pool_max_idle_per_host(0)
+            .build(connector);
         let upstream_tls = root_ca_pem.and_then(upstream_tls_connector);
         Self {
             routes,
             client,
+            one_shot,
             upstream_tls,
             device_headers,
             https_port,
         }
     }
 
-    /// Envoie une requête à un upstream : HTTP clair (pool de connexions) ou TLS (connexion
-    /// dédiée, nom vérifié = hôte public).
+    /// Envoie une requête à un upstream : HTTP clair (connexions gardées, sauf si plusieurs
+    /// machines répondent) ou TLS (connexion dédiée, nom vérifié = hôte public).
     async fn send(
         &self,
         mut req: Request<Body>,
@@ -320,7 +328,12 @@ impl Proxy {
         host: &str,
     ) -> Result<Response<Incoming>, String> {
         if !route.tls_upstream {
-            return self.client.request(req).await.map_err(|e| e.to_string());
+            let client = if route.balanced {
+                &self.one_shot
+            } else {
+                &self.client
+            };
+            return client.request(req).await.map_err(|e| e.to_string());
         }
         let connector = self
             .upstream_tls
@@ -407,6 +420,7 @@ impl Proxy {
                 auth: AuthMode::Open,
                 device_identity: false,
                 tls_upstream: false,
+                balanced: false,
             };
             if req.uri().path().starts_with("/oauth2/") {
                 return self.forward(req, &host, &judge, conn.peer).await;

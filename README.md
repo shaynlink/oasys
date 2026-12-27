@@ -406,7 +406,7 @@ the VM-less Darwin runtime with trusted code: it shares the host network.
 `engine = "native"` runs each application of the manifest in a micro-VM managed
 by Oasys itself. It is experimental, and limited to applications, routes, tunnels,
 metrics, Linux runners, PostgreSQL and Valkey for now: a manifest that enables another shared
-service, or declares several replicas, is refused with the list of what is missing.
+service is refused with the list of what is missing.
 
 ```hcl
 project "shop" {
@@ -420,6 +420,24 @@ project "shop" {
 applications reach each other by name (`http://api:8080`), and `network.local`
 opens them on `127.0.0.1`. The engine needs the guest files and binaries installed by
 `oasys upgrade`, and the local registry, but no cluster. It can run next to one.
+
+By default an update stops the previous machine before it starts the next one, so that
+an application never takes twice its memory. `replicas` and `strategy` choose otherwise:
+
+```hcl
+app "api" {
+  replicas = 2
+  strategy {
+    max_unavailable = 0          # never fewer than 2 machines that answer
+    max_surge       = 1          # one more during an update
+  }
+  readiness { path = "/health" } # says when a new machine can take over
+}
+```
+
+The machines are named `api`, `api.2`, and so on; `oasys native logs shop-dev/api`
+merges their logs, `shop-dev/api.2` shows one. If a new version never gets ready, the
+update stops there and the machines left keep serving the previous one.
 
 ```bash
 oasys native status              # state, address and restarts of each application

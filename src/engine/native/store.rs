@@ -282,7 +282,7 @@ pub fn remove(result: std::io::Result<()>) -> Result<bool> {
     }
 }
 
-/// Key of an application across environments, and name of its machine. Neither part contains a dot.
+/// Key of an application across environments, or of one of its machines. A namespace contains no dot.
 pub fn app_key(namespace: &str, app: &str) -> String {
     format!("{namespace}.{app}")
 }
@@ -320,6 +320,7 @@ pub struct RunnerStatus {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppStatus {
     pub namespace: String,
+    /// Name of the machine: that of its application, then its slot from the second one on.
     pub app: String,
     /// Specification this status is about.
     pub fingerprint: String,
@@ -338,6 +339,8 @@ pub enum Phase {
     Ready,
     /// Stopped by itself or could not start; retried after a delay.
     Failing,
+    /// Finishes what it is doing, and gets no new connection.
+    Stopping,
 }
 
 /// Identifies the program on disk: rebuilding or upgrading `oasys` replaces the supervisor.
@@ -373,6 +376,7 @@ mod tests {
             apps: BTreeMap::new(),
             runners: BTreeMap::new(),
             metrics: BTreeMap::new(),
+            scales: BTreeMap::new(),
         };
         assert!(layout.environment("demo-dev").unwrap().is_none());
         layout.write_environment("demo-dev", &environment).unwrap();
