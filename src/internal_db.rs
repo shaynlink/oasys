@@ -6,8 +6,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
 pub const SPACE_DNS_RECORDS: &str = "dns_records";
@@ -17,6 +18,7 @@ pub const SPACE_ENVIRONMENTS: &str = "environments";
 pub const SPACE_AUDIT_LOG: &str = "audit_log";
 
 const SNAPSHOT_ATTEMPTS: usize = 5;
+const SNAPSHOT_RETRY: Duration = Duration::from_millis(50);
 
 /// Embedded LiliaDB control-plane store (`~/.oasys/state/oasys.lilia`).
 ///
@@ -32,10 +34,29 @@ pub struct InternalDb {
 fn file_stamp(path: &Path) -> Result<Option<(u64, SystemTime)>> {
     match fs::metadata(path) {
         Ok(metadata) => Ok(Some((metadata.len(), metadata.modified()?))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => {
             Err(error).with_context(|| format!("Lecture de {} impossible", path.display()))
         }
+    }
+}
+
+/// Copies the journal, or removes the previous copy when there is none any more: the process that
+/// writes may delete it at any time, on closing the database.
+fn copy_journal(journal: &Path, copy: &Path) -> Result<()> {
+    match fs::copy(journal, copy) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Copie de {} impossible", journal.display()));
+        }
+    }
+    match fs::remove_file(copy) {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("Suppression de {} impossible", copy.display()))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -75,10 +96,7 @@ impl InternalDb {
             let before = (file_stamp(&source)?, file_stamp(&journal)?);
             fs::copy(&source, &copy)
                 .with_context(|| format!("Copie de {} impossible", source.display()))?;
-            if before.1.is_some() {
-                fs::copy(&journal, copy.with_extension("lilia-wal"))
-                    .with_context(|| format!("Copie de {} impossible", journal.display()))?;
-            }
+            copy_journal(&journal, &copy.with_extension("lilia-wal"))?;
             // Another process wrote in between: the two files may not match.
             if before == (file_stamp(&source)?, file_stamp(&journal)?) {
                 let db = Database::open(DatabaseOptions::durable(&copy))
@@ -88,6 +106,7 @@ impl InternalDb {
                     _snapshot: Some(dir),
                 }));
             }
+            std::thread::sleep(SNAPSHOT_RETRY);
         }
         bail!(
             "{} change en permanence : aucune copie cohérente obtenue",
@@ -257,6 +276,19 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn a_journal_deleted_meanwhile_leaves_no_old_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (journal, copy) = (dir.path().join("journal"), dir.path().join("copy"));
+        copy_journal(&journal, &copy).unwrap();
+        fs::write(&journal, "entries").unwrap();
+        copy_journal(&journal, &copy).unwrap();
+        assert!(copy.exists());
+        fs::remove_file(&journal).unwrap();
+        copy_journal(&journal, &copy).unwrap();
+        assert!(!copy.exists());
     }
 
     #[test]
