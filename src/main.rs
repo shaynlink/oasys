@@ -242,12 +242,12 @@ fn command_name(cmd: &Command) -> &'static str {
     }
 }
 
-/// The engine the manifest asks for.
-fn engine_for<'a>(paths: &'a OasysPaths, manifest: &Manifest) -> Box<dyn Engine + 'a> {
-    match manifest.engine {
+/// The engine that runs the environment of a manifest.
+fn engine_for<'a>(paths: &'a OasysPaths, manifest: &Manifest) -> Result<Box<dyn Engine + 'a>> {
+    Ok(match engine::choose(paths, manifest)? {
         EngineKind::Kubernetes => Box::new(KubernetesEngine::new(paths)),
         EngineKind::Native => Box::new(NativeEngine::new(paths)),
-    }
+    })
 }
 
 fn run_cli(cli: Cli) -> Result<()> {
@@ -312,7 +312,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         }
         Command::Plan(args) => {
             let manifest = Manifest::load(&args.file)?;
-            let plan = engine_for(&paths, &manifest).plan(&manifest)?;
+            let plan = engine_for(&paths, &manifest)?.plan(&manifest)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
@@ -324,7 +324,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         }
         Command::Apply(args) => {
             let manifest = Manifest::load(&args.file)?;
-            engine_for(&paths, &manifest).apply(&manifest, args.prune)?;
+            engine_for(&paths, &manifest)?.apply(&manifest, args.prune)?;
         }
         Command::Dev(DevArgs {
             file,
@@ -335,7 +335,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             let manifest = Manifest::load(&file)?;
             let project_dir = file.parent().unwrap_or_else(|| std::path::Path::new("."));
             dev::run(
-                engine_for(&paths, &manifest).as_ref(),
+                engine_for(&paths, &manifest)?.as_ref(),
                 &manifest,
                 project_dir,
                 dev::DevOptions {
@@ -553,7 +553,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             EnvCommand::Apply { file, dry_run } => {
                 let manifest = Manifest::load(&file)?;
-                let engine = engine_for(&paths, &manifest);
+                let engine = engine_for(&paths, &manifest)?;
                 if dry_run {
                     println!("{}", engine.plan(&manifest)?);
                 } else {
@@ -1127,7 +1127,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             Some(WatchCommand::Secrets { file, poll_ms }) => {
                 let manifest = Manifest::load(&file)?;
                 watch_secrets::watch_secrets(
-                    engine_for(&paths, &manifest).as_ref(),
+                    engine_for(&paths, &manifest)?.as_ref(),
                     &manifest,
                     std::time::Duration::from_millis(poll_ms.max(100)),
                 )?;
@@ -1138,7 +1138,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     Some(file) => {
                         let manifest = Manifest::load(file)?;
                         namespaces.push(manifest.namespace());
-                        engine_for(&paths, &manifest)
+                        engine_for(&paths, &manifest)?
                     }
                     None => Box::new(KubernetesEngine::new(&paths)),
                 };
@@ -1187,6 +1187,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     NativePostgresCommand::Restore { namespace, file } => {
                         postgres.restore(&namespace, &file)?;
                     }
+                    NativePostgresCommand::Import { namespace } => postgres.import(&namespace)?,
                     NativePostgresCommand::Drop { namespace } => {
                         postgres.drop_database(&namespace)?;
                     }

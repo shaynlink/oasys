@@ -73,9 +73,10 @@ pub struct Manifest {
     pub version: String,
     pub project: String,
     pub environment: String,
-    /// What runs the environment.
-    #[serde(default, skip_serializing_if = "EngineKind::is_default")]
-    pub engine: EngineKind,
+    /// What runs the environment. Unless said otherwise, the native engine, but for the projects
+    /// already on a cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<EngineKind>,
     pub domain: DomainConfig,
     pub network: NetworkConfig,
     #[serde(default)]
@@ -96,20 +97,13 @@ pub struct Manifest {
     pub ci: CiConfig,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum EngineKind {
     /// The Kubernetes cluster of the current context.
-    #[default]
     Kubernetes,
     /// One micro-VM per application, supervised by Oasys itself.
     Native,
-}
-
-impl EngineKind {
-    fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
 }
 
 /// Intégration continue : runners GitHub Actions auto-scalés par ARC.
@@ -732,6 +726,16 @@ impl Manifest {
     }
 
     /// Returns the deterministic Kubernetes namespace for this project environment.
+    /// Kubernetes would leave the protected routes open: refused rather than ignored.
+    pub fn refuse_sso(&self) -> Result<(), ConfigError> {
+        if self.workloads.iter().any(|w| w.sso) || self.routers.iter().any(|r| r.sso) {
+            return Err(ConfigError::InvalidHcl(
+                "sso = true demande le moteur natif (engine = \"native\")".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn namespace(&self) -> String {
         format!("{}-{}", self.project, self.environment)
     }
@@ -960,12 +964,8 @@ impl Manifest {
             }
         }
 
-        // Refused rather than ignored: the routes would be open.
-        let protected = self.workloads.iter().any(|w| w.sso) || self.routers.iter().any(|r| r.sso);
-        if protected && self.engine != EngineKind::Native {
-            return Err(ConfigError::InvalidHcl(
-                "sso = true demande le moteur natif (engine = \"native\")".into(),
-            ));
+        if self.engine == Some(EngineKind::Kubernetes) {
+            self.refuse_sso()?;
         }
 
         let mut public_hosts = self
@@ -1134,7 +1134,7 @@ const HCL_BLOCKS: [&str; 15] = [
 struct HclProject {
     environment: String,
     #[serde(default)]
-    engine: EngineKind,
+    engine: Option<EngineKind>,
     domain: String,
     #[serde(default = "default_true")]
     tls: bool,
@@ -1404,6 +1404,7 @@ pub fn default_manifest_template(project: &str, tld: &str) -> String {
         r#"version: v1
 project: {project}
 environment: dev
+engine: native
 
 domain:
   host: {project}
@@ -1413,10 +1414,6 @@ domain:
 network:
   mode: strict
   egress: dns-only
-  inter_namespaces:
-    - namespace: oasys-platform
-      direction: egress
-      ports: [5432, 6379]
   local:
     enabled: true
     vmnet_internal: true
@@ -1463,10 +1460,10 @@ workloads:
 /// Returns a complete default `oasys.hcl` template for `oasys init`.
 pub fn default_hcl_template(project: &str, tld: &str) -> String {
     format!(
-        r#"# Oasys project configuration. Values are declarative: Oasys renders and applies
-# the Kubernetes resources, local routes, and service isolation from this file.
+        r#"# Oasys project configuration. `oasys apply` runs what this file declares, and nothing else.
 project "{project}" {{
   environment = "dev"
+  engine      = "native"
   domain      = "{project}.{tld}"
 }}
 

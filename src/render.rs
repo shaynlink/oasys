@@ -313,6 +313,7 @@ pub(crate) fn render_files(
     manifest: &Manifest,
     inputs: &ProjectInputs,
 ) -> Result<Vec<RenderedFile>> {
+    manifest.refuse_sso()?;
     let ns = manifest.namespace();
     let creds = &inputs.credentials;
     let mut files = Vec::new();

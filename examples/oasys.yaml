@@ -1,6 +1,7 @@
 version: v1
 project: disblock
 environment: dev
+engine: kubernetes
 
 domain:
   host: disblock

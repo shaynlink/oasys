@@ -80,10 +80,11 @@ in the [CRI documentation](docs/oasys-cri/DECISIONS.md).
 `Engine` trait ([src/engine.rs](src/engine.rs)): compare, apply, locate the
 synced workspace, open loopback ports, reload secrets, and observe. They handle
 manifests, plans and snapshots, never Kubernetes objects.
-The manifest chooses the implementation: [`KubernetesEngine`](src/engine/kubernetes.rs)
-by default, which serves both topologies above, or
-[`NativeEngine`](src/engine/native.rs) with `engine = "native"`. `branch` needs
-no engine, since it only derives another manifest. `env render`, `platform`,
+The manifest chooses the implementation: [`NativeEngine`](src/engine/native.rs), or
+[`KubernetesEngine`](src/engine/kubernetes.rs), which serves both topologies above. Without
+a choice the engine is the native one, unless the internal database has an environment of the
+same project rendered for Kubernetes: its data is there, and a native environment would start
+empty. `branch` needs no engine, since it only derives another manifest. `env render`, `platform`,
 `stack`, `gateway`, `cluster` and `cri` are Kubernetes commands and stay outside
 the interface.
 

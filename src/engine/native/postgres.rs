@@ -9,10 +9,12 @@ use super::platform::Shell;
 use super::spec::{AppSpec, Readiness};
 use super::store::{Layout, app_key};
 use super::{NativeEngine, ports};
+use crate::kube_client::OasysKubeClient;
+use crate::kube_target::project_context;
 use crate::pki::ensure_domain_cert;
 use crate::platform::PLATFORM_NAMESPACE;
 use crate::platform_shared::{POSTGRES_CLUSTER, POSTGRES_HOST, POSTGRES_PORT};
-use crate::provision::Backend;
+use crate::provision::{Backend, BackendShell};
 use crate::services::{
     PostgresBinding, random_secret, recorded_service_credentials, render_postgres_provisioning_sql,
 };
@@ -20,6 +22,7 @@ use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use time::OffsetDateTime;
 
 /// Name of the application, which makes `POSTGRES_HOST` resolve.
@@ -166,6 +169,32 @@ impl Shell<'_> {
     }
 }
 
+fn dump_command(database: &str) -> [String; 5] {
+    [
+        "pg_dump",
+        "--username=postgres",
+        "--format=custom",
+        "--dbname",
+        database,
+    ]
+    .map(String::from)
+}
+
+/// Writes a file in one step, readable by its owner only, and never over another one.
+fn save(path: &Path, write: impl FnOnce(std::fs::File) -> Result<()>) -> Result<()> {
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    super::store::create_dir(directory)?;
+    let file = tempfile::NamedTempFile::new_in(directory)?;
+    write(file.reopen()?)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path)
+        .with_context(|| format!("écriture de {}", path.display()))?;
+    Ok(())
+}
+
 /// `oasys native postgres`.
 pub struct Postgres<'a> {
     engine: &'a NativeEngine<'a>,
@@ -237,33 +266,54 @@ impl<'a> Postgres<'a> {
         Ok(path)
     }
 
-    /// Writes the file in one step, readable by its owner only, and never over another one.
     fn dump(&self, database: &str, path: &Path) -> Result<()> {
-        let directory = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        super::store::create_dir(directory)?;
-        let file = tempfile::NamedTempFile::new_in(directory)?;
-        let args = [
-            "pg_dump",
-            "--username=postgres",
-            "--format=custom",
-            "--dbname",
-            database,
-        ]
-        .map(String::from);
-        let mut output = tokio::fs::File::from_std(file.reopen()?);
-        let (code, stderr) =
-            self.shell
-                .exec(Backend::Postgres, &args, tokio::io::empty(), &mut output)?;
-        if code != 0 {
-            bail!("pg_dump a échoué (code {code}) : {}", stderr.trim());
-        }
-        file.as_file().sync_all()?;
-        file.persist_noclobber(path)
-            .with_context(|| format!("écriture de {}", path.display()))?;
-        Ok(())
+        save(path, |file| {
+            let mut output = tokio::fs::File::from_std(file);
+            let (code, stderr) = self.shell.exec(
+                Backend::Postgres,
+                &dump_command(database),
+                tokio::io::empty(),
+                &mut output,
+            )?;
+            if code != 0 {
+                bail!("pg_dump a échoué (code {code}) : {}", stderr.trim());
+            }
+            Ok(())
+        })
+    }
+
+    /// `oasys native postgres import`: takes the database of the same environment on the cluster,
+    /// where nothing changes.
+    pub fn import(&self, namespace: &str) -> Result<()> {
+        let binding = self.binding(namespace)?;
+        self.ready()?;
+        let context = project_context(self.paths)?;
+        let pod = OasysKubeClient::connect(Some(&context))?
+            .ready_instance(Backend::Postgres)?
+            .context("le serveur PostgreSQL du cluster ne répond pas")?;
+        let path = self
+            .paths
+            .root
+            .join("backups/kubernetes")
+            .join(namespace)
+            .join(format!("{}.dump", timestamp(OffsetDateTime::now_utc())));
+        save(&path, |file| {
+            let output = Command::new("kubectl")
+                .args(["--context", &context, "--namespace", PLATFORM_NAMESPACE])
+                .args(["exec", &pod, "--container", Backend::Postgres.name(), "--"])
+                .args(dump_command(&binding.database))
+                .stdout(file)
+                .output()
+                .context("lancement de kubectl")?;
+            if !output.status.success() {
+                bail!(
+                    "pg_dump sur le cluster a échoué : {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            Ok(())
+        })?;
+        self.restore(namespace, &path)
     }
 
     /// `oasys native postgres restore`: the dump is restored next to the current database, which is

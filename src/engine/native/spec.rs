@@ -544,6 +544,7 @@ fn changed_fields<T: Serialize>(before: &T, after: &T) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{EngineKind, default_hcl_template, default_manifest_template};
 
     const HEADER: &str = "project \"demo\" {\n environment = \"dev\"\n domain = \"demo.test\"\n engine = \"native\"\n}\n";
 
@@ -692,6 +693,18 @@ router "hooks" {
                 .action,
             Action::Delete
         );
+    }
+
+    #[test]
+    fn new_projects_use_this_engine() {
+        let hcl = Manifest::from_hcl(&default_hcl_template("shop", "oasys")).unwrap();
+        let yaml: Manifest =
+            serde_yaml_ng::from_str(&default_manifest_template("shop", "oasys")).unwrap();
+        for manifest in [hcl, yaml] {
+            manifest.validate().unwrap();
+            assert_eq!(manifest.engine, Some(EngineKind::Native));
+            compile(&manifest, Vec::new(), Vec::new()).unwrap();
+        }
     }
 
     #[test]

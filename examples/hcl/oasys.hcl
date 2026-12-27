@@ -2,6 +2,7 @@
 # Same project as ../oasys.yaml.
 project "disblock" {
   environment = "dev"
+  engine      = "kubernetes"
   domain      = "disblock.oasys"
   tls         = true
 }

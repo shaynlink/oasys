@@ -8,10 +8,12 @@
 pub mod kubernetes;
 pub mod native;
 
-use crate::config::Manifest;
+use crate::config::{EngineKind, Manifest};
+use crate::internal_db::{InternalDb, SPACE_ENVIRONMENTS};
+use crate::state::OasysPaths;
 use crate::watch_logs::{LogFilter, LogLine};
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
@@ -19,6 +21,36 @@ use std::process::Child;
 use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::Sender;
+
+/// What `env render` and `platform` record of a namespace.
+#[derive(Deserialize)]
+struct Rendered {
+    /// None for a module of the platform.
+    project: Option<String>,
+}
+
+/// The engine of a manifest: the one it names or else the native one. A project that a cluster
+/// already runs stays there until its manifest says otherwise, for its data is there too.
+pub fn choose(paths: &OasysPaths, manifest: &Manifest) -> Result<EngineKind> {
+    if let Some(engine) = manifest.engine {
+        return Ok(engine);
+    }
+    let known = match InternalDb::snapshot(paths)? {
+        Some(db) => db.scan_json::<Rendered>(SPACE_ENVIRONMENTS)?,
+        None => Vec::new(),
+    };
+    if known
+        .iter()
+        .all(|(_, environment)| environment.project.as_ref() != Some(&manifest.project))
+    {
+        return Ok(EngineKind::Native);
+    }
+    eprintln!(
+        "{} reste sur Kubernetes, où il a déjà tourné ; `engine = \"native\"` ou `engine = \"kubernetes\"` dans le manifeste fixe ce choix",
+        manifest.project
+    );
+    Ok(EngineKind::Kubernetes)
+}
 
 pub trait Engine {
     /// Compares the manifest with what runs, without changing either side.
@@ -204,4 +236,42 @@ pub struct Snapshot {
     pub usage: Option<Vec<PodUsage>>,
     /// Événements `Warning` apparus depuis le relevé précédent : objet et message.
     pub warnings: Vec<(String, String)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::default_hcl_template;
+    use crate::render::render_environment;
+
+    #[test]
+    fn a_project_stays_on_the_cluster_it_already_runs_on() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = OasysPaths {
+            root: home.path().into(),
+        };
+        let manifest = |project: &str, environment: &str| {
+            let mut manifest = Manifest::from_hcl(&default_hcl_template(project, "oasys")).unwrap();
+            manifest.environment = environment.into();
+            manifest.engine = None;
+            manifest
+        };
+        let module = serde_json::json!({ "component": "dex", "namespace": "oasys-auth" });
+        InternalDb::open(&paths)
+            .unwrap()
+            .put_json(SPACE_ENVIRONMENTS, "oasys-auth/dex", &module)
+            .unwrap();
+        let mut shop = manifest("shop", "dev");
+        assert_eq!(choose(&paths, &shop).unwrap(), EngineKind::Native);
+
+        render_environment(&paths, &shop, None).unwrap();
+        assert_eq!(choose(&paths, &shop).unwrap(), EngineKind::Kubernetes);
+        let branch = manifest("shop", "feat-x");
+        assert_eq!(choose(&paths, &branch).unwrap(), EngineKind::Kubernetes);
+        let other = manifest("shop-admin", "dev");
+        assert_eq!(choose(&paths, &other).unwrap(), EngineKind::Native);
+
+        shop.engine = Some(EngineKind::Native);
+        assert_eq!(choose(&paths, &shop).unwrap(), EngineKind::Native);
+    }
 }

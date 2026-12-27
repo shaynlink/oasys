@@ -1,19 +1,20 @@
 # Oasys
 
 Oasys is a **Docker-free** local development environment for Apple Silicon
-macOS. It creates a Kubernetes platform, development services, and local HTTPS
-routes using `apple/container`, `Virtualization.framework`, and APFS.
+macOS. It runs applications, development services, and local HTTPS
+routes using `Virtualization.framework`, `apple/container`, and APFS.
 
-It provides two complementary execution paths:
+New projects use the [native engine](#native-engine-without-kubernetes): each
+application gets its own micro-VM, without any Kubernetes. A project may ask for a
+Kubernetes cluster instead, with `engine = "kubernetes"`, for what the native engine does
+not do: NATS, Kafka, Dapr, OpenFeature, dashboards, macOS and Windows machines. Two
+kinds of cluster exist:
 
 - **`apple/container` Kubernetes + Cilium** for a conventional development
   cluster, isolated project namespaces, and the shared platform;
 - **Oasys CRI** for a local cluster in which every `PodSandbox` is an Apple
   micro-VM. This runtime supports Linux, macOS, Windows, and explicitly opt-in
   native Darwin pods.
-
-An experimental [native engine](#native-engine-without-kubernetes) also runs a
-project's applications as micro-VMs without any Kubernetes.
 
 This repository is intended for local macOS use. It is neither a production
 cluster nor a generic Linux build image.
@@ -117,7 +118,7 @@ cargo run -- ca issue disblock.oasys --san api.disblock.oasys
 cargo run -- ca trust --dry-run
 cargo run -- dns setup oasys --dry-run
 
-# Render manifests and service variables for native development.
+# Service variables for development on the Mac, and Kubernetes manifests.
 cargo run -- env render --file examples/hcl/oasys.hcl
 cargo run -- env plan-services --file examples/hcl/oasys.hcl --write-env .env.oasys
 ```
@@ -403,10 +404,10 @@ the VM-less Darwin runtime with trusted code: it shares the host network.
 
 ### Native engine, without Kubernetes
 
-`engine = "native"` runs each application of the manifest in a micro-VM managed
-by Oasys itself. It is experimental, and limited to applications, routes, tunnels,
-metrics, Linux runners, PostgreSQL and Valkey for now: a manifest that enables another shared
-service is refused with the list of what is missing.
+Each application of the manifest runs in a micro-VM managed by Oasys itself. This is the
+default. It covers applications, routes, tunnels, metrics, Linux runners, PostgreSQL and
+Valkey for now: a manifest that enables another shared service is refused with the list of
+what is missing.
 
 ```hcl
 project "shop" {
@@ -438,6 +439,10 @@ app "api" {
 The machines are named `api`, `api.2`, and so on; `oasys native logs shop-dev/api`
 merges their logs, `shop-dev/api.2` shows one. If a new version never gets ready, the
 update stops there and the machines left keep serving the previous one.
+
+A project that already ran on Kubernetes stays there, and `apply` says so, until its
+manifest names an engine. [Moving a project](#moving-a-project-from-kubernetes) takes its
+database along.
 
 ```bash
 oasys native status              # state, address and restarts of each application
@@ -551,6 +556,37 @@ is enforced, so an `install` step that downloads packages needs both
 `mode = "local"` and `egress = "allow-all"` in the `network` block. And an
 application without `resources` gets 2 CPUs and at most 1 GiB of memory; its VM
 returns what it does not use to macOS.
+
+### Moving a project from Kubernetes
+
+Both engines can run side by side, with the same credentials, secrets and host names. The
+cluster only has to stop its copy of the applications, and keeps everything else, so
+going back is always possible.
+
+```bash
+# 1. Stop the applications of the cluster: two copies would answer the same webhooks.
+kubectl --namespace shop-dev scale deployment --all --replicas=0
+
+# 2. Set `engine = "native"` in the manifest, then start the environment.
+oasys apply
+
+# 3. Take the database of the cluster, which is only read.
+oasys native postgres import shop-dev
+```
+
+`import` keeps the dump in `~/.oasys/backups/kubernetes`, and saves the database it
+replaces. Keys kept in Valkey and secrets created with `kubectl` do not follow: copy the
+values that matter, such as an encryption key, into the environment's `secret` first.
+
+To go back, set `engine = "kubernetes"`, then:
+
+```bash
+oasys native remove shop-dev     # the gateway gives the hosts back to the cluster
+oasys apply                      # starts the applications of the cluster again
+```
+
+The cluster finds its own database as it was: what was written meanwhile stays in the native
+one, which `native remove` does not delete.
 
 ## Platform, routes, and local services
 

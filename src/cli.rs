@@ -771,6 +771,11 @@ pub enum NativePostgresCommand {
         /// Fichier au format `pg_dump --format=custom`
         file: PathBuf,
     },
+    /// Remplace la base d'un environnement par celle du cluster Kubernetes, qui n'est que lue
+    Import {
+        /// <projet>-<environnement>
+        namespace: String,
+    },
     /// Supprime la base d'un environnement déjà retiré, après une dernière sauvegarde
     Drop {
         /// <projet>-<environnement>
