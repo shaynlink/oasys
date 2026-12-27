@@ -285,7 +285,7 @@ pub enum CriCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ServiceCommand {
-    /// Installe le registre zot natif et les agents registry, cluster et gateway
+    /// Installe le registre zot natif et les agents registry, cluster, gateway et native
     Install {
         /// Active le runtime Darwin sans VM (RuntimeClass oasys-darwin, ADR-012)
         #[arg(long)]
@@ -296,7 +296,8 @@ pub enum ServiceCommand {
     },
     /// Réécrit et recharge les agents avec les options enregistrées
     Reload,
-    /// Arrête et retire les agents (le cluster s'arrête, son état est conservé)
+    /// Arrête et retire les agents (le cluster s'arrête, son état est conservé ; les applications
+    /// natives continuent)
     Uninstall,
     /// État des agents
     Status,

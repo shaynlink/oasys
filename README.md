@@ -62,8 +62,8 @@ safe to stop after any numbered step and resume later.
 cargo run --release -- upgrade --ref main
 export PATH="$HOME/.oasys/bin:$PATH" # add this line to ~/.zshrc
 
-# 2. Keep the registry, cluster, and gateway running for this login session
-#    and future sign-ins, then create the CRI cluster.
+# 2. Keep the registry, cluster, gateway, and native applications running for this
+#    login session and future sign-ins, then create the CRI cluster.
 oasys service install
 oasys cri up
 export KUBECONFIG="$HOME/.oasys/cri/kubeconfig"
@@ -448,8 +448,8 @@ database along.
 oasys native status              # state, address and restarts of each application
 oasys native logs                # what every application wrote, in one timeline
 oasys native logs shop-dev/api --since 10m --grep error -f
-oasys native up                  # start again after a reboot of the Mac
-oasys native down                # stop every VM; environments stay recorded
+oasys native down                # stop every VM until `up`, or the next sign-in
+oasys native up                  # start them again
 oasys native remove shop-dev     # stop one environment and delete its caches and logs
 ```
 
@@ -627,8 +627,8 @@ kubectl -n oasys-platform port-forward svc/oasys-flagd 8013:8013
 
 ## Install persistent local infrastructure
 
-To have the registry, CRI cluster, and gateway restarted at sign-in, install a
-release and then the `launchd` agents:
+To have the registry, CRI cluster, gateway, and native applications restarted at
+sign-in, install a release and then the `launchd` agents:
 
 ```bash
 cargo run --release -- upgrade --ref main
@@ -639,7 +639,8 @@ oasys service status
 
 `oasys upgrade` keeps the previous three releases, while `oasys upgrade
 --rollback` returns to the preceding release. An upgrade restarts the cluster,
-and therefore all of its pods. The [runbook](docs/oasys-cri/RUNBOOK.md#infra-permanente-launchd)
+and therefore all of its pods. Native applications keep running
+through it. The [runbook](docs/oasys-cri/RUNBOOK.md#infra-permanente-launchd)
 also explains the recommended stable signing setup that prevents macOS from
 asking for the Local Network permission after every upgrade.
 

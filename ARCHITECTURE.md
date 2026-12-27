@@ -110,6 +110,9 @@ is retried after 1 to 30 seconds.
 - **Restarts.** Stopping or upgrading the supervisor leaves the machines running;
   the next one recognises them by the fingerprint in their labels. Only
   `oasys native down` stops them, before oasys-vmd.
+- **Sign-in.** The `dev.oasys.native` agent runs `oasys native up` once: after a reboot, and
+  after an upgrade, whose supervisor then replaces the previous one. launchd does not watch the
+  supervisor itself, which `oasys native down` has to be able to stop.
 - **Network.** 10.245.0.0/16. macOS sometimes keeps the network of a daemon that is
   gone (`vmnet_network_create: 1001`); the engine then moves to the next subnet, up
   to 10.254.0.0/16, and gives the applications new addresses.
@@ -252,7 +255,7 @@ the CLI. It stores the following internal collections:
 
 `state status`, `state audit`, and `state backup` verify and back up this state.
 A persistent installation runs the registry, CRI cluster, and gateway under
-per-session `launchd` agents. The [runbook](docs/oasys-cri/RUNBOOK.md#infra-permanente-launchd)
+per-session `launchd` agents, and a fourth one brings the native applications back at sign-in. The [runbook](docs/oasys-cri/RUNBOOK.md#infra-permanente-launchd)
 covers hibernation recovery, macOS signing, and upgrades.
 
 ## 7. CLI surface

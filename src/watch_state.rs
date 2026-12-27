@@ -4,7 +4,7 @@
 use crate::cri_cluster::{kube, node_ready};
 use crate::cri_infra::{CriLayout, DAEMONS, daemon_pid};
 use crate::engine::{ApiState, PodHealth, PodState, PodUsage, Snapshot};
-use crate::service::{self, Agent};
+use crate::service::{self, Agent, Lifetime};
 use crate::state::OasysPaths;
 use anyhow::{Context, Result};
 use k8s_openapi::api::core::v1::{ContainerStatus, Event, Node, Pod};
@@ -198,6 +198,7 @@ impl Poller {
                 .map(|daemon| (daemon.to_string(), daemon_pid(&layout, daemon).is_some()));
             let agents = Agent::ALL
                 .into_iter()
+                .filter(|agent| matches!(agent.lifetime(), Lifetime::Kept { .. }))
                 .filter(|agent| service::installed(*agent))
                 .map(|agent| {
                     let running = matches!(

@@ -304,10 +304,21 @@ impl<'a> NativeEngine<'a> {
         Ok(())
     }
 
-    /// `oasys native up`: brings back every applied environment, after a restart of the Mac.
+    /// `oasys native up`: brings back every applied environment. An agent runs it at every login,
+    /// where the native engine may never have been used.
     pub fn up(&self) -> Result<()> {
+        self.layout.ensure()?;
+        let environments = self.layout.environments()?;
+        // A runner without its environment still has to leave GitHub.
+        if environments.is_empty()
+            && self.layout.runners()?.is_empty()
+            && matches!(self.layout.status(), Ok(None))
+        {
+            println!("aucun environnement natif à relancer");
+            return Ok(());
+        }
         self.start_supervisor()?;
-        for (namespace, environment) in self.layout.environments()? {
+        for (namespace, environment) in environments {
             println!("{namespace} : {} application(s)", environment.apps.len());
         }
         println!("superviseur en marche ; suivi : oasys native status");
@@ -654,6 +665,18 @@ impl Engine for NativeEngine<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn up_starts_nothing_without_an_environment() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = OasysPaths {
+            root: home.path().join("oasys"),
+        };
+        let engine = NativeEngine::new(&paths);
+        engine.up().unwrap();
+        assert!(engine.layout.status().unwrap().is_none());
+        assert_eq!(daemon_pid(&engine.layout.daemons, SUPERVISOR), None);
+    }
 
     #[test]
     fn plan_reads_without_creating_anything() {

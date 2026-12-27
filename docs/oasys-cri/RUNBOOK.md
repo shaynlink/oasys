@@ -163,7 +163,8 @@ Si la réparation échoue :
 
 ## Infra permanente (launchd)
 Registre, cluster et gateway tournent en agents launchd de ta session : relancés s'ils tombent,
-redémarrés à l'ouverture de session. Avec FileVault, rien ne tourne avant le déverrouillage.
+redémarrés à l'ouverture de session. Un quatrième agent y relance les applications du moteur natif.
+Avec FileVault, rien ne tourne avant le déverrouillage.
 Une hibernation du Mac (batterie vide) arrête les VM : oasys-vmd les voit arrêtées et
 `oasys cri run` redémarre tout le cluster (journal : « VM d'infrastructure arrêtée »). Les pods
 de Job (`restartPolicy: Never`) dont la VM a disparu restent bloqués : les supprimer, le Job les
@@ -192,6 +193,7 @@ kubelet recrée le pod. Ses emptyDir repartent vides, comme après toute recréa
    | `dev.oasys.registry` | zot natif `127.0.0.1:5050` (images invitées, cache pull-through) | `~/.oasys/logs/registry.log` |
    | `dev.oasys.cluster` | `oasys cri run` : démarre le cluster, le relance, l'arrête sur SIGTERM | `~/.oasys/logs/cluster.log` |
    | `dev.oasys.gateway` | `oasys gateway serve` : HTTPS et DNS des UI | `~/.oasys/logs/gateway.log` |
+   | `dev.oasys.native` | `oasys native up`, une fois par ouverture de session : relance les applications natives | `~/.oasys/logs/native.log` |
 4. Plateforme : `oasys platform install --profile core …` (avec `KUBECONFIG=~/.oasys/cri/kubeconfig`).
 
 ### Mettre à jour
@@ -201,7 +203,7 @@ oasys upgrade --rollback      # version précédente
 ```
 `upgrade` compile la version dans `~/.oasys/releases/<commit>`, reconstruit seulement les
 artefacts invités dont les sources ont changé, la copie dans `~/.oasys/bin`, recharge les agents (le
-cluster redémarre : **tous les pods redémarrent**), puis `oasys platform upgrade` réapplique les
+cluster redémarre : **tous les pods redémarrent** ; les applications natives continuent), puis `oasys platform upgrade` réapplique les
 modules installés. Trois versions anciennes sont gardées.
 
 ### Autorisation « Réseau local » (signature stable)

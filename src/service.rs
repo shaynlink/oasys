@@ -5,7 +5,10 @@
 //! - `dev.oasys.registry` : registre OCI zot natif sur `127.0.0.1:5050` (images invitées,
 //!   images de VM, cache pull-through de docker.io, ghcr.io, quay.io, registry.k8s.io) ;
 //! - `dev.oasys.cluster` : `oasys cri run`, cluster supervisé ;
-//! - `dev.oasys.gateway` : `oasys gateway serve`, HTTPS et DNS des UI de la plateforme.
+//! - `dev.oasys.gateway` : `oasys gateway serve`, HTTPS et DNS des UI de la plateforme ;
+//! - `dev.oasys.native` : `oasys native up` à l'ouverture de session. Il lance le superviseur du
+//!   moteur natif et se termine : ce superviseur appartient à `oasys native`, qui l'arrête et le
+//!   remplace, et launchd ne doit pas le relancer après un `oasys native down`.
 //!
 //! Les agents lancent `~/.oasys/bin/oasys`, copie de la version courante d'`oasys upgrade`.
 
@@ -24,23 +27,56 @@ pub const ZOT_VERSION: &str = "v2.1.24";
 const ZOT_SHA256: &str = "4c3f68ed783aee768bca52293db9e6bb8b7813cd7cb161a7977023037b34acef";
 /// Délai laissé à `oasys cri run` pour supprimer les VM et arrêter les démons sur SIGTERM.
 const CLUSTER_EXIT_TIMEOUT_SECS: u32 = 120;
+/// launchd limite un agent à 256 fichiers ouverts, et ses démons en héritent. Le superviseur natif
+/// et son oasys-vmd en ouvrent plusieurs par VM et par connexion.
+const NATIVE_OPEN_FILES: u32 = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Agent {
     Registry,
     Cluster,
     Gateway,
+    Native,
+}
+
+/// Ce que launchd fait d'un agent, qu'il démarre toujours à l'ouverture de session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifetime {
+    /// Relancé s'il s'arrête, 10 s au moins après son lancement précédent.
+    Kept { exit_timeout_secs: Option<u32> },
+    /// Fait son travail et se termine, en laissant des démons derrière lui.
+    Once { open_files: u32 },
 }
 
 impl Agent {
     /// Ordre de démarrage : le cluster tire ses images du registre.
-    pub const ALL: [Agent; 3] = [Agent::Registry, Agent::Cluster, Agent::Gateway];
+    pub const ALL: [Agent; 4] = [
+        Agent::Registry,
+        Agent::Cluster,
+        Agent::Gateway,
+        Agent::Native,
+    ];
+
+    pub fn lifetime(self) -> Lifetime {
+        match self {
+            Agent::Registry | Agent::Gateway => Lifetime::Kept {
+                exit_timeout_secs: None,
+            },
+            Agent::Cluster => Lifetime::Kept {
+                exit_timeout_secs: Some(CLUSTER_EXIT_TIMEOUT_SECS),
+            },
+            Agent::Native => Lifetime::Once {
+                open_files: NATIVE_OPEN_FILES,
+            },
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             Agent::Registry => "dev.oasys.registry",
             Agent::Cluster => "dev.oasys.cluster",
             Agent::Gateway => "dev.oasys.gateway",
+            Agent::Native => "dev.oasys.native",
         }
     }
 
@@ -49,6 +85,7 @@ impl Agent {
             Agent::Registry => "registry",
             Agent::Cluster => "cluster",
             Agent::Gateway => "gateway",
+            Agent::Native => "native",
         }
     }
 }
@@ -153,14 +190,13 @@ fn xml_escape(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Agent launchd : relancé s'il s'arrête (10 s minimum entre deux lancements), démarré à
-/// l'ouverture de session.
+/// Agent launchd démarré à l'ouverture de session.
 pub fn render_plist(
     label: &str,
     args: &[String],
     env: &[(String, String)],
     log: &Path,
-    exit_timeout_secs: Option<u32>,
+    lifetime: Lifetime,
 ) -> String {
     let strings = |items: &[String]| {
         items
@@ -179,9 +215,19 @@ pub fn render_plist(
         })
         .collect::<String>();
     let log = xml_escape(&log.display().to_string());
-    let exit_timeout = exit_timeout_secs
-        .map(|secs| format!("\t<key>ExitTimeOut</key>\n\t<integer>{secs}</integer>\n"))
-        .unwrap_or_default();
+    let lifetime = match lifetime {
+        Lifetime::Kept { exit_timeout_secs } => {
+            let exit_timeout = exit_timeout_secs
+                .map(|secs| format!("\t<key>ExitTimeOut</key>\n\t<integer>{secs}</integer>\n"))
+                .unwrap_or_default();
+            format!(
+                "\t<key>KeepAlive</key>\n\t<true/>\n\t<key>ThrottleInterval</key>\n\t<integer>10</integer>\n{exit_timeout}"
+            )
+        }
+        Lifetime::Once { open_files } => format!(
+            "\t<key>SoftResourceLimits</key>\n\t<dict>\n\t\t<key>NumberOfFiles</key>\n\t\t<integer>{open_files}</integer>\n\t</dict>\n"
+        ),
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -197,11 +243,7 @@ pub fn render_plist(
 {env}	</dict>
 	<key>RunAtLoad</key>
 	<true/>
-	<key>KeepAlive</key>
-	<true/>
-	<key>ThrottleInterval</key>
-	<integer>10</integer>
-{exit_timeout}	<key>StandardOutPath</key>
+{lifetime}	<key>StandardOutPath</key>
 	<string>{log}</string>
 	<key>StandardErrorPath</key>
 	<string>{log}</string>
@@ -235,6 +277,7 @@ fn agent_args(paths: &OasysPaths, agent: Agent, options: &ServiceOptions) -> Vec
             args
         }
         Agent::Gateway => vec![oasys, "gateway".into(), "serve".into()],
+        Agent::Native => vec![oasys, "native".into(), "up".into()],
     }
 }
 
@@ -284,7 +327,6 @@ pub fn install(paths: &OasysPaths, options: &ServiceOptions) -> Result<()> {
     )?;
     for agent in Agent::ALL {
         let plist = plist_path(agent)?;
-        let exit_timeout = (agent == Agent::Cluster).then_some(CLUSTER_EXIT_TIMEOUT_SECS);
         std::fs::write(
             &plist,
             render_plist(
@@ -292,7 +334,7 @@ pub fn install(paths: &OasysPaths, options: &ServiceOptions) -> Result<()> {
                 &agent_args(paths, agent, options),
                 &agent_env(paths),
                 &log_path(paths, agent),
-                exit_timeout,
+                agent.lifetime(),
             ),
         )
         .with_context(|| format!("écriture de {}", plist.display()))?;
@@ -357,7 +399,8 @@ fn unload(agent: Agent) -> Result<()> {
     Ok(())
 }
 
-/// Décharge les agents (le cluster s'arrête proprement) et supprime leurs fichiers.
+/// Décharge les agents (le cluster s'arrête proprement) et supprime leurs fichiers. Les
+/// applications natives continuent : `oasys native down` les arrête.
 pub fn uninstall() -> Result<()> {
     for agent in Agent::ALL.iter().rev() {
         let plist = plist_path(*agent)?;
@@ -434,10 +477,13 @@ pub fn status(paths: &OasysPaths) -> Result<()> {
             .last_exit
             .map(|code| format!(", dernière sortie : {code}"))
             .unwrap_or_default();
+        let running = match (agent.lifetime(), state.pid) {
+            (Lifetime::Once { .. }, None) => "attend la prochaine ouverture de session",
+            _ => state.state.as_deref().unwrap_or("inconnu"),
+        };
         println!(
-            "  {:<20} {}{pid}{exit} — {}",
+            "  {:<20} {running}{pid}{exit} — {}",
             agent.label(),
-            state.state.as_deref().unwrap_or("inconnu"),
             log_path(paths, agent).display()
         );
     }
@@ -461,13 +507,36 @@ mod tests {
             &["/Users/me/.oasys/bin/oasys".into(), "a&b".into()],
             &[("PATH".into(), "/usr/bin".into())],
             Path::new("/tmp/cluster.log"),
-            Some(120),
+            Agent::Cluster.lifetime(),
         );
         assert!(plist.contains("<string>a&amp;b</string>"));
+        assert!(plist.contains("<key>KeepAlive</key>\n\t<true/>"));
         assert!(plist.contains("<key>ExitTimeOut</key>\n\t<integer>120</integer>"));
+        assert_valid(&plist);
+    }
+
+    #[test]
+    fn native_agent_runs_once_and_leaves_its_daemons() {
+        let args = agent_args(&paths(), Agent::Native, &ServiceOptions::default());
+        assert_eq!(args, ["/Users/me/.oasys/bin/oasys", "native", "up"]);
+        let plist = render_plist(
+            Agent::Native.label(),
+            &args,
+            &agent_env(&paths()),
+            &log_path(&paths(), Agent::Native),
+            Agent::Native.lifetime(),
+        );
+        // Relancé, il annulerait `oasys native down`.
+        assert!(!plist.contains("KeepAlive"));
+        assert!(plist.contains("<key>RunAtLoad</key>\n\t<true/>"));
+        assert!(plist.contains("<key>NumberOfFiles</key>\n\t\t<integer>65536</integer>"));
+        assert_valid(&plist);
+    }
+
+    fn assert_valid(plist: &str) {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("agent.plist");
-        std::fs::write(&file, &plist).unwrap();
+        std::fs::write(&file, plist).unwrap();
         let lint = Command::new("/usr/bin/plutil")
             .arg("-lint")
             .arg(&file)
