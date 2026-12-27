@@ -12,22 +12,51 @@ public enum PortForwardSession {
     /// Le même que `LOOPBACK_DSCP` dans `oasys-net` ; les deux bits de poids faible sont ceux d'ECN.
     static let loopbackTypeOfService: Int32 = 0x2f << 2
 
-    public static func connect(host: String, port: UInt16) throws -> FileHandle {
-        do {
-            return try connect(host: host, port: port, typeOfService: nil)
-        } catch let refused as VmdError {
-            do {
-                return try connect(host: host, port: port, typeOfService: loopbackTypeOfService)
-            } catch {
-                throw refused
+    /// Une VM répond en moins d'une milliseconde : au-delà, elle s'arrête ou n'a pas encore démarré.
+    public static let connectTimeout: Duration = .seconds(5)
+
+    /// Les tentatives attendent ici. Dans le pool de Swift, qui n'a qu'un thread par cœur, quelques
+    /// VM à l'arrêt suffiraient à figer tout le démon.
+    private static let connecting = DispatchQueue(label: "oasys.vmd.port-forward.connect", attributes: .concurrent)
+
+    public static func connect(
+        host: String, port: UInt16, timeout: Duration = connectTimeout
+    ) async throws -> FileHandle {
+        try await withCheckedThrowingContinuation { continuation in
+            connecting.async {
+                continuation.resume(
+                    with: Result {
+                        if let direct = try open(host: host, port: port, typeOfService: nil, timeout: timeout) {
+                            return direct
+                        }
+                        if let loopback = try open(
+                            host: host, port: port, typeOfService: loopbackTypeOfService, timeout: timeout)
+                        {
+                            return loopback
+                        }
+                        throw failure(host: host, port: port, code: ECONNREFUSED)
+                    })
             }
         }
     }
 
-    private static func connect(host: String, port: UInt16, typeOfService: Int32?) throws -> FileHandle {
+    private static func failure(host: String, port: UInt16, code: Int32) -> VmdError {
+        .failedPrecondition("connexion à \(host):\(port) impossible: \(String(cString: strerror(code)))")
+    }
+
+    /// `nil` si l'application refuse la connexion.
+    private static func open(
+        host: String, port: UInt16, typeOfService: Int32?, timeout: Duration
+    ) throws -> FileHandle? {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw VmdError.backend("socket(): \(String(cString: strerror(errno)))")
+        }
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            let message = String(cString: strerror(errno))
+            close(fd)
+            throw VmdError.backend("fcntl(O_NONBLOCK): \(message)")
         }
         if var typeOfService {
             guard setsockopt(fd, IPPROTO_IP, IP_TOS, &typeOfService, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
@@ -49,10 +78,22 @@ public enum PortForwardSession {
                 Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard status == 0 else {
-            let message = String(cString: strerror(errno))
+        var code = status == 0 ? 0 : errno
+        if code == EINPROGRESS {
+            var waiting = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let milliseconds = Int32(timeout / .milliseconds(1))
+            var size = socklen_t(MemoryLayout<Int32>.size)
+            switch poll(&waiting, 1, milliseconds) {
+            case 0: code = ETIMEDOUT
+            case 1...: getsockopt(fd, SOL_SOCKET, SO_ERROR, &code, &size)
+            default: code = errno
+            }
+        }
+        guard code == 0, fcntl(fd, F_SETFL, flags) == 0 else {
+            if code == 0 { code = errno }
             close(fd)
-            throw VmdError.failedPrecondition("connexion à \(host):\(port) impossible: \(message)")
+            if code == ECONNREFUSED { return nil }
+            throw failure(host: host, port: port, code: code)
         }
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
@@ -70,7 +111,7 @@ public enum PortForwardSession {
         guard let nic = spec.nics.first, let address = nic.addressCidr.split(separator: "/").first else {
             throw VmdError.failedPrecondition("vm \(spec.id) sans adresse réseau")
         }
-        let connection = StreamConnection(try connect(host: String(address), port: UInt16(open.port)))
+        let connection = StreamConnection(try await connect(host: String(address), port: UInt16(open.port)))
         defer { connection.close() }
         let (incoming, continuation) = AsyncStream<Data>.makeStream()
         connection.pump(onData: { continuation.yield($0) }, onEnd: { continuation.finish() })
