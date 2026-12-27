@@ -112,26 +112,39 @@ public enum PortForwardSession {
             throw VmdError.failedPrecondition("vm \(spec.id) sans adresse réseau")
         }
         let connection = StreamConnection(try await connect(host: String(address), port: UInt16(open.port)))
-        defer { connection.close() }
         let (incoming, continuation) = AsyncStream<Data>.makeStream()
         connection.pump(onData: { continuation.yield($0) }, onEnd: { continuation.finish() })
-        let downstream = Task {
-            for await data in incoming {
-                try await response.write(.with { $0.kind = .data(data) })
+        try await withThrowingTaskGroup(of: Side.self) { group in
+            // Interrompt le sens encore actif, y compris une écriture bloquée vers le pod.
+            defer {
+                group.cancelAll()
+                connection.close()
             }
-        }
-        do {
-            while let chunk = try await requests.next() {
-                guard case .data(let data) = chunk.kind else {
-                    throw VmdError.invalidArgument("port-forward : message client inattendu")
+            group.addTask {
+                for await data in incoming {
+                    try await response.write(.with { $0.kind = .data(data) })
                 }
-                try connection.write(data)
+                return .pod
             }
-            connection.finishWriting()
-            try await downstream.value
-        } catch {
-            downstream.cancel()
-            throw error
+            group.addTask {
+                while let chunk = try await requests.next() {
+                    guard case .data(let data) = chunk.kind else {
+                        throw VmdError.invalidArgument("port-forward : message client inattendu")
+                    }
+                    try connection.write(data)
+                }
+                connection.finishWriting()
+                return .client
+            }
+            // Le client peut finir d'envoyer avant d'avoir tout reçu. Quand c'est le pod qui
+            // ferme, le flux se termine aussitôt : le client garderait sinon une connexion morte.
+            while let finished = try await group.next(), finished != .pod {}
         }
+    }
+
+    /// Côté qui a fini d'envoyer.
+    private enum Side {
+        case client
+        case pod
     }
 }
