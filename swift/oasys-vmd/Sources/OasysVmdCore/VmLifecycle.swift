@@ -122,11 +122,8 @@ public final class ContainerizationMachine: Machine {
     public var hostPid: Int32? { pid.value }
 
     public func start() async throws {
-        let before = VirtualizationProcesses.list()
-        try await VirtualizationProcesses.startLock.withLock {
-            try await instance.start()
-        }
-        pid.value = VirtualizationProcesses.list().subtracting(before).min()
+        try await instance.start()
+        pid.value = spec.disks.first { !$0.readOnly }.flatMap { VirtualizationProcesses.owner(ofDisk: $0.hostPath) }
         try await withAgent { agent in
             try await agent.standardSetup()
             // La racine de la VM est l'initfs, en lecture seule ; les partages gardent pourtant

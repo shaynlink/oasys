@@ -117,4 +117,16 @@ private final class BalloonMachine: Machine {
         #expect(VirtualizationProcesses.isVirtualMachine(executable: xpc))
         #expect(!VirtualizationProcesses.isVirtualMachine(executable: "/usr/bin/true"))
     }
+
+    @Test func aProcessIsFoundByTheFileItKeepsOpen() throws {
+        let directory = FileManager.default.temporaryDirectory
+        let files = ["a", "b"].map { directory.appendingPathComponent("oasys-\(UUID().uuidString)-\($0)") }
+        defer { for file in files { try? FileManager.default.removeItem(at: file) } }
+        for file in files { try Data().write(to: file) }
+        let handle = try FileHandle(forUpdating: files[0])
+        defer { try? handle.close() }
+        #expect(VirtualizationProcesses.holds(pid: getpid(), file: files[0].path))
+        #expect(!VirtualizationProcesses.holds(pid: getpid(), file: files[1].path))
+        #expect(!VirtualizationProcesses.holds(pid: getpid(), file: files[0].path + "-absent"))
+    }
 }

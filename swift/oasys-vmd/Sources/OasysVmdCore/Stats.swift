@@ -3,40 +3,9 @@ import Darwin
 import Foundation
 import Synchronization
 
-/// Verrou asynchrone FIFO (sérialise les démarrages de VM pour attribuer le bon PID XPC).
-public actor AsyncLock {
-    private var locked = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-
-    public init() {}
-
-    public func withLock<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T {
-        await acquire()
-        defer { release() }
-        return try await body()
-    }
-
-    private func acquire() async {
-        if !locked {
-            locked = true
-            return
-        }
-        await withCheckedContinuation { waiters.append($0) }
-    }
-
-    private func release() {
-        if waiters.isEmpty {
-            locked = false
-        } else {
-            waiters.removeFirst().resume()
-        }
-    }
-}
-
 /// Processus XPC `com.apple.Virtualization.VirtualMachine` (un par VM démarrée).
 public enum VirtualizationProcesses {
     public static let processName = "com.apple.Virtualization.VirtualMachine"
-    public static let startLock = AsyncLock()
 
     public static func list() -> Set<Int32> {
         let capacity = proc_listallpids(nil, 0)
@@ -62,6 +31,34 @@ public enum VirtualizationProcesses {
 
     static func isVirtualMachine(executable: String) -> Bool {
         executable.hasSuffix("/\(processName)")
+    }
+
+    /// Processus de la VM qui utilise ce disque. Il le garde ouvert, et aucune autre VM n'a le même
+    /// en écriture : l'attribution reste exacte quand plusieurs démons démarrent des VM ensemble.
+    public static func owner(ofDisk path: String) -> Int32? {
+        list().first { holds(pid: $0, file: path) }
+    }
+
+    static func holds(pid: Int32, file path: String) -> Bool {
+        var wanted = stat()
+        guard stat(path, &wanted) == 0 else { return false }
+        let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard size > 0 else { return false }
+        var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / MemoryLayout<proc_fdinfo>.stride)
+        let filled = descriptors.withUnsafeMutableBytes { buffer in
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, buffer.baseAddress, Int32(buffer.count))
+        }
+        guard filled > 0 else { return false }
+        return descriptors.prefix(Int(filled) / MemoryLayout<proc_fdinfo>.stride).contains { descriptor in
+            guard descriptor.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) else { return false }
+            var info = vnode_fdinfo()
+            let length = Int32(MemoryLayout<vnode_fdinfo>.size)
+            guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEINFO, &info, length) == length else {
+                return false
+            }
+            let file = info.pvi.vi_stat
+            return file.vst_ino == wanted.st_ino && file.vst_dev == UInt32(bitPattern: wanted.st_dev)
+        }
     }
 
     /// Empreinte mémoire physique et énergie cumulée (nJ) du processus XPC d'une VM.
