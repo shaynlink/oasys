@@ -1,5 +1,6 @@
 //! What an environment must run, compiled from its manifest: the only thing the supervisor reads.
 
+use super::runners::{self, RunnerSpec};
 use super::{postgres, valkey};
 use crate::config::{
     DevCacheConfig, EgressPolicy, Manifest, NetworkMode, WorkloadConfig, WorkloadReadinessConfig,
@@ -32,6 +33,8 @@ pub struct EnvironmentSpec {
     /// What `oasys gateway serve` sends to the applications, by host name.
     pub routes: BTreeMap<String, RouteSpec>,
     pub apps: BTreeMap<String, AppSpec>,
+    #[serde(default)]
+    pub runners: BTreeMap<String, RunnerSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +74,10 @@ pub struct AppSpec {
     /// Contents by name, readable in `FILES`. Only a shared service has some.
     #[serde(default)]
     pub files: BTreeMap<String, String>,
+    /// A CI job: runs once, with every right on its machine. Left out of the fingerprint of the
+    /// others, which this field must not restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub job: bool,
 }
 
 /// Directory of the machine holding the files of its specification.
@@ -135,13 +142,7 @@ fn unsupported(manifest: &Manifest) -> Vec<String> {
             found.push(format!("app {} : strategy.max_unavailable = 0", app.name));
         }
     }
-    found.extend(
-        manifest
-            .ci
-            .runners
-            .iter()
-            .map(|r| format!("runner {}", r.name)),
-    );
+    found.extend(manifest.ci.runners.iter().filter_map(runners::unsupported));
     if !manifest.network.inter_namespaces.is_empty() {
         found.push("network.inter_namespaces".into());
     }
@@ -209,17 +210,38 @@ pub fn compile(
             .collect();
         secrets.insert(SERVICE_CREDENTIALS.into(), variables);
     }
+    let runners = manifest
+        .ci
+        .runners
+        .iter()
+        .map(|runner| {
+            if manifest.workloads.iter().any(|app| app.name == runner.name) {
+                bail!("runner {} : une app porte déjà ce nom", runner.name);
+            }
+            let spec = RunnerSpec::compile(runner, &secrets)
+                .with_context(|| format!("runner {}", runner.name))?;
+            Ok((runner.name.clone(), spec))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    // Same meaning as on Kubernetes, where the strict mode never opens the Internet.
+    let egress = match (manifest.network.egress, manifest.network.mode) {
+        (EgressPolicy::AllowAll, NetworkMode::Strict) => EgressPolicy::DnsOnly,
+        (egress, _) => egress,
+    };
+    if !runners.is_empty() && egress != EgressPolicy::AllowAll {
+        bail!(
+            "un runner doit joindre GitHub : ajoute mode = \"local\" et egress = \"allow-all\" au \
+             bloc network"
+        );
+    }
     let services = &manifest.services;
     let postgres = services.postgres.as_ref().is_some_and(|s| s.enabled);
     let valkey = services.redis.as_ref().is_some_and(|s| s.enabled);
     Ok(EnvironmentSpec {
         project: manifest.project.clone(),
         environment: manifest.environment.clone(),
-        // Same meaning as on Kubernetes, where the strict mode never opens the Internet.
-        egress: match (manifest.network.egress, manifest.network.mode) {
-            (EgressPolicy::AllowAll, NetworkMode::Strict) => EgressPolicy::DnsOnly,
-            (egress, _) => egress,
-        },
+        egress,
+        runners,
         services: [
             (postgres, postgres::APP, POSTGRES_PORT),
             (valkey, valkey::APP, VALKEY_PORT),
@@ -292,6 +314,7 @@ fn compile_app(
             .map_or_else(Vec::new, |dev| dev.caches.clone()),
         data: None,
         files: BTreeMap::new(),
+        job: false,
     })
 }
 
@@ -357,6 +380,8 @@ pub fn diff(current: Option<&EnvironmentSpec>, wanted: &EnvironmentSpec) -> Proj
         unchanged: 0,
     };
     let none = BTreeMap::new();
+    let no_runner = BTreeMap::new();
+    let runners = current.map_or(&no_runner, |current| &current.runners);
     let no_route = BTreeMap::new();
     let routes = current.map_or(&no_route, |current| &current.routes);
     let running = current.map_or(&none, |current| &current.apps);
@@ -392,6 +417,20 @@ pub fn diff(current: Option<&EnvironmentSpec>, wanted: &EnvironmentSpec) -> Proj
     {
         plan.pending(Action::Delete, format!("app/{name}"), Vec::new());
     }
+    for (name, runner) in &wanted.runners {
+        let resource = format!("runner/{name}");
+        match runners.get(name) {
+            None => plan.pending(Action::Create, resource, Vec::new()),
+            Some(before) if before == runner => plan.unchanged += 1,
+            Some(before) => plan.pending(Action::Update, resource, changed_fields(before, runner)),
+        }
+    }
+    for name in runners
+        .keys()
+        .filter(|name| !wanted.runners.contains_key(*name))
+    {
+        plan.pending(Action::Delete, format!("runner/{name}"), Vec::new());
+    }
     for (host, route) in &wanted.routes {
         let resource = format!("route/{host}");
         let target = |route: &RouteSpec| {
@@ -417,7 +456,7 @@ pub fn diff(current: Option<&EnvironmentSpec>, wanted: &EnvironmentSpec) -> Proj
 }
 
 /// Paths of the fields that differ, down to the names of variables but never their values.
-fn changed_fields(before: &AppSpec, after: &AppSpec) -> Vec<String> {
+fn changed_fields<T: Serialize>(before: &T, after: &T) -> Vec<String> {
     fn walk(path: &str, before: &Value, after: &Value, found: &mut Vec<String>) {
         if before == after {
             return;
@@ -438,7 +477,8 @@ fn changed_fields(before: &AppSpec, after: &AppSpec) -> Vec<String> {
             walk(&path, &value(before), &value(after), found);
         }
     }
-    let json = |app| serde_json::to_value(app).expect("a specification always serializes to JSON");
+    let json =
+        |spec| serde_json::to_value(spec).expect("a specification always serializes to JSON");
     let mut found = Vec::new();
     walk("", &json(before), &json(after), &mut found);
     found
@@ -596,6 +636,33 @@ router "hooks" {
                 .action,
             Action::Delete
         );
+    }
+
+    #[test]
+    fn runners_need_the_internet_and_a_secret() {
+        let compile = |network: &str, runner: &str| {
+            let body = format!(
+                "{network}\nsecret \"github\" {{\n from_env_file = \".env\"\n keys = [\"github_token\"]\n}}\n\
+                 runner \"ci\" {{\n github_url = \"https://github.com/acme/app\"\n {runner}\n}}\n"
+            );
+            let token = BTreeMap::from([("github_token".to_string(), "hidden".to_string())]);
+            compile(&manifest(&body), vec![("github".into(), token)], Vec::new())
+                .map_err(|error| format!("{error:#}"))
+        };
+        let open = "network {\n mode = \"local\"\n egress = \"allow-all\"\n}";
+        let linux = "secret = \"github\"\n mode = \"linux-dind\"";
+        let environment = compile(open, linux).ok().unwrap();
+        assert_eq!(environment.runners["ci"].max, 2);
+        let mut before = environment.clone();
+        before.runners.get_mut("ci").unwrap().max = 1;
+        let plan = diff(Some(&before), &environment);
+        assert_eq!(plan.changes[0].details, ["max"]);
+        assert!(!plan.to_string().contains("hidden"));
+
+        let error = |network, runner| compile(network, runner).err().unwrap();
+        assert!(error("", linux).contains("allow-all"));
+        assert!(error(open, "secret = \"other\"\n mode = \"linux-dind\"").contains("other"));
+        assert!(error(open, "secret = \"github\"\n mode = \"darwin\"").contains("mode darwin"));
     }
 
     #[test]

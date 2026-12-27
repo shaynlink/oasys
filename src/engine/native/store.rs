@@ -1,5 +1,6 @@
 //! Files of the native engine, under `~/.oasys/native`, and the status its supervisor publishes.
 
+use super::runners::Record;
 use super::spec::EnvironmentSpec;
 use crate::cri_infra::CriLayout;
 use crate::state::OasysPaths;
@@ -37,7 +38,7 @@ impl Layout {
     }
 
     pub fn ensure(&self) -> Result<()> {
-        for name in ["run", "logs", "environments"] {
+        for name in ["run", "logs", "environments", "runners"] {
             create_dir(&self.daemons.dir(name))?;
         }
         Ok(())
@@ -169,6 +170,44 @@ impl Layout {
         remove(fs::remove_file(self.environment_file(namespace)))
     }
 
+    fn runner_file(&self, namespace: &str, runner: &str) -> PathBuf {
+        self.daemons
+            .dir("runners")
+            .join(format!("{}.json", app_key(namespace, runner)))
+    }
+
+    /// What the supervisor remembers of each runner, by namespace and name.
+    pub fn runners(&self) -> Result<BTreeMap<(String, String), Record>> {
+        let mut runners = BTreeMap::new();
+        for entry in fs::read_dir(self.daemons.dir("runners"))? {
+            let path = entry?.path();
+            let Some((namespace, name)) = path
+                .file_name()
+                .and_then(|name| name.to_str()?.strip_suffix(".json")?.split_once('.'))
+            else {
+                continue;
+            };
+            let record = serde_json::from_slice(&fs::read(&path)?)
+                .with_context(|| format!("runner illisible : {}", path.display()))?;
+            runners.insert((namespace.to_string(), name.to_string()), record);
+        }
+        Ok(runners)
+    }
+
+    /// Holds secrets, and is replaced in one step, like an environment.
+    pub fn write_runner(&self, namespace: &str, runner: &str, record: &Record) -> Result<()> {
+        let path = self.runner_file(namespace, runner);
+        let mut file = tempfile::NamedTempFile::new_in(self.daemons.dir("runners"))?;
+        file.write_all(&serde_json::to_vec(record)?)?;
+        file.persist(&path)
+            .with_context(|| format!("écriture de {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn remove_runner(&self, namespace: &str, runner: &str) -> Result<bool> {
+        remove(fs::remove_file(self.runner_file(namespace, runner)))
+    }
+
     /// Rewritten in place: the machines mount this very file.
     pub fn write_hosts(&self, namespace: &str, hosts: &str) -> Result<()> {
         let directory = self.network(namespace);
@@ -178,6 +217,14 @@ impl Layout {
         }
         create_dir(&directory)?;
         fs::write(&path, hosts).with_context(|| format!("écriture de {}", path.display()))
+    }
+
+    /// The machines of a job mount this file even when their environment is gone.
+    pub fn ensure_hosts(&self, namespace: &str) -> Result<()> {
+        if self.network(namespace).join("hosts").is_file() {
+            return Ok(());
+        }
+        self.write_hosts(namespace, "127.0.0.1 localhost\n::1 localhost\n")
     }
 
     /// What the supervisor reports, `None` when it does not run.
@@ -239,6 +286,24 @@ pub struct Status {
     pub problem: Option<String>,
     /// By `app_key`.
     pub apps: BTreeMap<String, AppStatus>,
+    /// By `app_key`.
+    #[serde(default)]
+    pub runners: BTreeMap<String, RunnerStatus>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerStatus {
+    pub namespace: String,
+    pub runner: String,
+    /// Specification this status is about.
+    pub fingerprint: String,
+    /// Whether GitHub tells it about new jobs.
+    pub connected: bool,
+    /// Why it is not connected, or why its last machine failed.
+    pub problem: Option<String>,
+    /// Jobs waiting for a machine or running.
+    pub assigned: u32,
+    pub machines: u32,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +360,7 @@ mod tests {
             services: BTreeMap::new(),
             routes: BTreeMap::new(),
             apps: BTreeMap::new(),
+            runners: BTreeMap::new(),
         };
         assert!(layout.environment("demo-dev").unwrap().is_none());
         layout.write_environment("demo-dev", &environment).unwrap();

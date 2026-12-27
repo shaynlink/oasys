@@ -115,6 +115,7 @@ fn application(image: &str, command: &[&str], memory_mib: u64, readiness: Readin
         caches: Vec::new(),
         data: None,
         files: BTreeMap::new(),
+        job: false,
     }
 }
 

@@ -5,13 +5,15 @@
 use super::machine::{App, Host, ensure_vmd};
 use super::network::{Policy, hosts, ruleset};
 use super::ports::probe;
+use super::runners::{End, Order, Pool, Record, declared};
 use super::spec::{EnvironmentSpec, Readiness};
 use super::store::{AppStatus, Layout, Phase, Status, app_key, current_build};
+use crate::config::EgressPolicy;
 use crate::platform::PLATFORM_NAMESPACE;
 use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
 use oasys_cri_state::CriStore;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -31,6 +33,10 @@ const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// An application that ran this long starts over with the shortest delay.
 const STABLE: Duration = Duration::from_secs(60);
+/// A job whose machine does not start is given up: GitHub gives it to another one.
+const JOB_ATTEMPTS: u32 = 3;
+/// `oasys native down` waits a little longer than that.
+const LEAVE_LIMIT: Duration = Duration::from_secs(7);
 
 #[derive(Clone)]
 struct Board(Arc<Mutex<Status>>);
@@ -71,6 +77,14 @@ struct Supervised {
     address: Ipv4Addr,
     stop: watch::Sender<bool>,
     ruleset: watch::Sender<String>,
+    /// Key of the runner it takes a job for.
+    runner: Option<String>,
+    task: JoinHandle<End>,
+}
+
+struct SupervisedPool {
+    pool: Pool,
+    order: watch::Sender<Order>,
     task: JoinHandle<()>,
 }
 
@@ -84,6 +98,7 @@ struct Supervisor {
     /// Whether machines nobody wants any more have been looked for.
     swept: bool,
     apps: BTreeMap<String, Supervised>,
+    pools: BTreeMap<String, SupervisedPool>,
 }
 
 pub fn serve(paths: &OasysPaths) -> Result<()> {
@@ -108,6 +123,7 @@ pub fn serve(paths: &OasysPaths) -> Result<()> {
         host: None,
         swept: false,
         apps: BTreeMap::new(),
+        pools: BTreeMap::new(),
     };
     runtime.block_on(supervisor.run())
 }
@@ -126,8 +142,8 @@ impl Supervisor {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = terminate.recv() => return Ok(()),
-                _ = interrupt.recv() => return Ok(()),
+                _ = terminate.recv() => break,
+                _ = interrupt.recv() => break,
                 _ = tick.tick() => {}
             }
             let problem = self
@@ -147,6 +163,112 @@ impl Supervisor {
                 status.problem = problem;
             }
         }
+        self.leave_github().await;
+        Ok(())
+    }
+
+    /// Stops listening to GitHub, for the next supervisor to be able to at once.
+    async fn leave_github(&mut self) {
+        for pool in self.pools.values() {
+            pool.order.send_replace(Order::Pause);
+        }
+        let ends = async {
+            for pool in self.pools.values_mut() {
+                let _ = (&mut pool.task).await;
+            }
+        };
+        if tokio::time::timeout(LEAVE_LIMIT, ends).await.is_err() {
+            eprintln!("GitHub ne répond pas, il gardera la place des runners quelques minutes");
+        }
+    }
+
+    /// Runs one pool per declared runner, and closes the others.
+    fn follow_runners(&mut self, environments: &BTreeMap<String, EnvironmentSpec>) -> Result<()> {
+        let declared = declared(environments);
+        for pool in self.pools.values() {
+            let key = (pool.pool.namespace.clone(), pool.pool.name.clone());
+            let spec = pool.pool.spec();
+            let order = match declared.get(&key) {
+                Some(wanted) if *wanted == spec => continue,
+                Some(wanted) if wanted.github_url == spec.github_url => Order::Pause,
+                _ => Order::Close,
+            };
+            // A closed pool does not come back: another one follows it.
+            pool.order.send_if_modified(|current| {
+                let changed = *current == Order::Run;
+                if changed {
+                    *current = order;
+                }
+                changed
+            });
+        }
+        self.pools.retain(|_, pool| !pool.task.is_finished());
+        let mut recorded = self.layout.runners()?;
+        let mut start = |namespace: &str, name: &str, record, order| {
+            let key = app_key(namespace, name);
+            if self.pools.contains_key(&key) {
+                return;
+            }
+            let pool = Pool::new(&self.layout, namespace, name, record);
+            let (order, orders) = watch::channel(order);
+            let task = tokio::spawn(pool.clone().run(orders));
+            self.pools.insert(key, SupervisedPool { pool, order, task });
+        };
+        for ((namespace, name), spec) in declared {
+            match recorded.remove(&(namespace.clone(), name.clone())) {
+                // The runner of the previous address must leave first.
+                Some(record) if record.spec.github_url != spec.github_url => {
+                    start(&namespace, &name, record, Order::Close);
+                }
+                Some(record) => {
+                    start(&namespace, &name, record.with(spec), Order::Run);
+                }
+                None => start(&namespace, &name, Record::new(spec), Order::Run),
+            }
+        }
+        for ((namespace, name), record) in recorded {
+            start(&namespace, &name, record, Order::Close);
+        }
+        let status = self
+            .pools
+            .iter()
+            .map(|(key, pool)| (key.clone(), pool.pool.status()))
+            .collect();
+        self.board.lock().runners = status;
+        Ok(())
+    }
+
+    /// Machines the runners ask for, with the key of their runner.
+    fn jobs(&self, host: &Host) -> Result<Vec<(App, String)>> {
+        let mut jobs = Vec::new();
+        for (runner, pool) in &self.pools {
+            for (name, spec) in pool.pool.machines() {
+                let namespace = pool.pool.namespace.clone();
+                let app = App {
+                    address: host.address(&app_key(&namespace, &name))?,
+                    fingerprint: spec.fingerprint(),
+                    namespace,
+                    name,
+                    spec,
+                };
+                jobs.push((app, runner.clone()));
+            }
+        }
+        Ok(jobs)
+    }
+
+    /// A job does not outlive its machine: those that ran without a supervisor and are gone will
+    /// not come back.
+    async fn end_lost_jobs(&self, host: &Host) -> Result<()> {
+        let machines = host.machines().await?;
+        for pool in self.pools.values() {
+            for (name, _) in pool.pool.machines() {
+                if !machines.contains(&app_key(&pool.pool.namespace, &name)) {
+                    pool.pool.end(&name, End::Done)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn host(&mut self) -> Result<Arc<Host>> {
@@ -166,6 +288,10 @@ impl Supervisor {
     async fn reconcile(&mut self) -> Result<()> {
         let environments = self.layout.environments()?;
         let host = self.host().await?;
+        self.follow_runners(&environments)?;
+        if !self.swept {
+            self.end_lost_jobs(&host).await?;
+        }
         let mut addresses = BTreeMap::new();
         for (namespace, environment) in &environments {
             for name in environment.apps.keys() {
@@ -194,8 +320,14 @@ impl Supervisor {
                     spec: spec.clone(),
                 };
                 let policy = policy(namespace, name, &environments, &addresses);
-                wanted.insert(app.key(), (app, ruleset(&policy, host.gateway())));
+                let rules = ruleset(&policy, host.gateway());
+                wanted.insert(app.key(), (app, rules, None));
             }
+        }
+        for (job, runner) in self.jobs(&host)? {
+            self.layout.ensure_hosts(&job.namespace)?;
+            let rules = ruleset(&job_policy(job.address), host.gateway());
+            wanted.insert(job.key(), (job, rules, Some(runner)));
         }
         if !self.swept {
             remove_orphans(&host, &wanted).await?;
@@ -204,7 +336,7 @@ impl Supervisor {
 
         for (key, app) in &self.apps {
             match wanted.get(key) {
-                Some((next, ruleset))
+                Some((next, ruleset, _))
                     if next.fingerprint == app.fingerprint && next.address == app.address =>
                 {
                     app.ruleset.send_if_modified(|current| {
@@ -226,16 +358,28 @@ impl Supervisor {
             .filter(|(_, app)| app.task.is_finished())
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
+        let mut ended = BTreeSet::new();
         for key in over {
-            if let Some(app) = self.apps.remove(&key)
-                && !wanted.contains_key(&key)
-            {
-                self.board.lock().apps.remove(&key);
-                host.forget(&app.namespace, &app.name)?;
+            let Some(app) = self.apps.remove(&key) else {
+                continue;
+            };
+            if let Some(runner) = &app.runner {
+                let end = app.task.await.unwrap_or(End::Done);
+                if let Some(pool) = self.pools.get(runner) {
+                    if matches!(end, End::Failed(_)) {
+                        host.keep_log(&app.namespace, &app.name, &pool.pool.name)?;
+                    }
+                    pool.pool.end(&app.name, end)?;
+                }
+                ended.insert(key.clone());
+            } else if wanted.contains_key(&key) {
+                continue;
             }
+            self.board.lock().apps.remove(&key);
+            host.forget(&app.namespace, &app.name)?;
         }
-        for (key, (app, rules)) in wanted {
-            if self.apps.contains_key(&key) {
+        for (key, (app, rules, runner)) in wanted {
+            if self.apps.contains_key(&key) || ended.contains(&key) {
                 continue;
             }
             let (stop, stopped) = watch::channel(false);
@@ -249,6 +393,7 @@ impl Supervisor {
                     address: app.address,
                     stop,
                     ruleset,
+                    runner,
                     task: tokio::spawn(supervise(
                         host.clone(),
                         app,
@@ -281,6 +426,16 @@ fn visible<'a>(
         let address = addresses.get(&(namespace.to_string(), app.clone()))?;
         Some((namespace, app.as_str(), *address))
     })
+}
+
+/// A job may run code from anyone who can open a pull request: it reaches the Internet, and none of
+/// the applications.
+fn job_policy(address: Ipv4Addr) -> Policy {
+    Policy {
+        peers: vec![address],
+        egress: EgressPolicy::AllowAll,
+        ..Default::default()
+    }
 }
 
 fn policy(
@@ -369,33 +524,40 @@ async fn supervise(
     board: Board,
     mut stop: watch::Receiver<bool>,
     ruleset: watch::Receiver<String>,
-) {
+) -> End {
     let mut backoff = MIN_BACKOFF;
-    loop {
+    let mut attempts = 0;
+    let result = loop {
         let started = Instant::now();
         let end = tokio::select! {
             biased;
-            () = requested(&mut stop) => break,
+            () = requested(&mut stop) => break End::Done,
             end = run(&host, &app, &board, ruleset.clone()) => end,
         };
         if started.elapsed() > STABLE {
             backoff = MIN_BACKOFF;
         }
-        let reason = match end {
-            Ok(code) => format!("terminée avec le code {code}"),
-            Err(error) => format!("{error:#}"),
+        attempts += 1;
+        let (over, reason) = match end {
+            Ok(0) if app.spec.job => break End::Done,
+            Ok(code) => (true, format!("terminée avec le code {code}")),
+            Err(error) => (attempts == JOB_ATTEMPTS, format!("{error:#}")),
         };
+        if app.spec.job && over {
+            break End::Failed(reason);
+        }
         board.set(&app, Phase::Failing, reason);
         // Nothing of a failed machine is worth taking back: the next attempt starts a new one.
         host.stop_surely(&app.key()).await;
         tokio::select! {
             biased;
-            () = requested(&mut stop) => break,
+            () = requested(&mut stop) => break End::Done,
             () = tokio::time::sleep(backoff) => {}
         }
         backoff = (backoff * 2).min(MAX_BACKOFF);
-    }
+    };
     host.stop_surely(&app.key()).await;
+    result
 }
 
 /// Runs the application once, until it ends by itself, and returns its exit code.
@@ -407,7 +569,10 @@ async fn run(
 ) -> Result<i32> {
     let rules = ruleset.borrow_and_update().clone();
     if host.is_running(app).await? {
-        host.apply_ruleset(app, &rules).await?;
+        // The rules of a job never change, and setting them again would erase those of Docker.
+        if !app.spec.job {
+            host.apply_ruleset(app, &rules).await?;
+        }
     } else {
         host.stop_surely(&app.key()).await;
         host.boot(app, &rules, |step| board.set(app, Phase::Starting, step))
@@ -430,7 +595,7 @@ async fn run(
     loop {
         tokio::select! {
             code = &mut end => return code,
-            Ok(()) = ruleset.changed() => {
+            Ok(()) = ruleset.changed(), if !app.spec.job => {
                 let rules = ruleset.borrow_and_update().clone();
                 host.apply_ruleset(app, &rules).await?;
             }
@@ -507,6 +672,7 @@ mod tests {
                 .iter()
                 .map(|name| (name.to_string(), app("x").spec))
                 .collect(),
+            runners: BTreeMap::new(),
         };
         let environments = BTreeMap::from([
             ("one".to_string(), environment(&[("db", 5432)], &["api"])),

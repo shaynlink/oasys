@@ -59,6 +59,8 @@ const GUEST_DATA: &str = "/run/oasys/data";
 const GUEST_FILES: &str = "/run/oasys/files";
 const GUEST_NETWORK: &str = "/run/oasys/network";
 const GUEST_WORKSPACE: &str = "/run/oasys/workspace";
+/// Where oasys-vmd mounts the tools disk.
+const GUEST_NFT: &str = "/run/oasys/tools/nft";
 /// Apparent size of a cache or data disk: a sparse file.
 const DISK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -503,6 +505,10 @@ impl Host {
             let source = format!("{GUEST_DATA}/{DATA_DIRECTORY}");
             mounts.push(mount(source, target, false));
         }
+        if app.spec.job {
+            // Docker sets up its networks with it, and the image has none.
+            mounts.push(mount(GUEST_NFT.into(), "/usr/local/sbin/nft", true));
+        }
         let user = image.config.user();
         proto::ProcessSpec {
             vm_id: app.key(),
@@ -525,6 +531,7 @@ impl Host {
                 .display()
                 .to_string(),
             hostname: app.name.clone(),
+            privileged: app.spec.job,
             ..Default::default()
         }
     }
@@ -602,6 +609,19 @@ impl Host {
             }
             tokio::time::sleep(RETRY).await;
         }
+    }
+
+    /// Keeps the log of a machine that failed as the log of its runner.
+    pub fn keep_log(&self, namespace: &str, job: &str, runner: &str) -> Result<()> {
+        let log = self.layout.app_log(namespace, job);
+        let kept = self.layout.app_log(namespace, runner);
+        if log.is_file()
+            && let Some(directory) = kept.parent()
+        {
+            create_dir(directory)?;
+            fs::rename(&log, &kept)?;
+        }
+        Ok(())
     }
 
     /// Drops what a removed application leaves: address, caches and logs.

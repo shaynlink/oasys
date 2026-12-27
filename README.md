@@ -405,8 +405,8 @@ the VM-less Darwin runtime with trusted code: it shares the host network.
 
 `engine = "native"` runs each application of the manifest in a micro-VM managed
 by Oasys itself. It is experimental, and limited to applications, routes, tunnels,
-PostgreSQL and Valkey for now: a manifest that enables another shared service, or
-declares runners, metrics or several replicas, is refused with the list of what is
+Linux runners, PostgreSQL and Valkey for now: a manifest that enables another shared service, or
+declares metrics or several replicas, is refused with the list of what is
 missing.
 
 ```hcl
@@ -473,6 +473,37 @@ site. `oasys device enroll` works too. The application receives `X-Forwarded-Use
 `X-Forwarded-Email`, which a visitor cannot forge through the gateway. A port opened by
 `network.local` bypasses the sign-in. Accounts are separate from those of a cluster, and
 Oasys does not back them up. The Kubernetes engine refuses `sso = true`.
+
+A `runner` takes the jobs of GitHub Actions that ask for `runs-on: <name>`:
+
+```hcl
+network {
+  mode   = "local"
+  egress = "allow-all"
+}
+
+secret "github" {
+  from_env_file = ".env"
+  keys          = ["github_token"]
+}
+
+runner "my-mac" {
+  github_url = "https://github.com/acme/app"
+  secret     = "github"
+  mode       = "linux-dind"
+  max        = 2
+}
+```
+
+GitHub announces a job, Oasys starts a VM for it, with Docker inside, and deletes the VM
+afterwards; between jobs nothing runs, unless `min` says so. A job gets up to 4 CPUs and 8 GiB
+of memory, reaches the Internet, and none of your applications. It can reach the Mac itself:
+on a public repository, require approval for workflows from forks. The token needs the right to
+administer the repository; the keys of a GitHub App work too (`github_app_id`,
+`github_app_installation_id`, `github_app_private_key`, on one line with `\n`). The image is
+downloaded for the first job, which waits for it. `oasys native logs shop-dev/my-mac` shows
+the last machine that failed. Only `linux-dind` exists here: the macOS, Windows, Darwin and
+`linux-kubernetes` modes still need the cluster.
 
 `oasys dev` shows what the applications write, on both engines. After a failed build it
 waits for a change, or 30 seconds, before trying again.

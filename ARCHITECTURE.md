@@ -160,7 +160,14 @@ is retried after 1 to 30 seconds.
   `@mail.oasys` address within five seconds, the task of a CronJob on Kubernetes.
   `native down` stops the data servers last: a Pocket ID that cannot sign off refuses to
   start again for about a minute, which still happens after a crash.
-- **Missing.** Other shared services, runners, metrics, replicas and
+- **Runners.** The supervisor listens to GitHub's scale sets itself, in place of ARC
+  ([`github.rs`](src/engine/native/github.rs), [`runners.rs`](src/engine/native/runners.rs)):
+  the connection goes out, so no port is open. Each job gets a machine of its own, where the
+  official image runs its own dockerd. The machines are recorded in `~/.oasys/native/runners`:
+  a job goes on while another supervisor replaces this one. A machine is only withdrawn once
+  GitHub confirms that it has no job. After a crash, GitHub refuses a new listener for a few
+  minutes, and the engine tries again until then.
+- **Missing.** Other shared services, metrics, replicas and
   zero-downtime updates are refused by name, never ignored.
 
 ## 3. Network and environment isolation

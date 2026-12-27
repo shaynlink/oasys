@@ -23,7 +23,7 @@ pub(crate) const RUNNER_OSX_ARM64_SHA256: &str =
 const RUNNER_WIN_ARM64_SHA256: &str =
     "0790e3f586c2c5388ed8e293e7cef01bd0e8a2c5c68dd0a628f848b61da4b3a7";
 /// Image Linux officielle des runners (modes `linux-*`).
-const LINUX_RUNNER_IMAGE: &str = "ghcr.io/actions/actions-runner";
+pub(crate) const LINUX_RUNNER_IMAGE: &str = "ghcr.io/actions/actions-runner";
 /// Image darwin/arm64 du runner, publiée par `oasys vm image build darwin-runner`.
 pub const DARWIN_RUNNER_IMAGE: &str = "127.0.0.1:5050/oasys/darwin-runner";
 

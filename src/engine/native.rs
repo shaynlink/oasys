@@ -5,6 +5,7 @@
 //! both engines can run at the same time.
 
 mod exec;
+mod github;
 mod logs;
 mod machine;
 mod network;
@@ -13,6 +14,7 @@ mod platform;
 mod ports;
 mod postgres;
 mod routes;
+mod runners;
 mod spec;
 mod sso;
 mod store;
@@ -47,7 +49,9 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use store::{AppStatus, Layout, Phase, SUPERVISOR, Status, VMD, app_key, current_build, remove};
+use store::{
+    AppStatus, Layout, Phase, RunnerStatus, SUPERVISOR, Status, VMD, app_key, current_build, remove,
+};
 use tokio::task::JoinSet;
 
 const POLL: Duration = Duration::from_millis(300);
@@ -57,6 +61,8 @@ const SETTLE: Duration = Duration::from_secs(2);
 const READY_LIMIT: Duration = Duration::from_secs(600);
 /// Beyond, `oasys native down` gives up on a machine.
 const STOP_LIMIT: Duration = Duration::from_secs(45);
+/// How long `oasys apply` waits for GitHub to accept a runner.
+const GITHUB_LIMIT: Duration = Duration::from_secs(60);
 
 /// What `converge` waits for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -198,6 +204,35 @@ impl<'a> NativeEngine<'a> {
         }
     }
 
+    /// Waits until GitHub sends the jobs of the runners here.
+    fn wait_for_runners(&self, namespace: &str, environment: &EnvironmentSpec) -> Result<()> {
+        let started = Instant::now();
+        let mut waiting = environment.runners.iter().collect::<Vec<_>>();
+        while let Some((name, spec)) = waiting.last() {
+            let status = self
+                .layout
+                .status()?
+                .and_then(|mut status| status.runners.remove(&app_key(namespace, name)))
+                .filter(|status| status.fingerprint == spec.fingerprint());
+            match status {
+                Some(status) if status.connected => {
+                    println!("  runner {name} : {}", describe_runner(&status));
+                    waiting.pop();
+                    continue;
+                }
+                Some(RunnerStatus {
+                    problem: Some(problem),
+                    ..
+                }) => bail!("runner {name} : {problem}. Oasys réessaie en arrière-plan"),
+                _ if started.elapsed() > GITHUB_LIMIT => {
+                    bail!("runner {name} : pas de réponse de GitHub (oasys native status)")
+                }
+                _ => std::thread::sleep(POLL),
+            }
+        }
+        Ok(())
+    }
+
     fn log(&self, daemon: &str) -> String {
         self.layout.daemons.log_file(daemon).display().to_string()
     }
@@ -314,7 +349,9 @@ impl<'a> NativeEngine<'a> {
             if let Some(problem) = status.problem {
                 bail!("{problem} (journal : {})", self.log(SUPERVISOR));
             }
-            if status.synced && !status.apps.values().any(|app| app.namespace == namespace) {
+            let runs = status.apps.values().any(|app| app.namespace == namespace)
+                || status.runners.values().any(|r| r.namespace == namespace);
+            if status.synced && !runs {
                 break;
             }
             std::thread::sleep(POLL);
@@ -324,7 +361,7 @@ impl<'a> NativeEngine<'a> {
             let directory = self.layout.daemons.dir(name).join(namespace);
             remove(std::fs::remove_dir_all(directory))?;
         }
-        for app in environment.apps.keys() {
+        for app in environment.apps.keys().chain(environment.runners.keys()) {
             remove(std::fs::remove_dir_all(
                 self.layout.app_logs(namespace, app),
             ))?;
@@ -346,12 +383,26 @@ impl<'a> NativeEngine<'a> {
 
     /// `oasys native status`.
     pub fn status(&self) -> Result<()> {
-        let Some(Status { problem, apps, .. }) = self.layout.status()? else {
+        let Some(Status {
+            problem,
+            apps,
+            runners,
+            ..
+        }) = self.layout.status()?
+        else {
             println!("superviseur arrêté ; oasys native up le relance");
             return Ok(());
         };
         if let Some(problem) = problem {
             println!("problème : {problem}");
+        }
+        for runner in runners.values() {
+            println!(
+                "{}/{}  runner GitHub  {}",
+                runner.namespace,
+                runner.runner,
+                describe_runner(runner)
+            );
         }
         if apps.is_empty() {
             println!("aucune application");
@@ -381,6 +432,21 @@ fn describe(app: &AppStatus) -> String {
         phase.into()
     } else {
         format!("{phase} ({})", app.detail)
+    }
+}
+
+fn describe_runner(runner: &RunnerStatus) -> String {
+    let state = if runner.connected {
+        format!(
+            "à l'écoute, {} job(s), {} VM",
+            runner.assigned, runner.machines
+        )
+    } else {
+        "pas encore à l'écoute".into()
+    };
+    match &runner.problem {
+        Some(problem) => format!("{state} ({problem})"),
+        None => state,
     }
 }
 
@@ -437,6 +503,9 @@ impl Engine for NativeEngine<'_> {
             for (host, route) in current.routes {
                 wanted.routes.entry(host).or_insert(route);
             }
+            for (name, runner) in current.runners {
+                wanted.runners.entry(name).or_insert(runner);
+            }
         }
         let sso = sso::is_used(&wanted);
         let secrets = if sso || credentials.is_some() {
@@ -480,6 +549,7 @@ impl Engine for NativeEngine<'_> {
             self.start_sso(secrets)?;
         }
         self.converge(&namespace, &wanted, &names, Until::Running)?;
+        self.wait_for_runners(&namespace, &wanted)?;
         println!("{namespace} est en marche sur le moteur natif");
         for (host, route) in &wanted.routes {
             let access = if route.sso {

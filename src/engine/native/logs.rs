@@ -111,7 +111,8 @@ impl LogQuery {
     fn find(&self, layout: &Layout) -> Result<Vec<(String, PathBuf)>> {
         let mut found = Vec::new();
         for (namespace, environment) in layout.environments()? {
-            for app in environment.apps.keys() {
+            // A runner keeps the log of its last machine that failed.
+            for app in environment.apps.keys().chain(environment.runners.keys()) {
                 let name = format!("{namespace}/{app}");
                 let path = layout.app_log(&namespace, app);
                 let asked = self

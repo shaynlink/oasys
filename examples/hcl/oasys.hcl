@@ -80,7 +80,8 @@ app "web" {
 
 # Auto-scaled GitHub Actions runners. You create the `github-app` Secret in the project's
 # namespace; Oasys only references it. On a public repository, require approval for workflows
-# from forks (Settings > Actions).
+# from forks (Settings > Actions). The native engine reads a `secret` block of that name instead,
+# and only runs the linux-dind mode.
 runner "oasys-linux" {
   github_url = "https://github.com/disblock/app"
   secret     = "github-app"
