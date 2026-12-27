@@ -110,6 +110,16 @@ public actor VmRegistry {
         return info
     }
 
+    /// Arrête en parallèle toutes les VM démarrées (arrêt du démon : elles tombent avec lui).
+    public func stopAll(timeoutSeconds: UInt32) async {
+        let running = vms.filter { $0.value.state == .running }.map(\.key)
+        await withTaskGroup(of: Void.self) { group in
+            for id in running {
+                group.addTask { _ = try? await self.stop(id, timeoutSeconds: timeoutSeconds) }
+            }
+        }
+    }
+
     public func list(selector: [String: String]) async -> [Oasys_Vmd_V1_VmInfo] {
         for (id, vm) in vms where labelsMatch(vm.spec.labels, selector: selector) {
             await refresh(id)
@@ -128,6 +138,16 @@ public actor VmRegistry {
             throw VmdError.failedPrecondition("vm \(id) n'est pas démarrée")
         }
         return (vm.machine, vm.spec)
+    }
+
+    /// VM Linux démarrées, avec la mémoire qui leur est attribuée.
+    func runningLinuxMachines() async -> [String: (machine: any Machine, memoryBytes: UInt64)] {
+        for id in vms.keys {
+            await refresh(id)
+        }
+        return vms
+            .filter { $0.value.state == .running && $0.value.machine.guestOS == .linux }
+            .mapValues { ($0.machine, $0.spec.memoryMib << 20) }
     }
 
     /// Une VM « running » que l'hyperviseur a arrêtée passe à `stopped` : elle n'est plus

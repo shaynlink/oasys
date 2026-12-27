@@ -114,7 +114,7 @@ pub fn daemon_pid(layout: &CriLayout, daemon: &str) -> Option<i32> {
     alive(pid).then_some(pid)
 }
 
-fn socket_ready(path: &Path) -> bool {
+pub(crate) fn socket_ready(path: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
@@ -137,7 +137,7 @@ pub fn start_daemon(
         .append(true)
         .open(&log_path)
         .with_context(|| format!("ouverture de {}", log_path.display()))?;
-    let child = {
+    let mut child = {
         use std::os::unix::process::CommandExt;
         Command::new(binary)
             .args(args)
@@ -155,7 +155,8 @@ pub fn start_daemon(
         if socket_ready(socket) {
             return Ok(pid);
         }
-        if !alive(pid) {
+        // Pas `alive` : un enfant terminé répond encore tant que personne ne l'a attendu.
+        if child.try_wait()?.is_some() {
             bail!(
                 "{daemon} s'est arrêté au démarrage — journal : {}",
                 log_path.display()
@@ -299,7 +300,23 @@ pub fn host_resources() -> Result<(u32, u64)> {
     Ok((cpus, sysctl_u64("hw.memsize")? / (1024 * 1024)))
 }
 
-struct VmdBuilder(VmdClient);
+/// Télécharge l'image, ou reprend celle du store si le registre ne répond pas : un tag réutilisé
+/// désigne ainsi toujours la dernière image poussée, sans retélécharger ses couches.
+pub(crate) async fn pull_or_cached(puller: &Puller, reference: &str) -> Result<ImageRecord> {
+    let parsed = ImageReference::parse(reference)?;
+    match puller.pull(&parsed, &RegistryAuth::Anonymous).await {
+        Ok(record) => Ok(record),
+        Err(error) => match puller.store().resolve(reference)? {
+            Some(record) => {
+                eprintln!("registre injoignable pour {reference}, image en cache : {error}");
+                Ok(record)
+            }
+            None => Err(error).with_context(|| format!("téléchargement de {reference}")),
+        },
+    }
+}
+
+pub(crate) struct VmdBuilder(pub(crate) VmdClient);
 
 impl Ext4Builder for VmdBuilder {
     async fn build(
@@ -354,6 +371,8 @@ pub struct InfraVm {
     pub relays: Vec<(u32, PathBuf, String)>,
     /// Disques de données persistants, indépendants de l'image (survivent aux mises à jour).
     pub data_disks: Vec<DataDisk>,
+    /// Rootfs de l'image `oasys/tools` : `e2fsck` y vérifie les disques de données (ADR-019).
+    pub tools: PathBuf,
     pub process: InfraProcess,
 }
 
@@ -400,26 +419,12 @@ impl Infra {
         })
     }
 
-    /// Les images d'infrastructure viennent du registre local et gardent leur tag d'une version
-    /// à l'autre (`oasys upgrade` les reconstruit) : le manifeste est donc relu à chaque
-    /// démarrage, les couches déjà présentes ne sont pas retéléchargées. Registre injoignable :
-    /// la version en cache sert.
+    /// Les images d'infrastructure viennent du registre local et gardent leur tag d'une version à
+    /// l'autre (`oasys upgrade` les reconstruit).
     async fn image(&self, reference: &str) -> Result<ImageRecord> {
-        let parsed = ImageReference::parse(reference)?;
-        match self.puller.pull(&parsed, &RegistryAuth::Anonymous).await {
-            Ok(record) => Ok(record),
-            Err(error) => match self.images.resolve(reference)? {
-                Some(record) => {
-                    eprintln!("registre injoignable pour {reference}, image en cache : {error}");
-                    Ok(record)
-                }
-                None => Err(error).with_context(|| {
-                    format!(
-                        "téléchargement de {reference} (guest/build-images.sh l'a-t-il poussé ?)"
-                    )
-                }),
-            },
-        }
+        pull_or_cached(&self.puller, reference)
+            .await
+            .context("guest/build-images.sh a-t-il poussé les images invitées ?")
     }
 
     /// Vrai si la VM d'infrastructure `id` tourne.
@@ -475,11 +480,18 @@ impl Infra {
         }
         let disk_name = format!("main-{}", &image.id["sha256:".len()..][..12]);
         let disk = self.images.clone_rootfs(&image, &vm.id, &disk_name)?;
-        let mut disks = vec![proto::Disk {
-            id: "c-main".into(),
-            host_path: disk.display().to_string(),
-            read_only: false,
-        }];
+        let mut disks = vec![
+            proto::Disk {
+                id: "oasys-tools".into(),
+                host_path: vm.tools.display().to_string(),
+                read_only: true,
+            },
+            proto::Disk {
+                id: "c-main".into(),
+                host_path: disk.display().to_string(),
+                read_only: false,
+            },
+        ];
         for data in &vm.data_disks {
             let path = self.data_disk(&vm.id, data).await?;
             disks.push(proto::Disk {
@@ -522,6 +534,19 @@ impl Infra {
             display: None,
         };
         self.vmd.create_vm(spec).await?;
+        if let Err(error) = self.start(vm).await {
+            // Une VM démarrée sans son processus passerait pour saine à l'essai suivant, qui
+            // attendrait l'apiserver au lieu de redonner la cause (disque abîmé…).
+            if let Err(cleanup) = self.vmd.delete_vm(&vm.id).await {
+                eprintln!("suppression de la VM {} impossible : {cleanup}", vm.id);
+            }
+            return Err(error).with_context(|| format!("démarrage de la VM {}", vm.id));
+        }
+        Ok(true)
+    }
+
+    /// Démarre la VM créée, monte ses disques et lance son processus.
+    async fn start(&self, vm: &InfraVm) -> Result<()> {
         self.vmd.start_vm(&vm.id).await?;
         for (port, host, guest) in &vm.relays {
             self.vmd
@@ -583,7 +608,7 @@ impl Infra {
                 ..Default::default()
             })
             .await?;
-        Ok(true)
+        Ok(())
     }
 
     /// Disque de données `infra/data/<vm>-<id>.ext4`, créé vide (ext4 creux) au premier usage.
@@ -604,18 +629,34 @@ impl Infra {
         Ok(path)
     }
 
-    /// Arrête et supprime toutes les VM (pods et infrastructure).
+    /// Arrête et supprime toutes les VM, celles d'infrastructure d'abord : leurs disques de données
+    /// doivent être démontés avant que launchd ou l'arrêt du Mac n'interrompe la suite. Une VM en
+    /// échec n'empêche pas d'arrêter les autres.
     pub async fn delete_all(&self) -> Result<usize> {
-        let vms = self.list().await?;
-        for vm in &vms {
-            let Some(spec) = &vm.spec else { continue };
-            if vm.state == proto::VmState::Running as i32 {
-                let _ = self.vmd.stop_vm(&spec.id, 10).await;
+        let mut specs: Vec<_> = self
+            .list()
+            .await?
+            .into_iter()
+            .filter_map(|vm| vm.spec)
+            .collect();
+        infra_first(&mut specs);
+        let mut failures = Vec::new();
+        for spec in &specs {
+            // `DeleteVm` arrête d'abord la VM si elle tourne.
+            if let Err(error) = self.vmd.delete_vm(&spec.id).await {
+                failures.push(format!("{} : {error}", spec.id));
             }
-            self.vmd.delete_vm(&spec.id).await?;
         }
-        Ok(vms.len())
+        if !failures.is_empty() {
+            bail!("{}", failures.join(" ; "));
+        }
+        Ok(specs.len())
     }
+}
+
+/// VM d'infrastructure en tête, l'ordre étant conservé par ailleurs.
+fn infra_first(specs: &mut [proto::VmSpec]) {
+    specs.sort_by_key(|spec| !spec.labels.contains_key(INFRA_LABEL));
 }
 
 /// Supprime les clones racine `main-*.ext4` (image courante comme images précédentes).
@@ -650,6 +691,24 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["scratch.ext4"]);
+    }
+
+    #[test]
+    fn infrastructure_vms_are_stopped_before_pods() {
+        let spec = |id: &str, label: &str| proto::VmSpec {
+            id: id.into(),
+            labels: HashMap::from([(label.to_string(), String::new())]),
+            ..Default::default()
+        };
+        let mut specs = [
+            spec("0a", "oasys.dev/cri"),
+            spec("oasys-cp", INFRA_LABEL),
+            spec("f3", "oasys.dev/cri"),
+            spec("oasys-node", INFRA_LABEL),
+        ];
+        infra_first(&mut specs);
+        let ids: Vec<_> = specs.iter().map(|spec| spec.id.as_str()).collect();
+        assert_eq!(ids, ["oasys-cp", "oasys-node", "0a", "f3"]);
     }
 
     #[test]

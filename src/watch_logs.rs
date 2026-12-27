@@ -290,7 +290,7 @@ pub fn classify(line: &str) -> (Level, String) {
 }
 
 /// Enveloppe CRI `<date> <stdout|stderr> <F|P> <texte>` : texte, et `true` si la ligne continue.
-fn split_cri(line: &str) -> Option<(&str, bool)> {
+pub fn split_cri(line: &str) -> Option<(&str, bool)> {
     let mut parts = line.splitn(4, ' ');
     let (_, stream, tag) = (parts.next()?, parts.next()?, parts.next()?);
     let text = parts.next().unwrap_or_default();
@@ -466,7 +466,8 @@ pub struct LogFollower {
 }
 
 impl LogFollower {
-    pub fn new(paths: &OasysPaths, filter: LogFilter, history: usize) -> Self {
+    /// Journaux du cluster d'`oasys cri` et des agents launchd.
+    pub fn cluster(paths: &OasysPaths, filter: LogFilter, history: usize) -> Self {
         let cluster = paths.root.join("cri/logs");
         let agents = paths.root.join("logs");
         let files = CLUSTER_LOGS
@@ -476,12 +477,25 @@ impl LogFollower {
                 AGENT_LOGS
                     .iter()
                     .map(|name| (agents.join(format!("{name}.log")), name.to_string())),
-            )
+            );
+        Self::new(files, paths.root.join("cri/pod-logs"), filter, history)
+    }
+
+    /// Suit `files` (chemin et nom de source) et les journaux de conteneurs de `pod_logs`, rangés
+    /// comme par le kubelet : `<namespace>_<pod>_<uid>/<conteneur>/<n>.log`.
+    pub fn new(
+        files: impl IntoIterator<Item = (PathBuf, String)>,
+        pod_logs: PathBuf,
+        filter: LogFilter,
+        history: usize,
+    ) -> Self {
+        let files = files
+            .into_iter()
             .filter(|(_, source)| filter.accepts(None, source))
             .collect();
         Self {
             files,
-            pod_logs: paths.root.join("cri/pod-logs"),
+            pod_logs,
             filter,
             tails: HashMap::new(),
             history: Some(history),
@@ -711,7 +725,7 @@ mod tests {
             namespaces: vec!["auth".into()],
             sources: vec![],
         };
-        let mut follower = LogFollower::new(&paths, filter, 0);
+        let mut follower = LogFollower::cluster(&paths, filter, 0);
         follower.discover();
         assert!(follower.read().is_empty());
         std::fs::write(container.join("2.log"), "nouveau\n").unwrap();

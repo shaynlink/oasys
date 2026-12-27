@@ -2,6 +2,7 @@
 # writable build caches, rebuilds, migrations, readiness and routing.
 project "disblock" {
   environment = "dev"
+  engine      = "kubernetes"
   domain      = "disblock.oasys"
   tls         = true
 }

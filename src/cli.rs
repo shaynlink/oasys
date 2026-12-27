@@ -3,6 +3,7 @@ use crate::platform_catalog::PlatformProfile;
 use crate::stack::StackComponent;
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Oasys: orchestrateur de développement local sans Docker pour Apple Silicon.
 #[derive(Debug, Parser)]
@@ -24,7 +25,7 @@ pub enum Command {
     Init(InitArgs),
     /// Valide un manifeste oasys.hcl ou oasys.yaml
     Validate(ManifestFileArg),
-    /// Compare un manifeste au cluster, sans rien modifier ni sur le cluster ni dans ~/.oasys
+    /// Compare un manifeste à ce qui tourne, sans rien modifier, pas même dans ~/.oasys
     Plan(PlanArgs),
     /// Applique les différences annoncées par `oasys plan` ; relancé, ne change plus rien
     Apply(ApplyArgs),
@@ -121,6 +122,11 @@ pub enum Command {
     },
     /// Suit en direct l'état du cluster, les métriques et les journaux ; notifie les erreurs
     Watch(WatchArgs),
+    /// Moteur natif : une micro-VM par application, sans Kubernetes (`engine = "native"`)
+    Native {
+        #[command(subcommand)]
+        action: NativeCommand,
+    },
     /// Agents launchd qui gardent registre, cluster et gateway en marche (redémarrage inclus)
     Service {
         #[command(subcommand)]
@@ -279,7 +285,7 @@ pub enum CriCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ServiceCommand {
-    /// Installe le registre zot natif et les agents registry, cluster et gateway
+    /// Installe le registre zot natif et les agents registry, cluster, gateway et native
     Install {
         /// Active le runtime Darwin sans VM (RuntimeClass oasys-darwin, ADR-012)
         #[arg(long)]
@@ -290,7 +296,8 @@ pub enum ServiceCommand {
     },
     /// Réécrit et recharge les agents avec les options enregistrées
     Reload,
-    /// Arrête et retire les agents (le cluster s'arrête, son état est conservé)
+    /// Arrête et retire les agents (le cluster s'arrête, son état est conservé ; les applications
+    /// natives continuent)
     Uninstall,
     /// État des agents
     Status,
@@ -412,6 +419,10 @@ pub enum BranchCommand {
         /// du checkout principal) ; jamais l'adresse d'une base externe
         #[arg(long)]
         import_secrets: bool,
+        /// Part d'une copie de la base PostgreSQL du projet au lieu d'une base vide (moteur natif) ;
+        /// avec --import-secrets, copie aussi les secrets générés, qui peuvent la chiffrer
+        #[arg(long)]
+        clone_data: bool,
     },
 }
 
@@ -605,6 +616,12 @@ pub enum ClusterCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Autorise les environnements de projet sur un cluster que tu as créé pour Oasys
+    /// (`cluster up` le fait déjà)
+    Trust {
+        /// Contexte du kubeconfig
+        context: String,
+    },
     /// Affiche l'état du runtime container et des clusters k8s
     Status,
 }
@@ -675,6 +692,113 @@ pub enum CacheCommand {
     Clean {
         #[arg(long)]
         include_sources: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NativeCommand {
+    /// Relance les environnements déjà appliqués, par exemple après un redémarrage du Mac
+    Up,
+    /// État des applications
+    Status,
+    /// Journaux de toutes les applications, services partagés compris, dans l'ordre du temps
+    Logs {
+        /// <projet>-<environnement>, ou <projet>-<environnement>/<app> (défaut : tout)
+        target: Option<String>,
+        /// Seulement depuis cette durée : 90s, 10m, 2h, 3d
+        #[arg(long, value_parser = parse_age)]
+        since: Option<Duration>,
+        /// Seulement les lignes contenant ce texte, sans tenir compte de la casse
+        #[arg(long)]
+        grep: Option<String>,
+        /// Dernières lignes affichées
+        #[arg(short = 'n', long, default_value_t = 200)]
+        lines: usize,
+        /// Continue avec les nouvelles lignes
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Ouvre les métriques des applications et la consommation des VM sur 127.0.0.1
+    Metrics {
+        #[arg(long, default_value_t = 9090)]
+        port: u16,
+    },
+    /// Arrête toutes les VM et les démons, sans oublier les environnements
+    Down,
+    /// Arrête un environnement et supprime ses caches, ses journaux et sa copie des sources
+    Remove {
+        /// <projet>-<environnement>
+        namespace: String,
+    },
+    /// Serveur PostgreSQL partagé : bases, sauvegardes, accès depuis le Mac
+    Postgres {
+        #[command(subcommand)]
+        action: NativePostgresCommand,
+    },
+    /// Superviseur lancé en arrière-plan par `oasys apply`
+    #[command(hide = true)]
+    Serve,
+}
+
+/// Durée écrite `90s`, `10m`, `2h` ou `3d`.
+fn parse_age(raw: &str) -> Result<Duration, String> {
+    let invalid = || format!("durée invalide : {raw:?} (exemples : 90s, 10m, 2h, 3d)");
+    let unit = raw.chars().next_back().ok_or_else(invalid)?;
+    let seconds = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3_600,
+        'd' => 86_400,
+        _ => return Err(invalid()),
+    };
+    raw.strip_suffix(unit)
+        .and_then(|number| number.parse::<u64>().ok()?.checked_mul(seconds))
+        .map(Duration::from_secs)
+        .ok_or_else(invalid)
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NativePostgresCommand {
+    /// Bases présentes et leur taille
+    List,
+    /// Sauvegarde la base d'un environnement, sans l'arrêter
+    Backup {
+        /// <projet>-<environnement>
+        namespace: String,
+        /// Fichier à créer (défaut : ~/.oasys/backups/native/<environnement>/<date>.dump)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Remplace la base d'un environnement par une sauvegarde, après avoir sauvegardé l'actuelle
+    Restore {
+        /// <projet>-<environnement>
+        namespace: String,
+        /// Fichier au format `pg_dump --format=custom`
+        file: PathBuf,
+    },
+    /// Remplace la base d'un environnement par celle du cluster Kubernetes, qui n'est que lue
+    Import {
+        /// <projet>-<environnement>
+        namespace: String,
+    },
+    /// Remplace la base d'un environnement par une copie de celle d'un autre, qui n'est que lue
+    Clone {
+        /// Environnement copié, <projet>-<environnement>
+        source: String,
+        /// Environnement dont la base est remplacée, après l'avoir sauvegardée
+        target: String,
+    },
+    /// Supprime la base d'un environnement déjà retiré, après une dernière sauvegarde
+    Drop {
+        /// <projet>-<environnement>
+        namespace: String,
+    },
+    /// Ouvre le serveur sur 127.0.0.1 et affiche l'URL de connexion
+    Forward {
+        /// <projet>-<environnement>
+        namespace: String,
+        #[arg(long, default_value_t = 5432)]
+        port: u16,
     },
 }
 
@@ -992,7 +1116,7 @@ pub enum GatewayCommand {
         #[arg(long)]
         no_dns: bool,
     },
-    /// Liste les routes Ingress découvertes dans le cluster
+    /// Liste les routes des environnements natifs et les Ingress du cluster
     Routes,
     /// Configure une redirection pfctl lo0 (443 -> 8443, 80 -> 8080) pour accéder sans port dans l'URL
     PfSetup {
@@ -1007,4 +1131,19 @@ pub enum GatewayCommand {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ages_have_one_unit() {
+        assert_eq!(parse_age("90s"), Ok(Duration::from_secs(90)));
+        assert_eq!(parse_age("2h"), Ok(Duration::from_secs(7_200)));
+        assert_eq!(parse_age("3d"), Ok(Duration::from_secs(259_200)));
+        for invalid in ["", "m", "10", "1h30m", "-5m", "5é", "99999999999999999999d"] {
+            assert!(parse_age(invalid).is_err(), "{invalid:?}");
+        }
+    }
 }

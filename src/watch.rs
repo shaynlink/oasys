@@ -3,13 +3,12 @@
 //! au-dessus (région de défilement VT100) : l'historique et la recherche du terminal restent
 //! utilisables. Vers un fichier ou un tube, la sortie est une suite de lignes sans couleur.
 
-use crate::cri_cluster;
-use crate::cri_infra::CriLayout;
-use crate::state::OasysPaths;
+use crate::engine::{
+    ApiState, Engine, ObserveRequest, Observers, PodHealth, PodState, PodUsage, Snapshot,
+};
 use crate::watch_alerts::{Alert, AlertQueue, notify, transitions};
-use crate::watch_logs::{Level, LogFilter, LogFollower, LogLine, sanitize};
-use crate::watch_state::{ApiState, PodHealth, PodState, PodUsage, Poller, Snapshot};
-use anyhow::{Context, Result, bail};
+use crate::watch_logs::{Level, LogFilter, LogLine, sanitize};
+use anyhow::{Context, Result};
 use std::collections::VecDeque;
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::time::{Duration, Instant};
@@ -46,17 +45,34 @@ fn clock() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as libc::time_t);
-    // SAFETY: `tm` est une structure C d'entiers et d'un pointeur, valide à zéro ; localtime_r
-    // n'écrit que dans ce tampon et ne garde aucun des deux pointeurs.
-    let local = unsafe {
-        let mut local: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut local);
-        local
-    };
+    let local = local(now);
     format!(
         "{:02}:{:02}:{:02}",
         local.tm_hour, local.tm_min, local.tm_sec
     )
+}
+
+/// Date et heure locales `JJ/MM HH:MM:SS` d'un instant en secondes depuis 1970.
+pub fn local_time(instant: i64) -> String {
+    let local = local(instant);
+    format!(
+        "{:02}/{:02} {:02}:{:02}:{:02}",
+        local.tm_mday,
+        local.tm_mon + 1,
+        local.tm_hour,
+        local.tm_min,
+        local.tm_sec
+    )
+}
+
+fn local(instant: libc::time_t) -> libc::tm {
+    // SAFETY: `tm` est une structure C d'entiers et d'un pointeur, valide à zéro ; localtime_r
+    // n'écrit que dans ce tampon et ne garde aucun des deux pointeurs.
+    unsafe {
+        let mut local: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&instant, &mut local);
+        local
+    }
 }
 
 /// Lignes et colonnes du terminal.
@@ -523,15 +539,12 @@ impl Watcher {
     }
 }
 
-pub fn watch(paths: &OasysPaths, options: WatchOptions) -> Result<()> {
-    let layout = CriLayout::new(paths);
-    if !layout.root.is_dir() {
-        bail!(
-            "aucun cluster dans {} : lancer d'abord `oasys cri up`",
-            layout.root.display()
-        );
-    }
-    let result = cri_cluster::runtime()?.block_on(follow(paths, options));
+pub fn watch(engine: &dyn Engine, options: WatchOptions) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("runtime Tokio")?;
+    let result = runtime.block_on(follow(engine, options));
     match result {
         // `oasys watch | head` : la fin du lecteur est une fin normale.
         Err(error)
@@ -545,16 +558,21 @@ pub fn watch(paths: &OasysPaths, options: WatchOptions) -> Result<()> {
     }
 }
 
-async fn follow(paths: &OasysPaths, options: WatchOptions) -> Result<()> {
+async fn follow(engine: &dyn Engine, options: WatchOptions) -> Result<()> {
     let (log_sender, mut logs) = mpsc::channel(4096);
     let (snapshot_sender, mut snapshots) = mpsc::channel(1);
-    let follower = LogFollower::new(paths, options.filter, options.history);
     let failures = log_sender.clone();
-    std::thread::Builder::new()
-        .name("oasys-watch-logs".into())
-        .spawn(move || follower.run(&log_sender))
-        .context("thread de lecture des journaux")?;
-    tokio::spawn(Poller::new(paths)?.run(options.interval, snapshot_sender));
+    engine.observe(
+        ObserveRequest {
+            filter: options.filter,
+            history: options.history,
+            interval: options.interval,
+        },
+        Observers {
+            logs: log_sender,
+            snapshots: snapshot_sender,
+        },
+    )?;
 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;

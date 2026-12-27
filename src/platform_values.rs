@@ -6,13 +6,15 @@ use crate::platform::{PLATFORM_NAMESPACE, PlatformComponent, PlatformContext};
 use crate::platform_shared::{
     AUTH_NAMESPACE, CA_BUNDLE_CONFIGMAP, CA_BUNDLE_DIR, DEX_ADMIN_EMAIL, DEX_HOST, DEX_HTTPS_PORT,
     DEX_TLS_SECRET, LOKI_URL, OAUTH2_PROXY_COOKIE, OBSERVABILITY_NAMESPACE, OIDC_CLIENTS,
-    OTLP_GRPC_ENDPOINT, POSTGRES_HOST, POSTGRES_PORT, PROMETHEUS_PORT, PROMETHEUS_SERVICE,
-    PROMETHEUS_URL, REGISTRY_ENDPOINT, VALKEY_HOST, VALKEY_PORT, oidc_client, oidc_issuer,
-    postgres_consumer, postgres_uri, public_url, render_ca_issuer_manifests,
-    render_postgres_database, render_postgres_manifests, render_valkey_manifests,
-    render_zot_manifests, sso_protected_hosts, trusts_oasys_ca, valkey_consumer,
+    OTLP_GRPC_ENDPOINT, OidcClient, POSTGRES_HOST, POSTGRES_PORT, PROMETHEUS_PORT,
+    PROMETHEUS_SERVICE, PROMETHEUS_URL, PlatformSecrets, REGISTRY_ENDPOINT, VALKEY_HOST,
+    VALKEY_PORT, oidc_client, oidc_issuer, postgres_consumer, postgres_uri, public_url,
+    render_ca_issuer_manifests, render_postgres_database, render_postgres_manifests,
+    render_valkey_manifests, render_zot_manifests, sso_protected_hosts, trusts_oasys_ca,
+    valkey_consumer,
 };
 use crate::render::{indent_block, render_ca_configmap, render_tls_secret};
+use crate::state::OasysPaths;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::fs;
@@ -308,8 +310,6 @@ pub fn helm_values(
 
 fn dex_values(ctx: &PlatformContext<'_>) -> Result<Value> {
     let secrets = ctx.secrets;
-    let consumer =
-        postgres_consumer(PlatformComponent::Dex).context("Dex doit être consommateur Postgres")?;
     let clients = OIDC_CLIENTS
         .iter()
         .map(|client| {
@@ -322,12 +322,7 @@ fn dex_values(ctx: &PlatformContext<'_>) -> Result<Value> {
                 .iter()
                 .map(|host| format!("{}{}", public_url(host, ctx.tld), client.callback_path))
                 .collect();
-            Ok(json!({
-                "id": client.id,
-                "name": client.name,
-                "secret": secrets.oidc_client_secret(client.id)?,
-                "redirectURIs": redirects
-            }))
+            dex_client(secrets, client, &redirects)
         })
         .collect::<Result<Vec<_>>>()?
         .into_iter()
@@ -356,48 +351,90 @@ fn dex_values(ctx: &PlatformContext<'_>) -> Result<Value> {
         "envVars": [ca_env, {"name": "DEX_SESSIONS_ENABLED", "value": "true"}],
         "podAnnotations": scrape(5558, "/metrics"),
         "resources": resources(24, 96),
-        "config": {
-            "issuer": oidc_issuer(ctx.tld),
-            "storage": {
-                "type": "postgres",
-                "config": {
-                    "host": POSTGRES_HOST,
-                    "port": POSTGRES_PORT,
-                    "database": consumer.name,
-                    "user": consumer.name,
-                    "password": secrets.postgres_role_password(consumer.name)?,
-                    "ssl": {"mode": "require"}
-                }
+        "config": dex_config(
+            ctx.paths,
+            secrets,
+            &DexSite {
+                issuer: &oidc_issuer(ctx.tld),
+                pocket_id: &crate::pocket_id::issuer(ctx.tld),
+                web: json!({
+                    "http": "0.0.0.0:5556",
+                    "https": "0.0.0.0:5554",
+                    "tlsCert": "/etc/dex-tls/tls.crt",
+                    "tlsKey": "/etc/dex-tls/tls.key"
+                }),
             },
-            "web": {
-                "http": "0.0.0.0:5556",
-                "https": "0.0.0.0:5554",
-                "tlsCert": "/etc/dex-tls/tls.crt",
-                "tlsKey": "/etc/dex-tls/tls.key"
-            },
-            "telemetry": {"http": "0.0.0.0:5558"},
-            "oauth2": {"skipApprovalScreen": true},
-            // Une seule connexion pour tous les sites : le cookie de session de dex.<tld> évite de
-            // repasser par la passkey ou le certificat à chaque nouvel hôte.
-            "sessions": {
-                "absoluteLifetime": "24h",
-                "validIfNotUsedFor": "8h",
-                "ssoSharedWithDefault": "all"
-            },
-            "connectors": [
-                crate::pocket_id::dex_connector(secrets, ctx.tld)?,
-                crate::device::dex_connector(ctx.paths)?
-            ],
-            // Compte admin de secours (mot de passe), à côté des passkeys.
-            "enablePasswordDB": true,
-            "staticPasswords": [{
-                "email": DEX_ADMIN_EMAIL,
-                "hash": secrets.dex_admin_hash,
-                "username": "admin",
-                "userID": "oasys-admin"
-            }],
-            "staticClients": clients
-        }
+            clients,
+        )?
+    }))
+}
+
+/// Adresses propres à un déploiement de Dex.
+pub struct DexSite<'a> {
+    pub issuer: &'a str,
+    pub pocket_id: &'a str,
+    pub web: Value,
+}
+
+/// Client OIDC confidentiel de Dex.
+pub fn dex_client(
+    secrets: &PlatformSecrets,
+    client: &OidcClient,
+    redirects: &[String],
+) -> Result<Value> {
+    Ok(json!({
+        "id": client.id,
+        "name": client.name,
+        "secret": secrets.oidc_client_secret(client.id)?,
+        "redirectURIs": redirects
+    }))
+}
+
+/// Configuration de Dex, la même sur les deux moteurs.
+pub fn dex_config(
+    paths: &OasysPaths,
+    secrets: &PlatformSecrets,
+    site: &DexSite<'_>,
+    clients: Vec<Value>,
+) -> Result<Value> {
+    let consumer =
+        postgres_consumer(PlatformComponent::Dex).context("Dex doit être consommateur Postgres")?;
+    Ok(json!({
+        "issuer": site.issuer,
+        "storage": {
+            "type": "postgres",
+            "config": {
+                "host": POSTGRES_HOST,
+                "port": POSTGRES_PORT,
+                "database": consumer.name,
+                "user": consumer.name,
+                "password": secrets.postgres_role_password(consumer.name)?,
+                "ssl": {"mode": "require"}
+            }
+        },
+        "web": site.web,
+        "telemetry": {"http": "0.0.0.0:5558"},
+        "oauth2": {"skipApprovalScreen": true},
+        // Une seule connexion pour tous les sites : le cookie de session de Dex évite de repasser
+        // par la passkey ou le certificat à chaque nouvel hôte.
+        "sessions": {
+            "absoluteLifetime": "24h",
+            "validIfNotUsedFor": "8h",
+            "ssoSharedWithDefault": "all"
+        },
+        "connectors": [
+            crate::pocket_id::dex_connector(secrets, site.pocket_id, site.issuer)?,
+            crate::device::dex_connector(paths)?
+        ],
+        // Compte admin de secours (mot de passe), à côté des passkeys.
+        "enablePasswordDB": true,
+        "staticPasswords": [{
+            "email": DEX_ADMIN_EMAIL,
+            "hash": secrets.dex_admin_hash,
+            "username": "admin",
+            "userID": "oasys-admin"
+        }],
+        "staticClients": clients
     }))
 }
 

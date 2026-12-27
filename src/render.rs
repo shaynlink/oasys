@@ -10,6 +10,7 @@ use crate::services::{
 use crate::state::{OasysPaths, write_file_ensuring_parent, write_secret_file};
 use anyhow::{Context, Result};
 use base64::Engine;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -108,7 +109,7 @@ pub(crate) const PENDING_VALUE: &str = "a-generer-par-oasys-apply";
 
 /// Whether resolving a project may generate and record what it lacks.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Missing {
+pub(crate) enum Missing {
     Generate,
     Placeholder,
 }
@@ -197,9 +198,59 @@ fn certificate_names(manifest: &Manifest) -> (String, Vec<String>) {
     (primary, extra)
 }
 
+/// 256 random bits in standard base64: the form encryption libraries expect of a key, also usable as
+/// an opaque token.
+fn random_key() -> String {
+    base64::engine::general_purpose::STANDARD.encode(rand::rng().random::<[u8; 32]>())
+}
+
 /// Values of every application secret, never emitted to output. Generated keys live in the local
 /// control-plane state so re-rendering never rotates application encryption material.
-fn project_secrets(
+/// Gives `target` the generated secrets of `source` it has no value for yet: data copied from one
+/// to the other may be encrypted with them. Returns those `target` keeps with another value.
+pub(crate) fn copy_generated_secrets(
+    paths: &OasysPaths,
+    source: &Manifest,
+    target: &Manifest,
+) -> Result<Vec<String>> {
+    let mut kept = Vec::new();
+    for secret in &target.secrets {
+        let file =
+            |manifest: &Manifest| paths.generated_secret_file(&manifest.namespace(), &secret.name);
+        let known = read_generated(&file(source))?.values;
+        let mut own = read_generated(&file(target))?;
+        let before = own.values.len();
+        for key in &secret.generate {
+            let Some(value) = known.get(key) else {
+                continue;
+            };
+            if own
+                .values
+                .entry(key.clone())
+                .or_insert_with(|| value.clone())
+                != value
+            {
+                kept.push(format!("{}.{key}", secret.name));
+            }
+        }
+        if own.values.len() > before {
+            write_secret_file(&file(target), &serde_json::to_string(&own)?)?;
+        }
+    }
+    Ok(kept)
+}
+
+fn read_generated(path: &Path) -> Result<GeneratedProjectSecret> {
+    if !path.exists() {
+        return Ok(GeneratedProjectSecret::default());
+    }
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("Lecture du secret généré impossible: {}", path.display()))?;
+    serde_json::from_str(&raw)
+        .with_context(|| format!("Secret généré invalide: {}", path.display()))
+}
+
+pub(crate) fn project_secrets(
     paths: &OasysPaths,
     manifest: &Manifest,
     missing: Missing,
@@ -212,17 +263,7 @@ fn project_secrets(
             _ => BTreeMap::new(),
         };
         let state_path = paths.generated_secret_file(&namespace, &secret.name);
-        let mut generated: GeneratedProjectSecret = if state_path.exists() {
-            serde_json::from_str(&fs::read_to_string(&state_path).with_context(|| {
-                format!(
-                    "Lecture du secret généré impossible: {}",
-                    state_path.display()
-                )
-            })?)
-            .with_context(|| format!("Secret généré invalide: {}", state_path.display()))?
-        } else {
-            GeneratedProjectSecret::default()
-        };
+        let mut generated = read_generated(&state_path)?;
         let mut values = BTreeMap::new();
 
         for key in &secret.keys {
@@ -242,7 +283,7 @@ fn project_secrets(
                 Missing::Generate => generated
                     .values
                     .entry(key.clone())
-                    .or_insert_with(|| crate::services::random_secret(43))
+                    .or_insert_with(random_key)
                     .clone(),
                 Missing::Placeholder => generated
                     .values
@@ -306,6 +347,7 @@ pub(crate) fn render_files(
     manifest: &Manifest,
     inputs: &ProjectInputs,
 ) -> Result<Vec<RenderedFile>> {
+    manifest.refuse_native_only()?;
     let ns = manifest.namespace();
     let creds = &inputs.credentials;
     let mut files = Vec::new();
@@ -820,7 +862,12 @@ fn shell_command(command: &[String]) -> String {
         .join(" ")
 }
 
-fn render_dev_supervisor_configmap(ns: &str, workload: &WorkloadConfig, dev: &DevConfig) -> String {
+/// Pause before building unchanged sources again after a failure.
+const BUILD_RETRY_SECONDS: u32 = 30;
+
+/// Script that installs, builds, migrates and runs an application from `/workspace`, again each
+/// time its sources change.
+pub(crate) fn dev_entrypoint(dev: &DevConfig) -> String {
     let watch_paths = if dev.watch.is_empty() {
         vec![".".to_string()]
     } else {
@@ -850,31 +897,43 @@ fn render_dev_supervisor_configmap(ns: &str, workload: &WorkloadConfig, dev: &De
         shell_command(&dev.migrate)
     };
     lines.extend([
-        format!("fingerprint() {{ find {find_paths} -type f -printf '%p %s %T@\\n' 2>/dev/null | sort | sha256sum; }}"),
+        // `stat` rather than `find -printf`, which BusyBox (Alpine) does not have.
+        format!("fingerprint() {{ find {find_paths} -type f -exec stat -c '%n %s %y' {{}} + 2>/dev/null | sort | sha256sum; }}"),
         "child=".to_string(),
         "stop_child() { if [ -n \"$child\" ]; then kill -TERM \"$child\" 2>/dev/null || true; wait \"$child\" 2>/dev/null || true; child=; fi; }".to_string(),
         "trap 'stop_child; exit 0' TERM INT".to_string(),
         "built=".to_string(),
+        "failed=".to_string(),
+        "pause=0".to_string(),
         "while true; do".to_string(),
         "  current=\"$(fingerprint)\"".to_string(),
-        "  if [ \"$current\" != \"$built\" ]; then".to_string(),
+        // The same sources fail the same way, unless the cause was the network.
+        "  if [ \"$current\" = \"$failed\" ] && [ $pause -gt 0 ]; then pause=$((pause - 1))".to_string(),
+        "  elif [ \"$current\" != \"$built\" ]; then".to_string(),
+        "    failed=$current".to_string(),
+        format!("    pause={BUILD_RETRY_SECONDS}"),
         format!("    if {build}; then"),
         format!("      if {migrate}; then"),
         "        stop_child".to_string(),
         format!("        {} &", shell_command(&dev.run)),
         "        child=$!".to_string(),
         "        built=$current".to_string(),
-        "      else echo '[oasys dev] migration failed; keeping the last healthy process' >&2; fi".to_string(),
-        "    else echo '[oasys dev] build failed; keeping the last healthy process' >&2; fi".to_string(),
+        "        failed=".to_string(),
+        format!("      else echo '[oasys dev] migration failed; next try on a change or in {BUILD_RETRY_SECONDS} s' >&2; fi"),
+        format!("    else echo '[oasys dev] build failed; next try on a change or in {BUILD_RETRY_SECONDS} s' >&2; fi"),
         "  fi".to_string(),
         "  if [ -n \"$child\" ] && ! kill -0 \"$child\" 2>/dev/null; then wait \"$child\" || true; child=; built=; fi".to_string(),
         "  sleep 1".to_string(),
         "done".to_string(),
     ]);
+    lines.join("\n")
+}
+
+fn render_dev_supervisor_configmap(ns: &str, workload: &WorkloadConfig, dev: &DevConfig) -> String {
     format!(
         "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: oasys-dev-{}\n  namespace: {ns}\ndata:\n  entrypoint.sh: |\n{}\n",
         workload.name,
-        indent_block(&lines.join("\n"), 4)
+        indent_block(&dev_entrypoint(dev), 4)
     )
 }
 
@@ -1035,6 +1094,89 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn a_copy_of_generated_secrets_never_replaces_a_value() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = OasysPaths {
+            root: home.path().to_path_buf(),
+        };
+        let manifest = |environment: &str| {
+            Manifest::from_hcl(&format!(
+                r#"
+project "shop" {{
+  environment = "{environment}"
+  domain      = "shop.test"
+}}
+secret "app" {{ generate = ["KEY", "OTHER"] }}
+app "api" {{
+  image    = "example/api"
+  port     = 80
+  env_from = ["secret.app"]
+}}
+"#
+            ))
+            .unwrap()
+        };
+        let (source, target) = (manifest("dev"), manifest("feat"));
+        let write = |manifest: &Manifest, body: &str| {
+            let file = paths.generated_secret_file(&manifest.namespace(), "app");
+            write_secret_file(&file, body).unwrap();
+        };
+        let copy = || copy_generated_secrets(&paths, &source, &target).unwrap();
+        assert!(copy().is_empty(), "rien à copier");
+
+        write(&source, r#"{"values":{"KEY":"a","OTHER":"b"}}"#);
+        write(&target, r#"{"values":{"KEY":"own"}}"#);
+        assert_eq!(copy(), ["app.KEY"]);
+        let values = project_secrets(&paths, &target, Missing::Placeholder).unwrap();
+        assert_eq!(values[0].1["KEY"], "own");
+        assert_eq!(values[0].1["OTHER"], "b");
+    }
+
+    #[test]
+    fn a_failed_build_waits_for_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = |script: &str| vec!["sh".to_string(), "-c".into(), script.into()];
+        let dev = DevConfig {
+            sync: ".".into(),
+            watch: Vec::new(),
+            ignore: Vec::new(),
+            install: Vec::new(),
+            build: command("echo built >> builds; exit 1"),
+            migrate: Vec::new(),
+            caches: Vec::new(),
+            run: command("sleep 60"),
+        };
+        let script = dev_entrypoint(&dev)
+            .replace("cd /workspace/", &format!("cd {}/", dir.path().display()))
+            // The guests' `stat` is not the one of macOS.
+            .replace(
+                "fingerprint() {",
+                "fingerprint() { cat source; }; unused() {",
+            )
+            .replace("sleep 1\n", "sleep 0.05\n");
+        let builds = || {
+            std::fs::read_to_string(dir.path().join("builds"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        std::fs::write(dir.path().join("source"), "one").unwrap();
+        let mut shell = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let unchanged = builds();
+        std::fs::write(dir.path().join("source"), "two").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let changed = builds();
+        shell.kill().unwrap();
+        shell.wait().unwrap();
+        assert_eq!((unchanged, changed), (1, 2));
+    }
+
+    #[test]
     fn renders_complete_environment_bundle() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1184,7 +1326,12 @@ router "discord-interactions" {
         );
         assert!(first[0].1.contains("name: oasys-app-app"));
         let stored = paths.generated_secret_file(&manifest.namespace(), "app");
-        assert!(stored.exists());
+        let generated: GeneratedProjectSecret =
+            serde_json::from_str(&fs::read_to_string(&stored).unwrap()).unwrap();
+        let key = base64::engine::general_purpose::STANDARD
+            .decode(&generated.values["ENCRYPTION_KEY"])
+            .expect("base64");
+        assert_eq!(key.len(), 32);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -8,7 +8,7 @@ pub enum VmdError {
         source: tonic::transport::Error,
     },
     #[error("oasys-vmd: {0}")]
-    Rpc(#[from] tonic::Status),
+    Rpc(tonic::Status),
     #[error("oasys-vmd a fermé le flux {stream} sans réponse finale")]
     StreamClosed { stream: &'static str },
     #[error("délai dépassé ({seconds} s) pour {operation}")]
@@ -16,6 +16,14 @@ pub enum VmdError {
         operation: &'static str,
         seconds: u64,
     },
+}
+
+/// Sans `#[from]`, qui ferait du statut une cause : son message, déjà dans le nôtre, serait affiché
+/// deux fois.
+impl From<tonic::Status> for VmdError {
+    fn from(status: tonic::Status) -> Self {
+        Self::Rpc(status)
+    }
 }
 
 impl VmdError {

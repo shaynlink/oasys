@@ -3,7 +3,8 @@
 
 use crate::cri_cluster::{kube, node_ready};
 use crate::cri_infra::{CriLayout, DAEMONS, daemon_pid};
-use crate::service::{self, Agent};
+use crate::engine::{ApiState, PodHealth, PodState, PodUsage, Snapshot};
+use crate::service::{self, Agent, Lifetime};
 use crate::state::OasysPaths;
 use anyhow::{Context, Result};
 use k8s_openapi::api::core::v1::{ContainerStatus, Event, Node, Pod};
@@ -18,54 +19,6 @@ const METRICS_URL: &str = "http://127.0.0.1:9465/metrics";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Échecs consécutifs avant de déclarer l'API injoignable.
 const API_FAILURES: u32 = 2;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PodHealth {
-    Ready,
-    Pending,
-    Failing,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PodState {
-    /// `<namespace>/<pod>`.
-    pub name: String,
-    pub health: PodHealth,
-    pub reason: String,
-    pub restarts: i32,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PodUsage {
-    pub name: String,
-    /// Cœurs utilisés depuis le relevé précédent.
-    pub cpu: Option<f64>,
-    pub watts: Option<f64>,
-    pub memory: Option<u64>,
-    pub configured_memory: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ApiState {
-    /// Premier relevé en cours, ou un échec isolé pas encore confirmé.
-    Unknown,
-    Up,
-    Down(String),
-}
-
-#[derive(Debug, Clone)]
-pub struct Snapshot {
-    /// Démons du cluster et agents launchd installés.
-    pub processes: Vec<(String, bool)>,
-    pub api: ApiState,
-    /// Dernier état connu quand l'API ne répond plus.
-    pub nodes: Vec<(String, bool)>,
-    pub pods: Vec<PodState>,
-    /// `None` quand oasys-cri ne sert pas ses métriques.
-    pub usage: Option<Vec<PodUsage>>,
-    /// Événements `Warning` apparus depuis le relevé précédent : objet et message.
-    pub warnings: Vec<(String, String)>,
-}
 
 /// Raison d'un conteneur en échec : attente anormale ou dernière sortie en erreur.
 fn container_failure(status: &ContainerStatus) -> Option<String> {
@@ -245,6 +198,7 @@ impl Poller {
                 .map(|daemon| (daemon.to_string(), daemon_pid(&layout, daemon).is_some()));
             let agents = Agent::ALL
                 .into_iter()
+                .filter(|agent| matches!(agent.lifetime(), Lifetime::Kept { .. }))
                 .filter(|agent| service::installed(*agent))
                 .map(|agent| {
                     let running = matches!(

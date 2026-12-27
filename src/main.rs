@@ -11,11 +11,13 @@ mod dev;
 mod device;
 mod dns;
 mod doctor;
+mod engine;
 mod gateway;
 mod gateway_http;
 mod grafana;
 mod internal_db;
 mod kube_client;
+mod kube_target;
 mod login;
 mod network;
 mod pki;
@@ -45,15 +47,21 @@ use anyhow::{Result, bail};
 use clap::{Parser, ValueEnum};
 use cli::{
     AuthCommand, BranchCommand, CaCommand, CacheCommand, Cli, ClusterCommand, Command, CriCommand,
-    DevArgs, DeviceCommand, DnsCommand, EnvCommand, GatewayCommand, GrafanaCommand, NetworkCommand,
-    PlatformCommand, ServiceCommand, StackCommand, StateCommand, TunnelCommand, VmCommand,
-    VmImageBuild, VmImageCommand, WatchCommand,
+    DevArgs, DeviceCommand, DnsCommand, EnvCommand, GatewayCommand, GrafanaCommand, NativeCommand,
+    NativePostgresCommand, NetworkCommand, PlatformCommand, ServiceCommand, StackCommand,
+    StateCommand, TunnelCommand, VmCommand, VmImageBuild, VmImageCommand, WatchCommand,
 };
 use cluster::ClusterSpec;
 use config::{
-    ConfigError, Manifest, default_hcl_template, default_manifest_template, normalize_tld,
+    ConfigError, EngineKind, Manifest, default_hcl_template, default_manifest_template,
+    normalize_tld,
 };
 use dns::DnsStore;
+use engine::{
+    Engine,
+    kubernetes::KubernetesEngine,
+    native::{LogQuery, NativeEngine, NativeRoutes, Postgres},
+};
 use gateway::GatewayOptions;
 use grafana::{GRAFANA_NAMESPACE, GrafanaBuildRecord, GrafanaBuildSpec, GrafanaDeploySpec};
 use internal_db::{
@@ -100,7 +108,7 @@ fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
     let cmd_tag = command_name(&cli.command);
     let res = run_cli(cli);
-    let pending = matches!(&res, Err(error) if error.is::<reconcile::PendingChanges>());
+    let pending = matches!(&res, Err(error) if error.is::<engine::PendingChanges>());
     let succeeded = res.is_ok() || pending;
     telemetry::emit_control_plane_span(cmd_tag, start.elapsed().as_millis(), succeeded);
     if pending {
@@ -117,12 +125,19 @@ fn split_branch(
     output: &std::path::Path,
     force: bool,
     import_secrets: bool,
+    clone_data: bool,
 ) -> Result<()> {
     let manifest = Manifest::load(file)?;
     let project_dir = file.parent().unwrap_or_else(|| std::path::Path::new("."));
     let branch = branch::git_branch(project_dir, name)?;
     let siblings = branch::local_branches(project_dir);
-    let plan = branch::split(&manifest, &branch, &siblings, &paths.secrets_dir())?;
+    let mut plan = branch::split(&manifest, &branch, &siblings, &paths.secrets_dir())?;
+    if clone_data {
+        if engine::choose(paths, &plan.manifest)? != EngineKind::Native {
+            bail!("--clone-data demande le moteur natif (engine = \"native\" dans le manifeste)");
+        }
+        plan.clone_data(&manifest)?;
+    }
     if output.exists() && !force {
         bail!(
             "{} existe déjà (utilise --force pour le régénérer)",
@@ -191,6 +206,18 @@ fn split_branch(
             );
         }
     }
+    if let Some(source) = plan.manifest.cloned_namespace() {
+        println!("Base: copie de celle de {source}, au premier démarrage");
+        if import_secrets {
+            for key in render::copy_generated_secrets(paths, &manifest, &plan.manifest)? {
+                println!("  secret {key} déjà généré pour la branche, conservé");
+            }
+        } else if plan.manifest.secrets.iter().any(|s| !s.generate.is_empty()) {
+            println!(
+                "  ses secrets générés diffèrent de ceux de {source}: ce que la base chiffre avec eux reste illisible, sauf avec --import-secrets"
+            );
+        }
+    }
     if !branch::ignored_by_git(project_dir, output) {
         println!(
             "{} n'est pas ignoré par Git: ajoute-le au .gitignore",
@@ -211,6 +238,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Dev(_) => "dev",
         Command::Tunnel { .. } => "tunnel",
         Command::Watch(_) => "watch",
+        Command::Native { .. } => "native",
         Command::Branch { .. } => "branch",
         Command::Ca { .. } => "ca",
         Command::Device { .. } => "device",
@@ -231,6 +259,14 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Upgrade { .. } => "upgrade",
         Command::Vm { .. } => "vm",
     }
+}
+
+/// The engine that runs the environment of a manifest.
+fn engine_for<'a>(paths: &'a OasysPaths, manifest: &Manifest) -> Result<Box<dyn Engine + 'a>> {
+    Ok(match engine::choose(paths, manifest)? {
+        EngineKind::Kubernetes => Box::new(KubernetesEngine::new(paths)),
+        EngineKind::Native => Box::new(NativeEngine::new(paths)),
+    })
 }
 
 fn run_cli(cli: Cli) -> Result<()> {
@@ -294,18 +330,20 @@ fn run_cli(cli: Cli) -> Result<()> {
             );
         }
         Command::Plan(args) => {
-            let plan = reconcile::plan(&paths, &Manifest::load(&args.file)?)?;
+            let manifest = Manifest::load(&args.file)?;
+            let plan = engine_for(&paths, &manifest)?.plan(&manifest)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
                 println!("{plan}");
             }
             if args.check && !plan.changes.is_empty() {
-                return Err(reconcile::PendingChanges.into());
+                return Err(engine::PendingChanges.into());
             }
         }
         Command::Apply(args) => {
-            reconcile::apply(&paths, &Manifest::load(&args.file)?, args.prune)?;
+            let manifest = Manifest::load(&args.file)?;
+            engine_for(&paths, &manifest)?.apply(&manifest, args.prune)?;
         }
         Command::Dev(DevArgs {
             file,
@@ -316,7 +354,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             let manifest = Manifest::load(&file)?;
             let project_dir = file.parent().unwrap_or_else(|| std::path::Path::new("."));
             dev::run(
-                &paths,
+                engine_for(&paths, &manifest)?.as_ref(),
                 &manifest,
                 project_dir,
                 dev::DevOptions {
@@ -339,6 +377,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 output,
                 force,
                 import_secrets,
+                clone_data,
             } => split_branch(
                 &paths,
                 &file,
@@ -346,6 +385,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 &output,
                 force,
                 import_secrets,
+                clone_data,
             )?,
         },
         Command::Ca { action } => match action {
@@ -510,7 +550,13 @@ fn run_cli(cli: Cli) -> Result<()> {
                 cluster.as_deref(),
                 dry_run,
             )?,
-            ClusterCommand::Down { name, dry_run } => cluster::cluster_down(&name, dry_run)?,
+            ClusterCommand::Down { name, dry_run } => {
+                cluster::cluster_down(&paths, &name, dry_run)?
+            }
+            ClusterCommand::Trust { context } => {
+                let server = kube_target::trust(&paths, &context)?;
+                println!("Cluster « {context} » ({server}) reconnu par Oasys.");
+            }
             ClusterCommand::Status => cluster::cluster_status()?,
         },
         Command::Env { action } => match action {
@@ -528,10 +574,11 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             EnvCommand::Apply { file, dry_run } => {
                 let manifest = Manifest::load(&file)?;
+                let engine = engine_for(&paths, &manifest)?;
                 if dry_run {
-                    println!("{}", reconcile::plan(&paths, &manifest)?);
+                    println!("{}", engine.plan(&manifest)?);
                 } else {
-                    reconcile::apply(&paths, &manifest, false)?;
+                    engine.apply(&manifest, false)?;
                 }
             }
             EnvCommand::PlanServices { file, write_env } => {
@@ -1053,8 +1100,22 @@ fn run_cli(cli: Cli) -> Result<()> {
                 },
             )?,
             GatewayCommand::Routes => {
-                let client = kube_client::OasysKubeClient::connect(None)?;
-                let routes = client.discover_ingress_routes_raw()?;
+                let native = NativeRoutes::new(&paths).list()?;
+                for route in &native {
+                    println!(
+                        "  {:<28} -> {}/{} :{} (natif)",
+                        route.host, route.namespace, route.spec.app, route.spec.port
+                    );
+                }
+                let routes = kube_client::OasysKubeClient::connect(None)
+                    .and_then(|client| client.discover_ingress_routes_raw());
+                let routes = match routes {
+                    Err(error) if !native.is_empty() => {
+                        println!("Cluster injoignable : {error:#}");
+                        return Ok(());
+                    }
+                    routes => routes?,
+                };
                 if routes.is_empty() {
                     println!("Aucune route Ingress trouvée dans le cluster.");
                 } else {
@@ -1087,18 +1148,23 @@ fn run_cli(cli: Cli) -> Result<()> {
             Some(WatchCommand::Secrets { file, poll_ms }) => {
                 let manifest = Manifest::load(&file)?;
                 watch_secrets::watch_secrets(
-                    &paths,
+                    engine_for(&paths, &manifest)?.as_ref(),
                     &manifest,
                     std::time::Duration::from_millis(poll_ms.max(100)),
                 )?;
             }
             None => {
                 let mut namespaces = args.namespace;
-                if let Some(file) = &args.file {
-                    namespaces.push(Manifest::load(file)?.namespace());
-                }
+                let engine: Box<dyn Engine> = match &args.file {
+                    Some(file) => {
+                        let manifest = Manifest::load(file)?;
+                        namespaces.push(manifest.namespace());
+                        engine_for(&paths, &manifest)?
+                    }
+                    None => Box::new(KubernetesEngine::new(&paths)),
+                };
                 watch::watch(
-                    &paths,
+                    engine.as_ref(),
                     watch::WatchOptions {
                         filter: watch_logs::LogFilter {
                             namespaces,
@@ -1111,6 +1177,50 @@ fn run_cli(cli: Cli) -> Result<()> {
                     },
                 )?;
             }
+        },
+        Command::Native { action } => match action {
+            NativeCommand::Up => NativeEngine::new(&paths).up()?,
+            NativeCommand::Status => NativeEngine::new(&paths).status()?,
+            NativeCommand::Logs {
+                target,
+                since,
+                grep,
+                lines,
+                follow,
+            } => NativeEngine::new(&paths).logs(&LogQuery {
+                target,
+                since,
+                grep,
+                lines,
+                follow,
+            })?,
+            NativeCommand::Metrics { port } => NativeEngine::new(&paths).metrics(port)?,
+            NativeCommand::Down => NativeEngine::new(&paths).down()?,
+            NativeCommand::Remove { namespace } => NativeEngine::new(&paths).remove(&namespace)?,
+            NativeCommand::Postgres { action } => {
+                let engine = NativeEngine::new(&paths);
+                let postgres = Postgres::new(&engine)?;
+                match action {
+                    NativePostgresCommand::List => postgres.list()?,
+                    NativePostgresCommand::Backup { namespace, output } => {
+                        postgres.backup(&namespace, output)?;
+                    }
+                    NativePostgresCommand::Restore { namespace, file } => {
+                        postgres.restore(&namespace, &file)?;
+                    }
+                    NativePostgresCommand::Import { namespace } => postgres.import(&namespace)?,
+                    NativePostgresCommand::Clone { source, target } => {
+                        postgres.clone(&source, &target)?;
+                    }
+                    NativePostgresCommand::Drop { namespace } => {
+                        postgres.drop_database(&namespace)?;
+                    }
+                    NativePostgresCommand::Forward { namespace, port } => {
+                        postgres.forward(&namespace, port)?;
+                    }
+                }
+            }
+            NativeCommand::Serve => engine::native::serve(&paths)?,
         },
         Command::Service { action } => match action {
             ServiceCommand::Install {

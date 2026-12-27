@@ -106,9 +106,65 @@ Pannes courantes :
   `~/.oasys/cri/infra`. Après un crash, le superviseur détecte cette erreur, effectue ce même
   nettoyage et recrée le cluster. Les volumes, la base kine et les images ne sont jamais effacés.
 
+### Mémoire des pod-VM
+oasys-vmd rend à macOS la mémoire que les VM Linux calmes n'utilisent plus (ADR-018). Chaque
+récupération est journalisée :
+
+```bash
+grep 'rendus à macOS' ~/.oasys/cri/logs/oasys-vmd.log
+```
+
+## Disque de données abîmé
+La base kine (`oasys-cp-kine.ext4`) et l'état du kubelet (`oasys-node-kubelet.ext4`) sont des
+disques ext4 dans `~/.oasys/cri/infra/data/`. À chaque démarrage, oasys-vmd les vérifie avec
+`e2fsck -p` avant de les monter (ADR-019) :
+- réparé : le cluster démarre, `oasys-vmd.log` indique « disque … réparé par e2fsck » ;
+- non réparable sans décision : la VM n'est pas lancée et `oasys cri up` (ou
+  `~/.oasys/logs/cluster.log`) affiche « disque … non monté : e2fsck -p n'a pas pu… », à chaque essai ;
+- `e2fsck n'a pas pu être lancé` : image d'outils trop ancienne, lancer `guest/build-images.sh`.
+
+« encore monté à l'arrêt » dans `oasys-vmd.log` : le démontage n'a pas abouti dans le délai ; le
+disque est vérifié au démarrage suivant, rien à faire.
+
+Réparer à la main :
+1. Arrêter le cluster, sans quoi e2fsck et la VM écriraient en même temps :
+   ```bash
+   oasys service uninstall      # si installé : retire les agents, garde l'état et les options
+   oasys cri down
+   oasys cri status             # oasys-vmd doit être « arrêté »
+   ```
+2. Copier les disques (clones APFS, instantanés et sans espace supplémentaire) :
+   ```bash
+   cp -cR ~/.oasys/cri/infra/data ~/.oasys/cri/infra/backup-$(date +%F-%H%M)
+   ```
+3. Réparer le disque nommé dans le message, puis vérifier (le second passage doit finir sans erreur) :
+   ```bash
+   brew install e2fsprogs
+   fsck="$(brew --prefix e2fsprogs)/sbin/e2fsck"
+   "$fsck" -fy ~/.oasys/cri/infra/data/oasys-cp-kine.ext4
+   "$fsck" -fn ~/.oasys/cri/infra/data/oasys-cp-kine.ext4
+   ```
+   Pour la base kine, contrôler aussi SQLite, sur une copie extraite du disque :
+   ```bash
+   debugfs="$(brew --prefix e2fsprogs)/sbin/debugfs"
+   out="$(mktemp -d)"
+   "$debugfs" -R "rdump / $out" ~/.oasys/cri/infra/data/oasys-cp-kine.ext4
+   sqlite3 "$out/state.db" "PRAGMA integrity_check"           # ok
+   rm -r "$out"                                               # contient les Secrets du cluster
+   ```
+4. Relancer : `oasys service reload` (réinstalle les agents avec leurs options), ou
+   `oasys cri up` sans agents.
+
+Si la réparation échoue :
+- `oasys-node-kubelet.ext4` ne contient que l'état local du kubelet : le déplacer hors de `data/`,
+  un disque vide est recréé au démarrage ;
+- `oasys-cp-kine.ext4` **est** l'état du cluster (objets Kubernetes, Secrets) : reprendre une copie
+  saine. Sans lui, le cluster repart vide.
+
 ## Infra permanente (launchd)
 Registre, cluster et gateway tournent en agents launchd de ta session : relancés s'ils tombent,
-redémarrés à l'ouverture de session. Avec FileVault, rien ne tourne avant le déverrouillage.
+redémarrés à l'ouverture de session. Un quatrième agent y relance les applications du moteur natif.
+Avec FileVault, rien ne tourne avant le déverrouillage.
 Une hibernation du Mac (batterie vide) arrête les VM : oasys-vmd les voit arrêtées et
 `oasys cri run` redémarre tout le cluster (journal : « VM d'infrastructure arrêtée »). Les pods
 de Job (`restartPolicy: Never`) dont la VM a disparu restent bloqués : les supprimer, le Job les
@@ -137,6 +193,7 @@ kubelet recrée le pod. Ses emptyDir repartent vides, comme après toute recréa
    | `dev.oasys.registry` | zot natif `127.0.0.1:5050` (images invitées, cache pull-through) | `~/.oasys/logs/registry.log` |
    | `dev.oasys.cluster` | `oasys cri run` : démarre le cluster, le relance, l'arrête sur SIGTERM | `~/.oasys/logs/cluster.log` |
    | `dev.oasys.gateway` | `oasys gateway serve` : HTTPS et DNS des UI | `~/.oasys/logs/gateway.log` |
+   | `dev.oasys.native` | `oasys native up`, une fois par ouverture de session : relance les applications natives | `~/.oasys/logs/native.log` |
 4. Plateforme : `oasys platform install --profile core …` (avec `KUBECONFIG=~/.oasys/cri/kubeconfig`).
 
 ### Mettre à jour
@@ -146,7 +203,7 @@ oasys upgrade --rollback      # version précédente
 ```
 `upgrade` compile la version dans `~/.oasys/releases/<commit>`, reconstruit seulement les
 artefacts invités dont les sources ont changé, la copie dans `~/.oasys/bin`, recharge les agents (le
-cluster redémarre : **tous les pods redémarrent**), puis `oasys platform upgrade` réapplique les
+cluster redémarre : **tous les pods redémarrent** ; les applications natives continuent), puis `oasys platform upgrade` réapplique les
 modules installés. Trois versions anciennes sont gardées.
 
 ### Autorisation « Réseau local » (signature stable)

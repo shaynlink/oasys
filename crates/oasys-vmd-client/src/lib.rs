@@ -19,6 +19,19 @@ use tonic::transport::{Channel, Endpoint, Uri};
 /// Socket par défaut du démon.
 pub const DEFAULT_SOCKET: &str = "/var/run/oasys/vmd.sock";
 
+/// Part fixe du surcoût mémoire d'une pod-vm, déclarée dans la `RuntimeClass oasys`
+/// (`overhead.podFixed`). Mesurée dans l'invité (ADR-004) : ~45 MiB que le noyau ne rend pas
+/// disponibles (`MemTotal`) et ~50 MiB occupés par le noyau, vminitd et l'initfs au repos.
+pub const POD_VM_FIXED_OVERHEAD_MIB: u64 = 112;
+
+/// Surcoût mémoire d'une pod-vm pour `pod_mib` MiB demandés par le pod : la part fixe, plus un
+/// huitième pour ce qui croît avec la taille de la VM (tables de pages, structures du noyau, cache
+/// de l'initfs). Sans lui, le conteneur n'a pas sa limite à disposition et, sans swap, le noyau
+/// évince en boucle les pages de son exécutable (blocage silencieux, sans OOM).
+pub fn pod_vm_overhead_mib(pod_mib: u64) -> u64 {
+    POD_VM_FIXED_OVERHEAD_MIB + pod_mib.div_ceil(8)
+}
+
 /// Sorties d'un exec non interactif.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecOutput {

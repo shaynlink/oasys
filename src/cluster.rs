@@ -1,6 +1,7 @@
 use crate::cache::init_cache_manifests;
 use crate::internal_db::InternalDb;
 use crate::kube_client::OasysKubeClient;
+use crate::kube_target;
 use crate::platform::{PlatformComponent, PlatformInstallOptions, install_platform};
 use crate::platform_catalog::{PlatformProfile, profile_components};
 use crate::stack::{ALL_STACK_COMPONENTS, StackDeployOptions, apply_component};
@@ -122,6 +123,7 @@ pub fn cluster_up(
             bail!("La commande `{bin} {}` a échoué", args.join(" "));
         }
     }
+    kube_target::trust(paths, &spec.name)?;
 
     if with_internal_stack {
         bootstrap_internal_stack(paths, tld, true, with_platform, Some(&spec.name), false)?;
@@ -209,7 +211,7 @@ pub fn bootstrap_internal_stack(
 }
 
 /// Deletes an Oasys Kubernetes cluster via `container k8s delete`.
-pub fn cluster_down(name: &str, dry_run: bool) -> Result<()> {
+pub fn cluster_down(paths: &OasysPaths, name: &str, dry_run: bool) -> Result<()> {
     let args = ["k8s", "delete", "--name", name];
     if dry_run {
         println!("container {}", args.join(" "));
@@ -222,7 +224,7 @@ pub fn cluster_down(name: &str, dry_run: bool) -> Result<()> {
     if !status.success() {
         bail!("Suppression du cluster '{name}' échouée");
     }
-    Ok(())
+    kube_target::forget(paths, name)
 }
 
 /// Shows `container system status` and `container k8s list` output.

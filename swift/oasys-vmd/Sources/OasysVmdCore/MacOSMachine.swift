@@ -183,11 +183,8 @@ public final class MacOSMachine: Machine {
     }
 
     public func start() async throws {
-        let before = VirtualizationProcesses.list()
-        try await VirtualizationProcesses.startLock.withLock { [box = self.box] in
-            try await box.start()
-        }
-        pid.value = VirtualizationProcesses.list().subtracting(before).min()
+        try await box.start()
+        pid.value = VirtualizationProcesses.owner(ofDisk: spec.macos.disk)
         let box = self.box
         let listener = try UnixListener(path: agentSocket) { client in
             Task {

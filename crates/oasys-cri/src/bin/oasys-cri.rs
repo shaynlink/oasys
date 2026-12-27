@@ -198,9 +198,11 @@ async fn main() -> anyhow::Result<()> {
             .iter()
             .filter_map(|ip| ip.parse().ok())
             .collect();
+        let gateway = runtime.ipam.gateway();
         tokio::spawn(oasys_net::watcher::run(
             client.clone(),
-            vec![runtime.ipam.gateway(), runtime.ipam.infra_addresses().node],
+            gateway,
+            vec![gateway, runtime.ipam.infra_addresses().node],
             cluster_dns,
             runtime.clone(),
         ));

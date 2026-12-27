@@ -1050,7 +1050,16 @@ fn install_component(
         match client {
             Some(client) if !dry_run => {
                 let secrets = ensure_platform_secrets(paths)?;
-                crate::pocket_id::ensure_dex_client(client, &secrets, &options.tld)?;
+                let service = format!(
+                    "https:{}:{}",
+                    crate::pocket_id::POCKET_ID_SERVICE,
+                    crate::pocket_id::POCKET_ID_HTTPS_PORT
+                );
+                crate::pocket_id::ensure_dex_client(
+                    |request| client.service_proxy(AUTH_NAMESPACE, &service, request),
+                    &secrets,
+                    &oidc_issuer(&options.tld),
+                )?;
                 println!(
                     "    Pocket ID : ouvre {} pour créer ton compte puis enregistrer ta passkey",
                     crate::pocket_id::issuer(&options.tld)

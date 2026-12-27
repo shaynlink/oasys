@@ -21,6 +21,24 @@ RUN cd nftables-${NFTABLES_VERSION} \
  && file_out="$(readelf -d /out/nft 2>&1 || true)" \
  && case "$file_out" in *NEEDED*) echo "nft n'est pas statique" >&2; exit 1 ;; esac
 
+# Vérification et réparation des disques de données des VM d'infrastructure avant leur montage
+# (ADR-019) : e2fsck, et tune2fs pour doter d'un journal les disques créés sans.
+FROM docker.io/library/alpine:3.22 AS e2fsprogs
+ARG E2FSPROGS_VERSION=1.47.3
+ARG E2FSPROGS_SHA256=857e6ef800feaa2bb4578fbc810214be5d3c88b072ea53c5384733a965737329
+RUN apk add --no-cache build-base curl xz linux-headers pkgconf
+WORKDIR /src
+RUN curl -fsSLO "https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v${E2FSPROGS_VERSION}/e2fsprogs-${E2FSPROGS_VERSION}.tar.xz" \
+ && echo "${E2FSPROGS_SHA256}  e2fsprogs-${E2FSPROGS_VERSION}.tar.xz" | sha256sum -c - \
+ && tar -xJf "e2fsprogs-${E2FSPROGS_VERSION}.tar.xz"
+RUN cd e2fsprogs-${E2FSPROGS_VERSION} \
+ && ./configure --disable-nls --disable-uuidd --disable-fuse2fs LDFLAGS=-static \
+ && make -j"$(nproc)" \
+ && for bin in e2fsck/e2fsck misc/tune2fs; do \
+      install -D -m 0755 -s "$bin" "/out/${bin##*/}"; \
+      if readelf -d "$bin" 2>&1 | grep -q NEEDED; then echo "$bin n'est pas statique" >&2; exit 1; fi; \
+    done
+
 FROM docker.io/library/alpine:3.22 AS gadget
 ARG IG_VERSION=v0.47.0
 RUN apk add --no-cache curl \
@@ -31,3 +49,5 @@ RUN apk add --no-cache curl \
 FROM scratch
 COPY --from=nft /out/nft /nft
 COPY --from=gadget /out/ig /ig
+COPY --from=e2fsprogs /out/e2fsck /e2fsck
+COPY --from=e2fsprogs /out/tune2fs /tune2fs

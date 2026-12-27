@@ -4,7 +4,8 @@
 //! keys on the environment follows from its unique name: namespace, PostgreSQL role and database
 //! (created empty), Valkey user and key prefix, generated secrets, synced sources. What a manifest
 //! can still point at another environment is moved under the branch's own domain or removed, so a
-//! branch reaches neither the outside world nor existing data unless its developer opts in.
+//! branch reaches neither the outside world nor existing data unless its developer opts in. Even
+//! then it works on a copy of the data.
 
 use crate::config::{ExposedPort, Manifest, SecretConfig};
 use crate::render::read_env_file;
@@ -211,6 +212,9 @@ pub fn split(
             )
     });
 
+    if let Some(postgres) = &mut manifest.services.postgres {
+        postgres.clone_from = None;
+    }
     // Without an explicit prefix, streams and topics are named after the environment.
     if let Some(nats) = &mut manifest.services.nats {
         nats.subject_prefix = None;
@@ -252,6 +256,19 @@ pub fn split(
         removed,
         secrets,
     })
+}
+
+impl BranchSplitPlan {
+    /// Makes the branch start from a copy of the source environment's database.
+    pub fn clone_data(&mut self, source: &Manifest) -> Result<()> {
+        let postgres = self.manifest.services.postgres.as_mut();
+        let Some(postgres) = postgres.filter(|postgres| postgres.enabled) else {
+            bail!("--clone-data : le projet n'active pas postgres");
+        };
+        postgres.clone_from = Some(source.environment.clone());
+        self.manifest.validate()?;
+        Ok(())
+    }
 }
 
 /// Records what is dropped; always false, to end a `retain` predicate.
@@ -641,6 +658,29 @@ ci:
                 "clé WAREHOUSE_DATABASE_URL du secret warehouse",
             ]
         );
+    }
+
+    #[test]
+    fn a_branch_copies_the_data_of_its_source_only_when_asked() {
+        let mut source = source_manifest();
+        let mut plan = split(&source, "feat/x", &[], Path::new("/oasys/secrets")).unwrap();
+        assert_eq!(plan.manifest.cloned_namespace(), None);
+        plan.clone_data(&source).unwrap();
+        assert_eq!(
+            plan.manifest.cloned_namespace().as_deref(),
+            Some("demo-dev")
+        );
+        let body = render(&plan, Path::new("oasys.hcl"), "feat/x").unwrap();
+        let read: Manifest = serde_yaml_ng::from_str(&body).unwrap();
+        assert_eq!(read.cloned_namespace().as_deref(), Some("demo-dev"));
+
+        // A branch of a branch does not inherit the choice.
+        let next = split(&read, "feat/y", &[], Path::new("/oasys/secrets")).unwrap();
+        assert_eq!(next.manifest.cloned_namespace(), None);
+
+        source.services.postgres = None;
+        let mut plan = split(&source, "feat/x", &[], Path::new("/oasys/secrets")).unwrap();
+        assert!(plan.clone_data(&source).is_err());
     }
 
     #[test]

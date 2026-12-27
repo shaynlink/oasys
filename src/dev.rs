@@ -1,16 +1,21 @@
 use crate::config::Manifest;
-use crate::reconcile;
-use crate::state::OasysPaths;
+use crate::engine::{Engine, ObserveRequest, Observers};
+use crate::watch_logs::LogFilter;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
 
 /// Where pods see the synced sources.
 const WORKSPACE: &str = "/workspace";
+
+/// Lines of each application shown when `oasys dev` starts.
+const LOG_HISTORY: usize = 10;
 
 const DEFAULT_EXCLUDES: &[&str] = &[
     ".git",
@@ -40,42 +45,31 @@ struct SyncTarget {
     mount_points: Vec<PathBuf>,
 }
 
-/// Foreground `kubectl port-forward` children kept alive while `oasys dev`
-/// runs. Local bindings are explicit in the manifest and never become ingress
-/// routes or tunnel candidates by themselves.
-struct LocalPortForwards(Vec<Child>);
-
-impl Drop for LocalPortForwards {
-    fn drop(&mut self) {
-        for child in &mut self.0 {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
 pub fn run(
-    paths: &OasysPaths,
+    engine: &dyn Engine,
     manifest: &Manifest,
     project_dir: &Path,
     options: DevOptions,
 ) -> Result<()> {
-    let targets = sync_targets(paths, manifest, project_dir)?;
+    let targets = sync_targets(&engine.workspace(manifest), manifest, project_dir)?;
     if targets.is_empty() {
         bail!("aucun workload ne déclare un bloc dev");
     }
     sync_all(&targets)?;
     if !options.sync_only {
-        reconcile::apply(paths, manifest, false)?;
+        engine.apply(manifest, false)?;
     }
     if options.once {
         return Ok(());
     }
 
-    let _port_forwards = if options.sync_only {
+    let _running = if options.sync_only {
         None
     } else {
-        Some(start_local_port_forwards(paths, manifest)?)
+        Some((
+            engine.forward_ports(manifest)?,
+            show_logs(engine, manifest)?,
+        ))
     };
 
     let mut previous_fingerprints = fingerprints(&targets)?;
@@ -90,54 +84,51 @@ pub fn run(
     }
 }
 
-fn start_local_port_forwards(paths: &OasysPaths, manifest: &Manifest) -> Result<LocalPortForwards> {
-    let Some(local) = &manifest.network.local else {
-        return Ok(LocalPortForwards(Vec::new()));
+/// Prints what the applications write, until the returned runtime is dropped: a failed build is
+/// visible nowhere else.
+fn show_logs(engine: &dyn Engine, manifest: &Manifest) -> Result<Runtime> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .context("runtime Tokio")?;
+    let namespace = manifest.namespace();
+    let (log_sender, mut logs) = mpsc::channel(4096);
+    // Only the logs matter: the first snapshot closes that channel.
+    let (snapshot_sender, _) = mpsc::channel(1);
+    let request = ObserveRequest {
+        filter: LogFilter {
+            namespaces: vec![namespace.clone()],
+            sources: Vec::new(),
+        },
+        history: LOG_HISTORY,
+        interval: Duration::from_secs(60),
     };
-    if !local.enabled {
-        return Ok(LocalPortForwards(Vec::new()));
+    let observers = Observers {
+        logs: log_sender,
+        snapshots: snapshot_sender,
+    };
+    let context = runtime.enter();
+    // Showing the logs is a convenience: the synchronisation goes on without them.
+    if let Err(error) = engine.observe(request, observers) {
+        eprintln!("[dev] journaux indisponibles : {error:#}");
     }
-    let kubeconfig = paths.root.join("cri").join("kubeconfig");
-    let mut children = Vec::new();
-    for port in &local.expose_ports {
-        let mapping = format!("{}:{}", port.host_port, port.target_port);
-        let child = Command::new("kubectl")
-            .env("KUBECONFIG", &kubeconfig)
-            .args([
-                "-n",
-                &manifest.namespace(),
-                "port-forward",
-                "--address",
-                "127.0.0.1",
-                &format!("svc/{}", port.service),
-                &mapping,
-            ])
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "impossible d'ouvrir le port local 127.0.0.1:{} vers {}/{}",
-                    port.host_port, port.service, port.target_port
-                )
-            })?;
-        println!(
-            "[dev] local uniquement: http://127.0.0.1:{} -> {}/{}",
-            port.host_port, port.service, port.target_port
-        );
-        children.push(child);
-    }
-    Ok(LocalPortForwards(children))
+    drop(context);
+    let prefix = format!("{namespace}/");
+    runtime.spawn(async move {
+        while let Some(line) = logs.recv().await {
+            let source = line.source.strip_prefix(&prefix).unwrap_or(&line.source);
+            println!("{source} | {}", line.message);
+        }
+    });
+    Ok(runtime)
 }
 
 fn sync_targets(
-    paths: &OasysPaths,
+    workspace: &Path,
     manifest: &Manifest,
     project_dir: &Path,
 ) -> Result<Vec<SyncTarget>> {
-    let workspace = paths
-        .root
-        .join("cri")
-        .join("hostpaths")
-        .join(manifest.namespace());
     // Workloads may share a destination: each sync has to spare the mount points of all of them.
     let caches = manifest
         .workloads
@@ -209,7 +200,7 @@ fn sync_all(targets: &[SyncTarget]) -> Result<()> {
     for target in targets {
         fs::create_dir_all(&target.destination).with_context(|| {
             format!(
-                "Création du workspace CRI impossible: {}",
+                "Création du workspace impossible: {}",
                 target.destination.display()
             )
         })?;
@@ -288,6 +279,9 @@ fn fingerprint_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::{ObserveRequest, Observers, PortForwards, ProjectPlan};
+    use std::cell::Cell;
+    use std::collections::BTreeSet;
 
     #[test]
     fn sync_paths_cannot_escape_the_project() {
@@ -317,6 +311,81 @@ mod tests {
         assert!(workspace.join("web/node_modules").is_dir());
     }
 
+    /// An engine without any cluster: it records what `oasys dev` asks for.
+    struct FakeEngine {
+        workspace: PathBuf,
+        /// Whether the sources were there when the environment was applied.
+        applied_after_sync: Cell<Option<bool>>,
+    }
+
+    impl Engine for FakeEngine {
+        fn plan(&self, _: &Manifest) -> Result<ProjectPlan> {
+            bail!("plan inattendu")
+        }
+
+        fn apply(&self, _: &Manifest, prune: bool) -> Result<()> {
+            assert!(!prune, "dev ne supprime rien");
+            let synced = self.workspace.join("Cargo.toml").is_file();
+            self.applied_after_sync.set(Some(synced));
+            Ok(())
+        }
+
+        fn workspace(&self, _: &Manifest) -> PathBuf {
+            self.workspace.clone()
+        }
+
+        fn forward_ports(&self, _: &Manifest) -> Result<PortForwards> {
+            bail!("ports inattendus")
+        }
+
+        fn reload_secrets(&self, _: &Manifest, _: &BTreeSet<&str>) -> Result<()> {
+            bail!("secrets inattendus")
+        }
+
+        fn observe(&self, _: ObserveRequest, _: Observers) -> Result<()> {
+            bail!("observation inattendue")
+        }
+    }
+
+    #[test]
+    fn dev_runs_on_any_engine_and_syncs_before_applying() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("project");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("Cargo.toml"), "").unwrap();
+        let manifest = Manifest::from_hcl(
+            r#"
+project "demo" {
+  environment = "dev"
+  domain      = "demo.test"
+}
+app "api" {
+  image = "example/api"
+  port  = 8080
+  dev {
+    sync = "."
+    run  = ["true"]
+  }
+}
+"#,
+        )
+        .unwrap();
+        for (sync_only, applied) in [(true, None), (false, Some(true))] {
+            let engine = FakeEngine {
+                workspace: dir.path().join(format!("workspace-{sync_only}")),
+                applied_after_sync: Cell::new(None),
+            };
+            let options = DevOptions {
+                once: true,
+                sync_only,
+                poll_interval: Duration::ZERO,
+            };
+            run(&engine, &manifest, &source, options).unwrap();
+            assert!(engine.workspace.join("Cargo.toml").is_file());
+            assert_eq!(engine.applied_after_sync.get(), applied);
+        }
+    }
+
     #[test]
     fn a_manifest_in_the_current_directory_syncs_that_directory() {
         let manifest: Manifest = serde_yaml_ng::from_str(
@@ -339,15 +408,10 @@ workloads:
 "#,
         )
         .unwrap();
-        let paths = OasysPaths {
-            root: PathBuf::from("/oasys"),
-        };
-        let targets = sync_targets(&paths, &manifest, Path::new("")).unwrap();
+        let workspace = Path::new("/oasys/demo-dev");
+        let targets = sync_targets(workspace, &manifest, Path::new("")).unwrap();
         assert!(targets[0].source.is_dir());
-        assert_eq!(
-            targets[0].destination,
-            Path::new("/oasys/cri/hostpaths/demo-dev")
-        );
+        assert_eq!(targets[0].destination, workspace);
         assert_eq!(targets[0].mount_points, [Path::new("web/node_modules")]);
     }
 

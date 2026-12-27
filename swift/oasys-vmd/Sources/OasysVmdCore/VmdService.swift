@@ -91,7 +91,17 @@ public struct VmdService: Oasys_Vmd_V1_Vmd.SimpleServiceProtocol {
             guard let disk = machine.attachedDisk(request.diskID) else {
                 throw VmdError.notFound(kind: "disque", id: request.diskID)
             }
-            let readOnly = spec.disks.first { $0.id == request.diskID }?.readOnly ?? false
+            let declared = spec.disks.first { $0.id == request.diskID }
+            let readOnly = declared?.readOnly ?? false
+            let persistent = declared.flatMap { disk in
+                !readOnly && GuestPaths.isPersistent(containerID: request.containerID)
+                    ? URL(fileURLWithPath: disk.hostPath) : nil
+            }
+            if let persistent {
+                try await DataDisks.prepare(
+                    device: disk.source, image: persistent, vmID: request.vmID,
+                    machine: machine, processes: processes)
+            }
             let tmpfs = try request.tmpfs.map { try TmpfsPlan.mount($0, under: request.target) }
             try await machine.withAgent { agent in
                 try await agent.mkdir(path: request.target, all: true, perms: 0o755)
@@ -99,6 +109,9 @@ public struct VmdService: Oasys_Vmd_V1_Vmd.SimpleServiceProtocol {
                     ContainerizationOCI.Mount(
                         type: disk.type, source: disk.source, destination: request.target,
                         options: readOnly ? ["ro"] : []))
+                if let persistent {
+                    machine.dataDisks?.didMount(image: persistent, target: request.target)
+                }
                 for mount in tmpfs {
                     try await agent.mkdir(path: mount.destination, all: true, perms: 0o777)
                     try await agent.mount(mount)

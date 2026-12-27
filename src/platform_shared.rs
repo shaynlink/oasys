@@ -567,6 +567,38 @@ pub fn postgres_uri(secrets: &PlatformSecrets, consumer: &PostgresConsumer) -> R
     ))
 }
 
+/// Merges the accounts of `/seed/platform.acl` into the ones `/data/users.acl` keeps for the
+/// projects. The file is replaced in one step and written to the disk at once: a power cut
+/// during a start must not lose the accounts of the projects.
+pub const VALKEY_SEED_ACL: &str = r#"touch /data/users.acl
+cp /data/users.acl /tmp/users.acl
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  name=$(echo "$line" | awk '{print $2}')
+  grep -v "^user $name " /tmp/users.acl > /tmp/users.next || true
+  echo "$line" >> /tmp/users.next
+  mv /tmp/users.next /tmp/users.acl
+done < /seed/platform.acl
+cp /tmp/users.acl /data/users.acl.next
+sync
+mv /data/users.acl.next /data/users.acl
+sync"#;
+
+/// `valkey.conf`, the same on both engines.
+pub fn render_valkey_config() -> String {
+    format!(
+        "port {VALKEY_PORT}
+dir /data
+aclfile /data/users.acl
+appendonly yes
+appendfsync everysec
+save \"\"
+maxmemory 256mb
+maxmemory-policy volatile-lru
+protected-mode no"
+    )
+}
+
 /// Renders the platform-owned ACL lines (admin + one user per consuming module).
 pub fn render_valkey_platform_acl(secrets: &PlatformSecrets) -> Result<String> {
     let mut lines = vec![
@@ -614,15 +646,7 @@ metadata:
     oasys.dev/managed: "true"
 data:
   valkey.conf: |
-    port {VALKEY_PORT}
-    dir /data
-    aclfile /data/users.acl
-    appendonly yes
-    appendfsync everysec
-    save ""
-    maxmemory 256mb
-    maxmemory-policy volatile-lru
-    protected-mode no
+{config}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -657,16 +681,7 @@ spec:
             - sh
             - -ec
             - |
-              touch /data/users.acl
-              cp /data/users.acl /tmp/users.acl
-              while IFS= read -r line; do
-                [ -z "$line" ] && continue
-                name=$(echo "$line" | awk '{{print $2}}')
-                grep -v "^user $name " /tmp/users.acl > /tmp/users.next || true
-                echo "$line" >> /tmp/users.next
-                mv /tmp/users.next /tmp/users.acl
-              done < /seed/platform.acl
-              cp /tmp/users.acl /data/users.acl
+{seed}
           volumeMounts:
             - name: data
               mountPath: /data
@@ -736,7 +751,9 @@ spec:
       port: {VALKEY_PORT}
       targetPort: valkey
 "#,
-        acl = indent_block(acl.trim_end(), 4)
+        acl = indent_block(acl.trim_end(), 4),
+        config = indent_block(&render_valkey_config(), 4),
+        seed = indent_block(VALKEY_SEED_ACL, 14)
     ))
 }
 

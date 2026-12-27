@@ -30,7 +30,7 @@
    (DNS, bindings, audit, and metadata) in `~/.oasys/state/oasys.lilia`.
    Application data remains in project services.
 
-## 2. The two execution topologies
+## 2. Execution topologies
 
 ### 2.1 `apple/container` Kubernetes
 
@@ -73,6 +73,126 @@ volumes. The macOS and Windows runtimes accept one container per pod and have
 additional restrictions. The Darwin runtime executes on the host, so it is only
 for trusted code. The invariants, CRI limitations, and security decisions are
 in the [CRI documentation](docs/oasys-cri/DECISIONS.md).
+
+### 2.3 The engine interface
+
+`plan`, `apply`, `dev` and `watch` reach the environment only through the
+`Engine` trait ([src/engine.rs](src/engine.rs)): compare, apply, locate the
+synced workspace, open loopback ports, reload secrets, and observe. They handle
+manifests, plans and snapshots, never Kubernetes objects.
+The manifest chooses the implementation: [`NativeEngine`](src/engine/native.rs), or
+[`KubernetesEngine`](src/engine/kubernetes.rs), which serves both topologies above. Without
+a choice the engine is the native one, unless the internal database has an environment of the
+same project rendered for Kubernetes: its data is there, and a native environment would start
+empty. `branch` needs no engine, since it only derives another manifest. `env render`, `platform`,
+`stack`, `gateway`, `cluster` and `cri` are Kubernetes commands and stay outside
+the interface.
+
+### 2.4 Native engine
+
+Without Kubernetes, an application is one micro-VM and nothing else runs besides
+two processes on macOS:
+
+```text
+macOS
+├── oasys native serve (Rust) : supervisor, one task per application
+├── oasys-vmd (Swift)         : second instance, own socket and network
+└── <namespace>.<app> × N     : one VM per application
+```
+
+`apply` compiles the manifest into `~/.oasys/native/environments/<namespace>.json`
+(mode 0600: it holds secret values), starts the supervisor if needed, and waits
+for the applications to run. The file is the whole contract: the supervisor reads
+it twice a second and brings the machines closer to it. An application whose
+compiled specification changes gets a new machine; one that ends or cannot start
+is retried after 1 to 30 seconds.
+
+- **Restarts.** Stopping or upgrading the supervisor leaves the machines running;
+  the next one recognises them by the fingerprint in their labels. Only
+  `oasys native down` stops them, before oasys-vmd.
+- **Sign-in.** The `dev.oasys.native` agent runs `oasys native up` once: after a reboot, and
+  after an upgrade, whose supervisor then replaces the previous one. launchd does not watch the
+  supervisor itself, which `oasys native down` has to be able to stop.
+- **Network.** 10.245.0.0/16. macOS sometimes keeps the network of a daemon that is
+  gone (`vmnet_network_create: 1001`); the engine then moves to the next subnet, up
+  to 10.254.0.0/16, and gives the applications new addresses.
+- **Names.** Every machine mounts the environment's `hosts` file, so `api`,
+  `api.<namespace>` and `api.<namespace>.svc.cluster.local` resolve as they do on
+  Kubernetes. A name leads to the machine itself, unless several may answer for it.
+- **Copies of a database.** `clone_from` names another environment of the project. `apply` fills
+  a database under a temporary name with `pg_dump` and `pg_restore`, inside the server's machine,
+  then renames it: the target exists complete or not at all, and the source is never locked. A
+  `CREATE DATABASE … TEMPLATE` would be faster but refuses a source with open connections.
+- **Replicas and updates.** [`rollout.rs`](src/engine/native/rollout.rs) compares the
+  machines of an application with the wanted version, and says which ones to start and stop
+  next: one that answers only stops if enough others do. An application with several replicas,
+  or a `strategy`, gets an address of its own. The nftables ruleset of each client spreads
+  the connections to it over the machines that are ready, so nothing stands in between; the
+  relays of the gateway and of `network.local` take each ready machine in turn, and the
+  gateway keeps no connection to such an application from one request to the next. A machine
+  that goes away gets no new connection for two seconds, then the usual stop signal. A ready
+  machine is set aside after three failed checks in a row, or at once if it stops. If another
+  supervisor takes over in the middle of an update, the machines still on the previous
+  version are replaced together: the application may stop answering for a few seconds.
+- **Firewall.** The nftables ruleset is applied before the application starts.
+  Only the Mac and the machines of the same environment get in; a shared service also
+  opens its port to the environments that enable it. Egress is enforced
+  too, unlike on the Oasys CRI: `dns-only` (the default) and `deny` reject the
+  Internet at once, and `allow-all` needs a `network.mode` other than `strict`.
+- **Loopback ports.** An application may listen on `127.0.0.1` inside its machine, and
+  still be opened on the Mac by `network.local`. oasys-vmd tries the machine's address,
+  then tries again with a DSCP mark that the guest's ruleset leads to the loopback
+  interface, for the Mac's address only. The Oasys CRI does the same.
+- **State.** `state.lilia` holds addresses and images, and belongs to the
+  supervisor alone. Development caches are sparse disks that outlive the machine
+  and go away with the application.
+- **Shared services.** They are the applications of the reserved `oasys-platform`
+  environment, which no manifest can name.
+- **PostgreSQL.** One server for every project, from the official image. It keeps its
+  Kubernetes name, so `DATABASE_URL` is the same on both engines. TLS is mandatory, the superuser
+  only connects from inside the machine, and the same idempotent script as on
+  Kubernetes creates one role and one database per environment
+  ([`provision.rs`](src/provision.rs)). Its disk, `~/.oasys/native/data`, outlives the
+  machine: oasys-vmd gives it a journal, checks it before mounting it and unmounts it
+  before stopping. Without that journal the server does not start.
+- **Backups.** `pg_dump` and `pg_restore` run inside the machine and stream through
+  oasys-vmd. A restore fills a second database, locks the project out, saves the
+  current database, then swaps both names in one transaction. A failure before the
+  swap leaves the project's database as it was.
+- **Valkey.** Same image, configuration and accounts as on Kubernetes. The accounts live
+  next to the data; the file is replaced in one step, then flushed, so that a power cut
+  during a start loses none.
+- **Routes.** The specification lists the hosts of the environment. `oasys gateway serve`
+  reads it every two seconds, apart from the cluster's Ingress, and opens one loopback
+  relay per application port. The relay goes through oasys-vmd: the gateway needs no
+  access to the machines' network. TLS and headers are handled as for an Ingress.
+- **Logs.** oasys-vmd writes what each application prints to a file of the Mac, set aside
+  at 10 MiB with one predecessor kept. `oasys native logs` merges and filters these files,
+  without a log server; `native remove` deletes those of its environment.
+- **Sign-in.** A route with `sso = true` is only served to signed-in people
+  ([`sso.rs`](src/engine/native/sso.rs)). Pocket ID, Dex and oauth2-proxy are shared
+  services with the same configuration as on Kubernetes, but their own hosts,
+  `passkey.oasys` and `sso.oasys`: those of a cluster on the same Mac, which `kubectl`
+  depends on, stay its own. Dex only sends people back to the protected hosts of the
+  recorded environments, so a new one restarts it. Without oauth2-proxy the gateway
+  refuses protected routes. The gateway also gives each Pocket ID account its verified
+  `@mail.oasys` address within five seconds, the task of a CronJob on Kubernetes.
+  `native down` stops the data servers last: a Pocket ID that cannot sign off refuses to
+  start again for about a minute, which still happens after a crash.
+- **Runners.** The supervisor listens to GitHub's scale sets itself, in place of ARC
+  ([`github.rs`](src/engine/native/github.rs), [`runners.rs`](src/engine/native/runners.rs)):
+  the connection goes out, so no port is open. Each job gets a machine of its own, where the
+  official image runs its own dockerd. The machines are recorded in `~/.oasys/native/runners`:
+  a job goes on while another supervisor replaces this one. A machine is only withdrawn once
+  GitHub confirms that it has no job. After a crash, GitHub refuses a new listener for a few
+  minutes, and the engine tries again until then.
+- **Metrics.** The supervisor rewrites the list of applications to scrape in a file that the
+  shared Prometheus mounts and reads again by itself, so another project restarts nothing
+  ([`metrics.rs`](src/engine/native/metrics.rs)). The firewalls let it reach the declared ports,
+  and nothing else. The supervisor also sends it the consumption of the machines every 15
+  seconds, through oasys-vmd: the Mac opens no port for it.
+- **Missing.** Other shared services, dashboards and profiles are refused by name, never
+  ignored.
 
 ## 3. Network and environment isolation
 
@@ -139,7 +259,7 @@ the CLI. It stores the following internal collections:
 
 `state status`, `state audit`, and `state backup` verify and back up this state.
 A persistent installation runs the registry, CRI cluster, and gateway under
-per-session `launchd` agents. The [runbook](docs/oasys-cri/RUNBOOK.md#infra-permanente-launchd)
+per-session `launchd` agents, and a fourth one brings the native applications back at sign-in. The [runbook](docs/oasys-cri/RUNBOOK.md#infra-permanente-launchd)
 covers hibernation recovery, macOS signing, and upgrades.
 
 ## 7. CLI surface
@@ -151,6 +271,7 @@ covers hibernation recovery, macOS signing, and upgrades.
 | Platform and exposure | `platform`, `stack`, `grafana`, `gateway` |
 | Identity | `login`, `auth`, `device` |
 | Micro-VM runtime | `cri`, `service`, `upgrade`, `vm image` |
+| Native engine | `native` |
 
 Run `oasys <command> --help` for the exact contract of a given version. The
 [README](README.md) provides entry paths, while the

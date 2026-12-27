@@ -35,6 +35,16 @@ pub struct PostgresBinding {
     pub extensions: Vec<String>,
 }
 
+impl PostgresBinding {
+    /// Connection string when the server is reached at `host:port`.
+    pub fn url(&self, host: &str, port: u16) -> String {
+        format!(
+            "postgres://{}:{}@{host}:{port}/{}?sslmode=require",
+            self.username, self.password, self.database
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedisBinding {
     pub host: String,
@@ -92,6 +102,17 @@ pub fn ensure_service_credentials(
         db.record_audit("ensure_service_credentials", &ns)?;
     }
     Ok(creds)
+}
+
+/// Credentials of a namespace as already recorded, without generating any.
+pub fn recorded_service_credentials(
+    paths: &OasysPaths,
+    namespace: &str,
+) -> Result<Option<ProjectServiceCredentials>> {
+    match InternalDb::snapshot(paths)? {
+        Some(db) => db.get_json(SPACE_SERVICE_BINDINGS, namespace),
+        None => Ok(None),
+    }
 }
 
 /// Same credentials read from a snapshot of the state, with `placeholder` for each password still
@@ -287,66 +308,62 @@ pub fn render_redis_acl(redis: &RedisBinding) -> String {
     )
 }
 
-/// Renders a Kubernetes Secret YAML holding `DATABASE_URL` and `REDIS_URL`.
-pub fn render_k8s_credentials_secret(creds: &ProjectServiceCredentials) -> Option<String> {
-    if creds.postgres.is_none()
-        && creds.redis.is_none()
-        && creds.nats.is_none()
-        && creds.kafka.is_none()
-        && creds.dapr.is_none()
-        && creds.openfeature.is_none()
-    {
-        return None;
-    }
+/// Variables through which the applications reach the services their project enables.
+pub fn service_variables(creds: &ProjectServiceCredentials) -> Vec<(&'static str, String)> {
     let mut entries = Vec::new();
     if let Some(pg) = &creds.postgres {
-        entries.push(format!(
-            "  DATABASE_URL: \"postgres://{}:{}@{}:{}/{}?sslmode=require\"",
-            pg.username, pg.password, pg.host, pg.port, pg.database
-        ));
+        entries.push(("DATABASE_URL", pg.url(&pg.host, pg.port)));
     }
     if let Some(r) = &creds.redis {
-        entries.push(format!(
-            "  REDIS_URL: \"redis://{}:{}@{}:{}/0\"",
-            r.username, r.password, r.host, r.port
+        entries.push((
+            "REDIS_URL",
+            format!(
+                "redis://{}:{}@{}:{}/0",
+                r.username, r.password, r.host, r.port
+            ),
         ));
-        entries.push(format!(
-            "  REDIS_KEY_PREFIX: \"{}\"",
-            r.key_prefix.trim_end_matches('*')
+        entries.push((
+            "REDIS_KEY_PREFIX",
+            r.key_prefix.trim_end_matches('*').to_string(),
         ));
     }
     if let Some(n) = &creds.nats {
-        entries.push(format!("  NATS_URL: \"nats://{}:{}\"", n.host, n.port));
-        entries.push(format!("  NATS_SUBJECT_PREFIX: \"{}\"", n.subject_prefix));
+        entries.push(("NATS_URL", format!("nats://{}:{}", n.host, n.port)));
+        entries.push(("NATS_SUBJECT_PREFIX", n.subject_prefix.clone()));
     }
     if let Some(k) = &creds.kafka {
-        entries.push(format!(
-            "  KAFKA_BOOTSTRAP_SERVERS: \"{}\"",
-            k.bootstrap_servers
-        ));
-        entries.push(format!("  KAFKA_TOPIC_PREFIX: \"{}\"", k.topic_prefix));
+        entries.push(("KAFKA_BOOTSTRAP_SERVERS", k.bootstrap_servers.clone()));
+        entries.push(("KAFKA_TOPIC_PREFIX", k.topic_prefix.clone()));
     }
     if let Some(d) = &creds.dapr {
-        entries.push(format!(
-            "  DAPR_HTTP_ENDPOINT: \"http://127.0.0.1:{}\"",
-            d.http_port
+        entries.push((
+            "DAPR_HTTP_ENDPOINT",
+            format!("http://127.0.0.1:{}", d.http_port),
         ));
-        entries.push(format!(
-            "  DAPR_GRPC_ENDPOINT: \"http://127.0.0.1:{}\"",
-            d.grpc_port
+        entries.push((
+            "DAPR_GRPC_ENDPOINT",
+            format!("http://127.0.0.1:{}", d.grpc_port),
         ));
-        entries.push(format!(
-            "  DAPR_PUBSUB_COMPONENT: \"{}\"",
-            d.pubsub_component
-        ));
-        entries.push(format!("  DAPR_STATE_STORE: \"{}\"", d.state_component));
+        entries.push(("DAPR_PUBSUB_COMPONENT", d.pubsub_component.clone()));
+        entries.push(("DAPR_STATE_STORE", d.state_component.clone()));
     }
     if let Some(f) = &creds.openfeature {
-        entries.push("  FLAGD_HOST: \"127.0.0.1\"".to_string());
-        entries.push("  FLAGD_PORT: \"8013\"".to_string());
-        entries.push(format!("  OPENFEATURE_FLAG_SOURCE: \"{}\"", f.source));
+        entries.push(("FLAGD_HOST", "127.0.0.1".to_string()));
+        entries.push(("FLAGD_PORT", "8013".to_string()));
+        entries.push(("OPENFEATURE_FLAG_SOURCE", f.source.clone()));
     }
+    entries
+}
 
+/// Renders a Kubernetes Secret YAML holding the `service_variables`, unless there are none.
+pub fn render_k8s_credentials_secret(creds: &ProjectServiceCredentials) -> Option<String> {
+    let entries = service_variables(creds)
+        .into_iter()
+        .map(|(name, value)| format!("  {name}: \"{value}\""))
+        .collect::<Vec<_>>();
+    if entries.is_empty() {
+        return None;
+    }
     Some(format!(
         r#"apiVersion: v1
 kind: Secret
@@ -388,10 +405,7 @@ pub fn render_local_env_file(
         format!("TEMPO_URL=https://tempo.{tld}"),
     ];
     if let Some(pg) = &creds.postgres {
-        lines.push(format!(
-            "DATABASE_URL=postgres://{}:{}@127.0.0.1:{}/{}?sslmode=require",
-            pg.username, pg.password, pg.port, pg.database
-        ));
+        lines.push(format!("DATABASE_URL={}", pg.url("127.0.0.1", pg.port)));
     }
     if let Some(r) = &creds.redis {
         lines.push(format!(

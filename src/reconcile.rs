@@ -9,6 +9,7 @@
 use crate::ci_runners::{ARC_VERSION, helm_install_args, release_name, scale_set_values};
 use crate::config::Manifest;
 use crate::dns::DnsStore;
+use crate::engine::{Action, ProjectPlan};
 use crate::internal_db::InternalDb;
 use crate::kube_client::{HelmRelease, OasysKubeClient, parse_gvk, parse_yaml_documents};
 use crate::platform::{
@@ -16,7 +17,7 @@ use crate::platform::{
     run_helm,
 };
 use crate::platform_shared::{ensure_platform_secrets, recorded_valkey_admin_password};
-use crate::provision::{BackendState, check_backends, provision_backends};
+use crate::provision::{plan_backends, provision_backends};
 use crate::render::{
     LOAD_TEST_FILE, PENDING_VALUE, ProjectInputs, RenderedFile, render_environment, render_files,
     required_platform_components, runner_values_file,
@@ -24,10 +25,8 @@ use crate::render::{
 use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
 const LOOPBACK: &str = "127.0.0.1";
 const PROJECT_LABEL: &str = "oasys.dev/project";
@@ -61,47 +60,6 @@ const SERVER_METADATA: &[&str] = &[
 /// Longest value shown in a plan.
 const SHOWN_VALUE_LEN: usize = 60;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Action {
-    Create,
-    Update,
-    Delete,
-}
-
-impl Action {
-    fn symbol(self) -> char {
-        match self {
-            Action::Create => '+',
-            Action::Update => '~',
-            Action::Delete => '-',
-        }
-    }
-}
-
-/// One pending change. `details` names what differs, never a secret value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Change {
-    pub action: Action,
-    pub resource: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub details: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ProjectPlan {
-    pub project: String,
-    pub environment: String,
-    pub namespace: String,
-    pub changes: Vec<Change>,
-    pub unchanged: usize,
-}
-
-/// `oasys plan --check` found a difference; the CLI exits with status 2.
-#[derive(Debug, thiserror::Error)]
-#[error("des changements sont en attente")]
-pub struct PendingChanges;
-
 /// Difference between an object's document and the cluster.
 enum ObjectState {
     Missing,
@@ -109,9 +67,9 @@ enum ObjectState {
     Current,
 }
 
-/// Compares the manifest with the cluster without changing either side.
-pub fn plan(paths: &OasysPaths, manifest: &Manifest) -> Result<ProjectPlan> {
-    let client = OasysKubeClient::connect(None)?;
+/// Compares the manifest with the cluster of a kubeconfig context without changing either side.
+pub fn plan(paths: &OasysPaths, context: &str, manifest: &Manifest) -> Result<ProjectPlan> {
+    let client = OasysKubeClient::connect(Some(context))?;
     let state = InternalDb::snapshot(paths)?;
     let inputs = ProjectInputs::preview(paths, manifest, state.as_ref())?;
     let mut plan = ProjectPlan {
@@ -147,20 +105,7 @@ pub fn plan(paths: &OasysPaths, manifest: &Manifest) -> Result<ProjectPlan> {
         None => None,
     }
     .unwrap_or_else(|| PENDING_VALUE.to_string());
-    for check in check_backends(&client, &inputs.credentials, &valkey_admin)? {
-        let resource = format!("{}/{}", check.backend, plan.namespace);
-        match check.state {
-            BackendState::Current => plan.unchanged += 1,
-            BackendState::Outdated => {
-                plan.pending(Action::Update, resource, vec![check.summary]);
-            }
-            BackendState::Unreachable => plan.pending(
-                Action::Update,
-                resource,
-                vec![check.summary, "aucun pod prêt, état inconnu".to_string()],
-            ),
-        }
-    }
+    plan_backends(&mut plan, &client, &inputs.credentials, &valkey_admin)?;
 
     let documents = desired_documents(&client, manifest, &render_files(manifest, &inputs)?)?;
     for document in &documents {
@@ -190,8 +135,8 @@ pub fn plan(paths: &OasysPaths, manifest: &Manifest) -> Result<ProjectPlan> {
 
 /// Carries out what `plan` announces, and only that. Objects the manifest no longer declares are
 /// deleted on request (`prune`); databases and Valkey keys never are.
-pub fn apply(paths: &OasysPaths, manifest: &Manifest, prune: bool) -> Result<()> {
-    let client = OasysKubeClient::connect(None)?;
+pub fn apply(paths: &OasysPaths, context: &str, manifest: &Manifest, prune: bool) -> Result<()> {
+    let client = OasysKubeClient::connect(Some(context))?;
     let namespace = manifest.namespace();
     let mut changed = 0;
     let mut report = |line: String| {
@@ -206,7 +151,7 @@ pub fn apply(paths: &OasysPaths, manifest: &Manifest, prune: bool) -> Result<()>
             paths,
             &required,
             &PlatformInstallOptions {
-                cluster: None,
+                cluster: Some(context.to_string()),
                 tld: manifest.domain.tld.trim_start_matches('.').to_string(),
                 ignore_budget: false,
                 upgrade_requested: false,
@@ -263,14 +208,14 @@ pub fn apply(paths: &OasysPaths, manifest: &Manifest, prune: bool) -> Result<()>
             );
         }
         let file = bundle.output_dir.join(runner_values_file(runner));
-        run_helm(&helm_install_args(manifest, runner, &file), false)?;
+        run_helm(&helm_install_args(manifest, runner, &file, context), false)?;
         report(format!("~ helm/{name}"));
     }
 
     let orphans = orphans(&client, manifest, &documents, &releases)?;
     let kept = if prune {
         for orphan in &orphans {
-            orphan.delete(&client, &namespace)?;
+            orphan.delete(&client, context, &namespace)?;
             report(format!("- {}", orphan.resource()));
         }
         0
@@ -291,49 +236,6 @@ pub fn apply(paths: &OasysPaths, manifest: &Manifest, prune: bool) -> Result<()>
         }
     }
     Ok(())
-}
-
-impl ProjectPlan {
-    fn pending(&mut self, action: Action, resource: String, details: Vec<String>) {
-        self.changes.push(Change {
-            action,
-            resource,
-            details,
-        });
-    }
-}
-
-impl fmt::Display for ProjectPlan {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.changes.is_empty() {
-            return write!(
-                formatter,
-                "{} : rien à changer ({} éléments à jour)",
-                self.namespace, self.unchanged
-            );
-        }
-        for change in &self.changes {
-            writeln!(formatter, "{} {}", change.action.symbol(), change.resource)?;
-            for detail in &change.details {
-                writeln!(formatter, "    {detail}")?;
-            }
-        }
-        let count = |action| {
-            self.changes
-                .iter()
-                .filter(|change| change.action == action)
-                .count()
-        };
-        write!(
-            formatter,
-            "{} : {} à créer, {} à modifier, {} à supprimer (seulement avec --prune), {} à jour",
-            self.namespace,
-            count(Action::Create),
-            count(Action::Update),
-            count(Action::Delete),
-            self.unchanged
-        )
-    }
 }
 
 /// Kubernetes documents of an environment, labelled with their owner, in application order.
@@ -543,7 +445,7 @@ impl Orphan {
         }
     }
 
-    fn delete(&self, client: &OasysKubeClient, namespace: &str) -> Result<()> {
+    fn delete(&self, client: &OasysKubeClient, context: &str, namespace: &str) -> Result<()> {
         match self {
             Orphan::Object {
                 api_version,
@@ -551,7 +453,14 @@ impl Orphan {
                 name,
             } => client.delete_object(api_version, kind, namespace, name),
             Orphan::Release(name) => {
-                let args = ["uninstall", name, "--namespace", namespace];
+                let args = [
+                    "uninstall",
+                    name,
+                    "--namespace",
+                    namespace,
+                    "--kube-context",
+                    context,
+                ];
                 run_helm(&args.map(str::to_string), false)
             }
         }

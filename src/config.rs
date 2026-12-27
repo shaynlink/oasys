@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -72,6 +73,10 @@ pub struct Manifest {
     pub version: String,
     pub project: String,
     pub environment: String,
+    /// What runs the environment. Unless said otherwise, the native engine, but for the projects
+    /// already on a cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<EngineKind>,
     pub domain: DomainConfig,
     pub network: NetworkConfig,
     #[serde(default)]
@@ -90,6 +95,15 @@ pub struct Manifest {
     pub secrets: Vec<SecretConfig>,
     #[serde(default)]
     pub ci: CiConfig,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum EngineKind {
+    /// The Kubernetes cluster of the current context.
+    Kubernetes,
+    /// One micro-VM per application, supervised by Oasys itself.
+    Native,
 }
 
 /// Intégration continue : runners GitHub Actions auto-scalés par ARC.
@@ -272,6 +286,10 @@ pub struct PostgresServiceConfig {
     pub connection_limit: u32,
     #[serde(default)]
     pub extensions: Vec<String>,
+    /// Environment of the same project whose database is copied when this one is created. Never
+    /// that of another project: a manifest reaches its own data only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clone_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -347,6 +365,9 @@ pub struct WorkloadConfig {
     pub replicas: u32,
     #[serde(default)]
     pub routes: Vec<String>,
+    /// Requires a sign-in on every route of the application. Native engine only.
+    #[serde(default)]
+    pub sso: bool,
     /// Named Oasys application Secrets injected into this workload.
     #[serde(default)]
     pub env_from: Vec<String>,
@@ -443,6 +464,9 @@ pub struct RouterConfig {
     pub service: String,
     #[serde(default = "default_router_path")]
     pub path: String,
+    /// Requires a sign-in, on a web router only. Native engine only.
+    #[serde(default)]
+    pub sso: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -578,139 +602,159 @@ impl Manifest {
         Ok(manifest)
     }
 
+    /// Compiles an HCL document. Unknown blocks and attributes, missing or repeated labels are
+    /// errors: a typo must never silently drop part of an environment.
     pub(crate) fn from_hcl(raw: &str) -> Result<Self> {
         let document: Value = hcl::from_str(raw)?;
         let root = document
             .as_object()
             .ok_or_else(|| ConfigError::InvalidHcl("la racine doit être un objet".into()))?;
-        let project = one_labeled_block(root, "project")?;
-        let project_name = one_labeled_name(root, "project")?.to_string();
-        let environment = required_string(project, "environment")?;
-        let domain = required_string(project, "domain")?;
-        let (host, tld) = split_domain(&domain)?;
-        let tls = project.get("tls").and_then(Value::as_bool).unwrap_or(true);
+        if let Some(unknown) = root.keys().find(|key| !HCL_BLOCKS.contains(&key.as_str())) {
+            return Err(ConfigError::InvalidHcl(format!(
+                "bloc ou attribut inconnu: {unknown:?} (blocs acceptés: {})",
+                HCL_BLOCKS.join(", ")
+            ))
+            .into());
+        }
+        if root.contains_key("valkey") && root.contains_key("redis") {
+            return Err(ConfigError::InvalidHcl(
+                "valkey et redis désignent le même service : garde un seul bloc".into(),
+            )
+            .into());
+        }
 
-        let network = match root.get("network") {
-            Some(value) => serde_json::from_value(value.clone())
-                .map_err(|error| ConfigError::InvalidHcl(format!("network: {error}")))?,
-            None => NetworkConfig {
+        let (
+            project,
+            HclProject {
+                environment,
+                engine,
+                domain,
+                tls,
+            },
+        ) = single_labeled_block(root, "project")?
+            .ok_or_else(|| ConfigError::InvalidHcl("bloc \"project\" manquant".into()))?;
+        let (host, tld) = split_domain(&domain)?;
+
+        let workloads = labeled_blocks::<HclApp>(root, "app")?
+            .into_iter()
+            .map(|(name, app)| WorkloadConfig {
+                name,
+                image: app.image,
+                port: app.port,
+                ports: app.ports,
+                replicas: app.replicas,
+                routes: app.routes.into_iter().chain(app.route).collect(),
+                sso: app.sso,
+                env_from: app.env_from,
+                env: app.env,
+                resources: app.resources,
+                strategy: app.strategy,
+                readiness: app.readiness,
+                dev: app.dev,
+                metrics: app.metrics,
+            })
+            .collect();
+        let secrets = labeled_blocks::<HclSecret>(root, "secret")?
+            .into_iter()
+            .map(|(name, secret)| SecretConfig {
+                name,
+                from_env_file: secret.from_env_file,
+                keys: secret.keys,
+                generate: secret.generate,
+                source_dir: None,
+            })
+            .collect();
+        let routers = labeled_blocks::<HclRouter>(root, "router")?
+            .into_iter()
+            .map(|(name, router)| RouterConfig {
+                name,
+                kind: router.kind,
+                host: router.host,
+                service: router.service,
+                path: router.path,
+                sso: router.sso,
+            })
+            .collect();
+        let tunnels = labeled_blocks::<HclTunnel>(root, "tunnel")?
+            .into_iter()
+            .map(|(name, tunnel)| TunnelConfig {
+                name,
+                provider: tunnel.provider,
+                routers: tunnel.routers,
+            })
+            .collect();
+        let runners = labeled_blocks::<HclRunner>(root, "runner")?
+            .into_iter()
+            .map(|(name, runner)| RunnerConfig {
+                name,
+                github_url: runner.github_url,
+                secret: runner.secret,
+                mode: runner.mode,
+                image: runner.image,
+                min: runner.min,
+                max: runner.max,
+                work_volume: runner.work_volume,
+            })
+            .collect();
+
+        Ok(Self {
+            version: "v1".into(),
+            project,
+            environment,
+            engine,
+            domain: DomainConfig { host, tld, tls },
+            network: unlabeled_block(root, "network")?.unwrap_or(NetworkConfig {
                 mode: NetworkMode::Strict,
                 egress: EgressPolicy::DnsOnly,
                 inter_namespaces: Vec::new(),
                 local: None,
-            },
-        };
-
-        let postgres = optional_labeled_block(root, "postgres")
-            .map(|value| {
-                serde_json::from_value(value.clone())
-                    .map_err(|error| ConfigError::InvalidHcl(format!("postgres: {error}")))
-            })
-            .transpose()?;
-        let redis = optional_labeled_block(root, "valkey")
-            .or_else(|| optional_labeled_block(root, "redis"))
-            .map(|value| {
-                serde_json::from_value(value.clone())
-                    .map_err(|error| ConfigError::InvalidHcl(format!("valkey: {error}")))
-            })
-            .transpose()?;
-
-        let mut workloads = Vec::new();
-        if let Some(apps) = root.get("app").and_then(Value::as_object) {
-            for (name, value) in apps {
-                let app: HclApp = serde_json::from_value(value.clone())
-                    .map_err(|error| ConfigError::InvalidHcl(format!("app {name:?}: {error}")))?;
-                let mut routes = app.routes;
-                if let Some(route) = app.route {
-                    routes.push(route);
-                }
-                workloads.push(WorkloadConfig {
-                    name: name.clone(),
-                    image: app.image,
-                    port: app.port,
-                    ports: app.ports,
-                    replicas: app.replicas.unwrap_or_else(default_one),
-                    routes,
-                    env_from: app.env_from,
-                    env: app.env,
-                    resources: app.resources,
-                    strategy: app.strategy,
-                    readiness: app.readiness,
-                    dev: app.dev,
-                    metrics: app.metrics,
-                });
-            }
-        }
-
-        let mut secrets = Vec::new();
-        if let Some(entries) = root.get("secret").and_then(Value::as_object) {
-            for (name, value) in entries {
-                let secret: HclSecret = serde_json::from_value(value.clone()).map_err(|error| {
-                    ConfigError::InvalidHcl(format!("secret {name:?}: {error}"))
-                })?;
-                secrets.push(SecretConfig {
-                    name: name.clone(),
-                    from_env_file: secret.from_env_file,
-                    keys: secret.keys,
-                    generate: secret.generate,
-                    source_dir: None,
-                });
-            }
-        }
-
-        let mut routers = Vec::new();
-        if let Some(entries) = root.get("router").and_then(Value::as_object) {
-            for (name, value) in entries {
-                let router: HclRouter = serde_json::from_value(value.clone()).map_err(|error| {
-                    ConfigError::InvalidHcl(format!("router {name:?}: {error}"))
-                })?;
-                routers.push(RouterConfig {
-                    name: name.clone(),
-                    kind: router.kind,
-                    host: router.host,
-                    service: router.service,
-                    path: router.path.unwrap_or_else(default_router_path),
-                });
-            }
-        }
-
-        let mut tunnels = Vec::new();
-        if let Some(entries) = root.get("tunnel").and_then(Value::as_object) {
-            for (name, value) in entries {
-                let tunnel: HclTunnel = serde_json::from_value(value.clone()).map_err(|error| {
-                    ConfigError::InvalidHcl(format!("tunnel {name:?}: {error}"))
-                })?;
-                tunnels.push(TunnelConfig {
-                    name: name.clone(),
-                    provider: tunnel.provider,
-                    routers: tunnel.routers,
-                });
-            }
-        }
-
-        Ok(Self {
-            version: "v1".into(),
-            project: project_name,
-            environment,
-            domain: DomainConfig { host, tld, tls },
-            network,
+            }),
             services: ServicesConfig {
-                postgres,
-                redis,
-                ..ServicesConfig::default()
+                postgres: service_block(root, "postgres")?,
+                redis: match service_block(root, "valkey")? {
+                    Some(valkey) => Some(valkey),
+                    None => service_block(root, "redis")?,
+                },
+                nats: service_block(root, "nats")?,
+                kafka: service_block(root, "kafka")?,
+                dapr: service_block(root, "dapr")?,
+                openfeature: service_block(root, "openfeature")?,
             },
-            cache: CacheConfig::default(),
+            cache: unlabeled_block(root, "cache")?.unwrap_or_default(),
             workloads,
             routers,
             tunnels,
             secrets,
-            ci: CiConfig::default(),
+            ci: CiConfig { runners },
         })
+    }
+
+    /// Kubernetes would leave the protected routes open and the database empty: refused rather than
+    /// ignored.
+    pub fn refuse_native_only(&self) -> Result<(), ConfigError> {
+        if self.workloads.iter().any(|w| w.sso) || self.routers.iter().any(|r| r.sso) {
+            return Err(ConfigError::InvalidHcl(
+                "sso = true demande le moteur natif (engine = \"native\")".into(),
+            ));
+        }
+        if self.cloned_namespace().is_some() {
+            return Err(ConfigError::InvalidHcl(
+                "postgres.clone_from demande le moteur natif (engine = \"native\")".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Returns the deterministic Kubernetes namespace for this project environment.
     pub fn namespace(&self) -> String {
         format!("{}-{}", self.project, self.environment)
+    }
+
+    /// Namespace of the environment whose database this one starts from.
+    pub fn cloned_namespace(&self) -> Option<String> {
+        let postgres = self.services.postgres.as_ref().filter(|p| p.enabled)?;
+        let environment = postgres.clone_from.as_ref()?;
+        Some(format!("{}-{environment}", self.project))
     }
 
     /// Returns the primary FQDN (`<host>.<tld>`).
@@ -803,6 +847,19 @@ impl Manifest {
         for extension in self.services.postgres.iter().flat_map(|p| &p.extensions) {
             validate_prefix("services.postgres.extensions", extension)?;
         }
+        if let Some(source) = self
+            .services
+            .postgres
+            .as_ref()
+            .and_then(|postgres| postgres.clone_from.as_ref())
+        {
+            validate_identifier("services.postgres.clone_from", source, 20)?;
+            if *source == self.environment {
+                return Err(ConfigError::InvalidHcl(
+                    "postgres.clone_from désigne l'environnement lui-même".into(),
+                ));
+            }
+        }
 
         if let Some(prefix) = self
             .services
@@ -840,6 +897,12 @@ impl Manifest {
             }
             for route in &w.routes {
                 validate_dns_name(route)?;
+            }
+            if w.sso && w.routes.is_empty() {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "workload {:?}: sso protège des routes, et il n'en déclare aucune",
+                    w.name
+                )));
             }
             if let Some(dev) = &w.dev {
                 if dev.sync.trim().is_empty() {
@@ -931,6 +994,10 @@ impl Manifest {
             }
         }
 
+        if self.engine == Some(EngineKind::Kubernetes) {
+            self.refuse_native_only()?;
+        }
+
         let mut public_hosts = self
             .workloads
             .iter()
@@ -967,6 +1034,12 @@ impl Manifest {
                 return Err(ConfigError::InvalidHcl(format!(
                     "router {:?}: service inconnu: {:?}",
                     router.name, router.service
+                )));
+            }
+            if router.sso && router.kind != RouterKind::Web {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "router {:?}: sso ne s'applique qu'à un router web",
+                    router.name
                 )));
             }
             if !router.path.starts_with('/') || router.path.contains('\n') {
@@ -1068,18 +1141,64 @@ impl Manifest {
     }
 }
 
+/// Every block accepted at the root of an `oasys.hcl` file.
+const HCL_BLOCKS: [&str; 15] = [
+    "project",
+    "network",
+    "postgres",
+    "valkey",
+    "redis",
+    "nats",
+    "kafka",
+    "dapr",
+    "openfeature",
+    "cache",
+    "app",
+    "secret",
+    "router",
+    "tunnel",
+    "runner",
+];
+
+#[derive(Debug, Deserialize)]
+struct HclProject {
+    environment: String,
+    #[serde(default)]
+    engine: Option<EngineKind>,
+    domain: String,
+    #[serde(default = "default_true")]
+    tls: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct HclRunner {
+    github_url: String,
+    secret: String,
+    mode: RunnerMode,
+    #[serde(default)]
+    image: Option<String>,
+    #[serde(default)]
+    min: u32,
+    #[serde(default = "default_runner_max")]
+    max: u32,
+    #[serde(default = "default_work_volume")]
+    work_volume: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct HclApp {
     image: String,
     port: u16,
     #[serde(default)]
     ports: Vec<u16>,
-    #[serde(default)]
-    replicas: Option<u32>,
+    #[serde(default = "default_one")]
+    replicas: u32,
     #[serde(default)]
     route: Option<String>,
     #[serde(default)]
     routes: Vec<String>,
+    #[serde(default)]
+    sso: bool,
     #[serde(default)]
     env_from: Vec<String>,
     #[serde(default)]
@@ -1111,8 +1230,10 @@ struct HclRouter {
     kind: RouterKind,
     host: String,
     service: String,
+    #[serde(default = "default_router_path")]
+    path: String,
     #[serde(default)]
-    path: Option<String>,
+    sso: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1145,50 +1266,87 @@ fn resolve_manifest_path(path: &Path) -> Result<std::path::PathBuf> {
     }
 }
 
-fn one_labeled_name<'a>(root: &'a Map<String, Value>, kind: &str) -> Result<&'a str> {
-    let blocks = root
-        .get(kind)
-        .and_then(Value::as_object)
-        .ok_or_else(|| ConfigError::InvalidHcl(format!("bloc {kind:?} manquant")))?;
-    if blocks.len() != 1 {
+/// Decodes one block, refusing any attribute the target type does not read.
+fn decode_block<T: DeserializeOwned>(location: &str, value: &Value) -> Result<T> {
+    match value {
+        Value::Object(_) => {}
+        Value::Array(_) => {
+            return Err(
+                ConfigError::InvalidHcl(format!("{location}: déclaré plusieurs fois")).into(),
+            );
+        }
+        _ => return Err(ConfigError::InvalidHcl(format!("{location}: bloc attendu")).into()),
+    }
+    let mut unknown = Vec::new();
+    let block = serde_ignored::deserialize(value, |path| {
+        // Optional sub-blocks show up as a "?" segment, meaningless to the reader.
+        unknown.push(path.to_string().replace("?.", ""));
+    })
+    .map_err(|error| ConfigError::InvalidHcl(format!("{location}: {error}")))?;
+    if !unknown.is_empty() {
         return Err(ConfigError::InvalidHcl(format!(
-            "bloc {kind:?}: une seule étiquette est requise"
+            "{location}: attribut inconnu: {}",
+            unknown.join(", ")
         ))
         .into());
     }
-    blocks
-        .keys()
-        .next()
-        .map(String::as_str)
-        .ok_or_else(|| ConfigError::InvalidHcl(format!("bloc {kind:?} manquant")).into())
+    Ok(block)
 }
 
-fn one_labeled_block<'a>(
-    root: &'a Map<String, Value>,
+/// Reads `kind { … }`.
+fn unlabeled_block<T: DeserializeOwned>(
+    root: &Map<String, Value>,
     kind: &str,
-) -> Result<&'a Map<String, Value>> {
-    let name = one_labeled_name(root, kind)?;
+) -> Result<Option<T>> {
     root.get(kind)
-        .and_then(Value::as_object)
-        .and_then(|blocks| blocks.get(name))
-        .and_then(Value::as_object)
-        .ok_or_else(|| ConfigError::InvalidHcl(format!("bloc {kind:?} invalide")).into())
+        .map(|value| decode_block(kind, value))
+        .transpose()
 }
 
-fn optional_labeled_block<'a>(root: &'a Map<String, Value>, kind: &str) -> Option<&'a Value> {
-    root.get(kind)
-        .and_then(Value::as_object)
-        .and_then(|blocks| blocks.values().next())
-}
-
-fn required_string(block: &Map<String, Value>, name: &str) -> Result<String> {
-    block
-        .get(name)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            ConfigError::InvalidHcl(format!("attribut {name:?} manquant ou invalide")).into()
+/// Reads every `kind "name" { … }`.
+fn labeled_blocks<T: DeserializeOwned>(
+    root: &Map<String, Value>,
+    kind: &str,
+) -> Result<Vec<(String, T)>> {
+    let Some(value) = root.get(kind) else {
+        return Ok(Vec::new());
+    };
+    let missing_label = || {
+        ConfigError::InvalidHcl(format!(
+            "bloc {kind:?}: étiquette requise, par exemple {kind} \"nom\" {{ … }}"
+        ))
+    };
+    value
+        .as_object()
+        .filter(|blocks| !blocks.is_empty())
+        .ok_or_else(missing_label)?
+        .iter()
+        .map(|(name, value)| {
+            if !value.is_object() && !value.is_array() {
+                return Err(missing_label().into());
+            }
+            Ok((
+                name.clone(),
+                decode_block(&format!("{kind} {name:?}"), value)?,
+            ))
         })
+        .collect()
+}
+
+/// Reads the only `kind "name" { … }` a project may declare.
+fn single_labeled_block<T: DeserializeOwned>(
+    root: &Map<String, Value>,
+    kind: &str,
+) -> Result<Option<(String, T)>> {
+    let mut blocks = labeled_blocks(root, kind)?;
+    if blocks.len() > 1 {
+        return Err(ConfigError::InvalidHcl(format!("un seul bloc {kind:?} est accepté")).into());
+    }
+    Ok(blocks.pop())
+}
+
+fn service_block<T: DeserializeOwned>(root: &Map<String, Value>, kind: &str) -> Result<Option<T>> {
+    Ok(single_labeled_block(root, kind)?.map(|(_, service)| service))
 }
 
 fn split_domain(domain: &str) -> Result<(String, String)> {
@@ -1251,7 +1409,7 @@ fn validate_prefix(field: &'static str, value: &str) -> std::result::Result<(), 
     Ok(())
 }
 
-fn validate_identifier(
+pub(crate) fn validate_identifier(
     field: &'static str,
     value: &str,
     max_len: usize,
@@ -1276,6 +1434,7 @@ pub fn default_manifest_template(project: &str, tld: &str) -> String {
         r#"version: v1
 project: {project}
 environment: dev
+engine: native
 
 domain:
   host: {project}
@@ -1285,10 +1444,6 @@ domain:
 network:
   mode: strict
   egress: dns-only
-  inter_namespaces:
-    - namespace: oasys-platform
-      direction: egress
-      ports: [5432, 6379]
   local:
     enabled: true
     vmnet_internal: true
@@ -1335,10 +1490,10 @@ workloads:
 /// Returns a complete default `oasys.hcl` template for `oasys init`.
 pub fn default_hcl_template(project: &str, tld: &str) -> String {
     format!(
-        r#"# Oasys project configuration. Values are declarative: Oasys renders and applies
-# the Kubernetes resources, local routes, and service isolation from this file.
+        r#"# Oasys project configuration. `oasys apply` runs what this file declares, and nothing else.
 project "{project}" {{
   environment = "dev"
+  engine      = "native"
   domain      = "{project}.{tld}"
 }}
 
@@ -1472,6 +1627,7 @@ workloads:
             enabled: true,
             connection_limit: 20,
             extensions: vec![extension.into()],
+            clone_from: None,
         };
         m.services.postgres = Some(postgres("uuid-ossp"));
         m.validate().unwrap();
@@ -1480,6 +1636,40 @@ workloads:
             m.validate(),
             Err(ConfigError::InvalidPrefix { .. })
         ));
+    }
+
+    #[test]
+    fn a_database_is_cloned_within_the_project_and_by_the_native_engine_only() {
+        let manifest = |source: &str, engine: &str| {
+            Manifest::from_hcl(&format!(
+                r#"
+project "shop" {{
+  environment = "feat"
+  domain      = "shop.test"
+  engine      = "{engine}"
+}}
+postgres "main" {{
+  enabled    = true
+  clone_from = "{source}"
+}}
+app "api" {{
+  image = "example/api"
+  port  = 80
+}}
+"#
+            ))
+        };
+        let native = manifest("dev", "native").unwrap();
+        native.validate().unwrap();
+        assert_eq!(native.cloned_namespace().as_deref(), Some("shop-dev"));
+        for (source, engine) in [
+            ("dev", "kubernetes"),
+            ("feat", "native"),
+            ("../x", "native"),
+        ] {
+            let refused = manifest(source, engine).unwrap().validate();
+            assert!(refused.is_err(), "{source} {engine}");
+        }
     }
 
     #[test]
@@ -1626,6 +1816,68 @@ tunnel "discord" {
             manifest.workloads[0].dev.as_ref().unwrap().run[0],
             "/cache/disblock-server"
         );
+    }
+
+    #[test]
+    fn the_hcl_example_equals_the_yaml_example() {
+        let hcl = Manifest::from_hcl(include_str!("../examples/hcl/oasys.hcl")).expect("HCL");
+        let yaml: Manifest =
+            serde_yaml_ng::from_str(include_str!("../examples/oasys.yaml")).expect("YAML");
+        hcl.validate().expect("valide");
+        assert_eq!(hcl, yaml);
+    }
+
+    #[test]
+    fn hcl_refuses_what_it_would_otherwise_ignore() {
+        const PROJECT: &str =
+            "project \"demo\" {\n  environment = \"dev\"\n  domain = \"demo.oasys\"\n}\n";
+        const APP: &str = "image = \"demo\"\n  port = 8080\n";
+        Manifest::from_hcl(PROJECT).expect("projet minimal");
+        for (block, expected) in [
+            ("postgress \"main\" {}".into(), "inconnu: \"postgress\""),
+            ("version = \"v1\"".into(), "inconnu: \"version\""),
+            (
+                "nats \"main\" {\n  prefix = \"x\"\n}".into(),
+                "nats \"main\": attribut inconnu: prefix",
+            ),
+            (
+                format!("app \"api\" {{\n  {APP}  resources {{\n    limits {{\n      ram = \"1Gi\"\n    }}\n  }}\n}}"),
+                "app \"api\": attribut inconnu: resources.limits.ram",
+            ),
+            (
+                "network {\n  mode = \"local\"\n  local {\n    expose_ports = [{ service = \"api\", host_port = 8443, target_port = 80, tls = true }]\n  }\n}".into(),
+                "network: attribut inconnu: local.expose_ports.0.tls",
+            ),
+            (
+                "postgres {\n  enabled = true\n}".into(),
+                "bloc \"postgres\": étiquette requise",
+            ),
+            (
+                "postgres \"a\" {}\npostgres \"b\" {}".into(),
+                "un seul bloc \"postgres\"",
+            ),
+            (
+                format!("app \"api\" {{\n  {APP}}}\napp \"api\" {{\n  {APP}}}"),
+                "app \"api\": déclaré plusieurs fois",
+            ),
+            (
+                "valkey \"main\" {}\nredis \"main\" {}".into(),
+                "garde un seul bloc",
+            ),
+            (
+                "cache \"main\" {\n  oci_registry = true\n}".into(),
+                "cache: attribut inconnu: main",
+            ),
+        ] as [(String, &str); 10] {
+            let error = Manifest::from_hcl(&format!("{PROJECT}{block}\n"))
+                .expect_err(&block)
+                .to_string();
+            assert!(error.contains(expected), "{block}\n→ {error}");
+        }
+        let error = Manifest::from_hcl(&PROJECT.replace("}", "  tls = \"false\"\n}"))
+            .expect_err("tls textuel")
+            .to_string();
+        assert!(error.contains("project \"demo\""), "{error}");
     }
 
     #[test]
