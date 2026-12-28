@@ -120,7 +120,8 @@ pub enum Command {
         #[command(subcommand)]
         action: CriCommand,
     },
-    /// Suit en direct l'état du cluster, les métriques et les journaux ; notifie les erreurs
+    /// Suit en direct l'état, les métriques et les journaux du cluster, ou du moteur natif sur un
+    /// Mac sans cluster ; notifie les erreurs
     Watch(WatchArgs),
     /// Moteur natif : une micro-VM par application, sans Kubernetes (`engine = "native"`)
     Native {
@@ -285,10 +286,18 @@ pub enum CriCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ServiceCommand {
-    /// Installe le registre zot natif et les agents registry, cluster, gateway et native
+    /// Installe le registre zot natif et les agents registry, gateway et native, plus celui d'un
+    /// cluster Kubernetes avec --cluster
     Install {
-        /// Active le runtime Darwin sans VM (RuntimeClass oasys-darwin, ADR-012)
+        /// Garde aussi un cluster Kubernetes en marche (engine = "kubernetes"). Sans --cluster ni
+        /// --no-cluster, le choix précédent est conservé
+        #[arg(long, conflicts_with = "no_cluster")]
+        cluster: bool,
+        /// Arrête le cluster et retire son agent ; son état est conservé
         #[arg(long)]
+        no_cluster: bool,
+        /// Active le runtime Darwin sans VM du cluster (RuntimeClass oasys-darwin, ADR-012)
+        #[arg(long, requires = "cluster")]
         enable_darwin_runtime: bool,
         /// Utilisateur dédié du runtime Darwin (ex. _oasysdarwin, règle sudoers du RUNBOOK)
         #[arg(long, requires = "enable_darwin_runtime")]

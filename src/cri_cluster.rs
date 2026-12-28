@@ -890,6 +890,11 @@ pub fn down(paths: &OasysPaths, purge: bool) -> Result<()> {
     Ok(())
 }
 
+/// Un cluster `oasys cri` tourne sur ce Mac, ou launchd l'y garde.
+pub fn in_use(paths: &OasysPaths) -> bool {
+    service::installed(Agent::Cluster) || daemon_pid(&CriLayout::new(paths), "oasys-vmd").is_some()
+}
+
 pub fn status(paths: &OasysPaths) -> Result<()> {
     let layout = CriLayout::new(paths);
     for daemon in DAEMONS {

@@ -185,15 +185,17 @@ kubelet recrée le pod. Ses emptyDir repartent vides, comme après toute recréa
    Noyau et initfs sont construits ici ; les images invitées attendent le registre.
 3. Agents (télécharge zot v2.1.24, vérifié par SHA-256, puis construit les images invitées) :
    ```bash
-   oasys service install [--enable-darwin-runtime]
+   oasys service install --cluster [--enable-darwin-runtime]
    oasys service status
    ```
    | Agent | Rôle | Journal |
    |---|---|---|
    | `dev.oasys.registry` | zot natif `127.0.0.1:5050` (images invitées, cache pull-through) | `~/.oasys/logs/registry.log` |
-   | `dev.oasys.cluster` | `oasys cri run` : démarre le cluster, le relance, l'arrête sur SIGTERM | `~/.oasys/logs/cluster.log` |
+   | `dev.oasys.cluster` | seulement avec `--cluster` ; `oasys cri run` : démarre le cluster, le relance, l'arrête sur SIGTERM | `~/.oasys/logs/cluster.log` |
    | `dev.oasys.gateway` | `oasys gateway serve` : HTTPS et DNS des UI | `~/.oasys/logs/gateway.log` |
    | `dev.oasys.native` | `oasys native up`, une fois par ouverture de session : relance les applications natives | `~/.oasys/logs/native.log` |
+   `oasys service install --no-cluster` arrête le cluster et retire son agent, sans toucher à son
+   état. Sans l'une de ces options, le choix précédent est conservé.
 4. Plateforme : `oasys platform install --profile core …` (avec `KUBECONFIG=~/.oasys/cri/kubeconfig`).
 
 ### Mettre à jour

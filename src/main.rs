@@ -1161,7 +1161,8 @@ fn run_cli(cli: Cli) -> Result<()> {
                         namespaces.push(manifest.namespace());
                         engine_for(&paths, &manifest)?
                     }
-                    None => Box::new(KubernetesEngine::new(&paths)),
+                    None if cri_cluster::in_use(&paths) => Box::new(KubernetesEngine::new(&paths)),
+                    None => Box::new(NativeEngine::new(&paths)),
                 };
                 watch::watch(
                     engine.as_ref(),
@@ -1224,11 +1225,17 @@ fn run_cli(cli: Cli) -> Result<()> {
         },
         Command::Service { action } => match action {
             ServiceCommand::Install {
+                cluster,
+                no_cluster,
                 enable_darwin_runtime,
                 darwin_run_as,
             } => service::install(
                 &paths,
                 &service::ServiceOptions {
+                    cluster: service::cluster_choice(
+                        &paths,
+                        (cluster || no_cluster).then_some(cluster),
+                    )?,
                     darwin_runtime: enable_darwin_runtime.then_some(darwin_run_as),
                 },
             )?,

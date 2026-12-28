@@ -23,7 +23,7 @@ cluster nor a generic Linux build image.
 
 - An Apple Silicon Mac running macOS 26 or later.
 - Rust `1.100.0` (selected by `rust-toolchain.toml`).
-- `apple/container`, `kubectl`, `helm`, and `protoc`. Xcode and Swift 6.2+ are
+- `apple/container` and `protoc`, plus `kubectl` and `helm` for Kubernetes. Xcode and Swift 6.2+ are
   required to build the CRI runtime.
 - A sibling checkout of [LiliaDB](https://github.com/shaynlink/liliadb), used
   only by the internal control plane:
@@ -52,8 +52,8 @@ scoped to the individual command that needs them.
 
 ## Recommended first-time setup
 
-The following order creates the persistent local installation, starts the CRI
-cluster, configures trusted local HTTPS/DNS, and verifies the result. It is
+The following order creates the persistent local installation, configures
+trusted local HTTPS/DNS, and verifies the result. It is
 safe to stop after any numbered step and resume later.
 
 ```bash
@@ -62,12 +62,9 @@ safe to stop after any numbered step and resume later.
 cargo run --release -- upgrade --ref main
 export PATH="$HOME/.oasys/bin:$PATH" # add this line to ~/.zshrc
 
-# 2. Keep the registry, cluster, gateway, and native applications running for this
-#    login session and future sign-ins, then create the CRI cluster.
+# 2. Keep the registry, gateway, and native applications running for this
+#    login session and future sign-ins.
 oasys service install
-oasys cri up
-export KUBECONFIG="$HOME/.oasys/cri/kubeconfig"
-kubectl get nodes                         # oasys-node must be Ready
 
 # 3. Create and trust the local CA, then enable the .oasys DNS suffix.
 oasys ca init
@@ -76,11 +73,23 @@ oasys dns setup oasys
 
 # 4. Verify the installed services and follow startup logs.
 oasys service status
-oasys cri status
 oasys watch
 ```
 
-`oasys upgrade` restarts the cluster and all its pods. It retains the previous
+Projects with `engine = "kubernetes"` also need a cluster, which `launchd` then keeps
+running:
+
+```bash
+oasys service install --cluster
+export KUBECONFIG="$HOME/.oasys/cri/kubeconfig"
+kubectl get nodes                         # oasys-node must be Ready after a few minutes
+oasys service install --no-cluster        # stops it later, and keeps its data
+```
+
+Without either option, `service install` keeps the previous choice. A Mac set up
+before the cluster became optional keeps its cluster.
+
+`oasys upgrade` restarts the cluster, if there is one, and all its pods. It retains the previous
 three releases; use `oasys upgrade --rollback` if an upgrade itself is the
 regression. A local build needs a working Internet connection to build or
 refresh guest artifacts. To rebuild only host code when the guest artifacts
@@ -656,8 +665,8 @@ kubectl -n oasys-platform port-forward svc/oasys-flagd 8013:8013
 
 ## Install persistent local infrastructure
 
-To have the registry, CRI cluster, gateway, and native applications restarted at
-sign-in, install a release and then the `launchd` agents:
+To have the registry, gateway, and native applications restarted at sign-in, install a
+release and then the `launchd` agents. Add `--cluster` for a Kubernetes cluster too:
 
 ```bash
 cargo run --release -- upgrade --ref main
@@ -668,7 +677,7 @@ oasys service status
 
 `oasys upgrade` keeps the previous three releases, while `oasys upgrade
 --rollback` returns to the preceding release. An upgrade restarts the cluster,
-and therefore all of its pods. Native applications keep running
+if there is one, and therefore all of its pods. Native applications keep running
 through it. The [runbook](docs/oasys-cri/RUNBOOK.md#infra-permanente-launchd)
 also explains the recommended stable signing setup that prevents macOS from
 asking for the Local Network permission after every upgrade.

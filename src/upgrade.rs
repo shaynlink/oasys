@@ -15,8 +15,9 @@
 //!   chaque compilation, et chaque version redemande l'autorisation). oasys-vmd reste ad hoc :
 //!   InternetSharing refuse `vmnet_network_create` à un processus dont la chaîne de signature
 //!   n'est pas approuvée (« audit token not properly signed »), cas d'un certificat auto-signé.
-//! - Ensuite : agents launchd rechargés (le cluster redémarre sur les nouveaux binaires, ce qui
-//!   relance tous les pods) puis modules plateforme réappliqués (`oasys platform upgrade`).
+//! - Ensuite : agents launchd rechargés. S'il y a un cluster, il redémarre sur les nouveaux
+//!   binaires, ce qui relance tous les pods, puis ses modules plateforme sont réappliqués
+//!   (`oasys platform upgrade`).
 
 use crate::service::{self, Agent};
 use crate::state::OasysPaths;
@@ -451,14 +452,18 @@ fn switch_to(layout: &Layout, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Recharge les agents installés sur les nouveaux binaires, puis réapplique la plateforme.
+/// Recharge les agents installés sur les nouveaux binaires, puis réapplique la plateforme du
+/// cluster s'il y en a un.
 fn apply(paths: &OasysPaths, layout: &Layout) -> Result<()> {
-    if !service::installed(Agent::Cluster) {
+    if !service::installed(Agent::Registry) {
         println!("agents launchd non installés : `oasys service install` pour les activer");
         return Ok(());
     }
     let oasys = layout.bin.join("oasys");
     run(Command::new(&oasys).args(["service", "reload"]))?;
+    if !service::installed(Agent::Cluster) {
+        return Ok(());
+    }
     println!("modules plateforme : réapplication (attend le cluster)");
     let ready = crate::cri_cluster::wait_ready(paths, std::time::Duration::from_secs(600));
     // Les modules sont ceux du cluster oasys cri, pas ceux du contexte kubectl courant.

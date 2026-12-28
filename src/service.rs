@@ -4,7 +4,8 @@
 //!
 //! - `dev.oasys.registry` : registre OCI zot natif sur `127.0.0.1:5050` (images invitées,
 //!   images de VM, cache pull-through de docker.io, ghcr.io, quay.io, registry.k8s.io) ;
-//! - `dev.oasys.cluster` : `oasys cri run`, cluster supervisé ;
+//! - `dev.oasys.cluster` : `oasys cri run`, cluster supervisé, seulement avec `--cluster` : le
+//!   moteur natif s'en passe ;
 //! - `dev.oasys.gateway` : `oasys gateway serve`, HTTPS et DNS des UI de la plateforme ;
 //! - `dev.oasys.native` : `oasys native up` à l'ouverture de session. Il lance le superviseur du
 //!   moteur natif et se termine : ce superviseur appartient à `oasys native`, qui l'arrête et le
@@ -90,10 +91,45 @@ impl Agent {
     }
 }
 
-/// Options du cluster supervisé, reprises d'`oasys cri up` et enregistrées pour `reload`.
+/// Choix d'`oasys service install`, enregistrés pour `reload` et les installations suivantes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ServiceOptions {
+    /// Garde un cluster Kubernetes en marche. Absent des fichiers antérieurs à ce choix, quand le
+    /// cluster était toujours installé.
+    #[serde(default = "cluster_before_the_choice")]
+    pub cluster: bool,
+    /// Option du cluster supervisé, reprise d'`oasys cri up`.
     pub darwin_runtime: Option<Option<String>>,
+}
+
+fn cluster_before_the_choice() -> bool {
+    true
+}
+
+impl ServiceOptions {
+    fn wants(&self, agent: Agent) -> bool {
+        agent != Agent::Cluster || self.cluster
+    }
+}
+
+/// Options enregistrées par `oasys service install`, `None` s'il n'a jamais été lancé.
+fn recorded(paths: &OasysPaths) -> Result<Option<ServiceOptions>> {
+    let path = options_path(paths);
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map(Some)
+            .with_context(|| format!("lecture de {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("lecture de {}", path.display())),
+    }
+}
+
+/// Le cluster demandé, sinon celui du choix précédent. Une première installation n'en a pas.
+pub fn cluster_choice(paths: &OasysPaths, requested: Option<bool>) -> Result<bool> {
+    match requested {
+        Some(cluster) => Ok(cluster),
+        None => Ok(recorded(paths)?.is_some_and(|options| options.cluster)),
+    }
 }
 
 fn options_path(paths: &OasysPaths) -> PathBuf {
@@ -303,7 +339,8 @@ fn log_path(paths: &OasysPaths, agent: Agent) -> PathBuf {
         .join(format!("{}.log", agent.log_name()))
 }
 
-/// Écrit les agents et les (re)charge dans la session courante.
+/// Écrit les agents et les (re)charge dans la session courante. Celui du cluster est retiré s'il
+/// n'est plus voulu : le cluster s'arrête et garde son état.
 pub fn install(paths: &OasysPaths, options: &ServiceOptions) -> Result<()> {
     let oasys = paths.root.join("bin/oasys");
     if !oasys.is_file() {
@@ -326,6 +363,10 @@ pub fn install(paths: &OasysPaths, options: &ServiceOptions) -> Result<()> {
         &serde_json::to_string_pretty(options)?,
     )?;
     for agent in Agent::ALL {
+        if !options.wants(agent) {
+            remove(agent)?;
+            continue;
+        }
         let plist = plist_path(agent)?;
         std::fs::write(
             &plist,
@@ -378,9 +419,9 @@ fn wait_for_registry() -> Result<()> {
 
 /// Réécrit et recharge les agents avec les options enregistrées (après `oasys upgrade`).
 pub fn reload(paths: &OasysPaths) -> Result<()> {
-    let raw = std::fs::read_to_string(options_path(paths))
-        .context("agents non installés : lancer `oasys service install`")?;
-    install(paths, &serde_json::from_str(&raw)?)
+    let options =
+        recorded(paths)?.context("agents non installés : lancer `oasys service install`")?;
+    install(paths, &options)
 }
 
 /// Décharge l'agent et attend la fin de son arrêt : `bootout` rend la main avant, et un
@@ -399,23 +440,40 @@ fn unload(agent: Agent) -> Result<()> {
     Ok(())
 }
 
+/// Décharge un agent et supprime son fichier, s'il est installé.
+fn remove(agent: Agent) -> Result<()> {
+    let plist = plist_path(agent)?;
+    if !plist.is_file() {
+        return Ok(());
+    }
+    unload(agent)?;
+    std::fs::remove_file(&plist).with_context(|| format!("suppression de {}", plist.display()))?;
+    println!("✔ {} retiré", agent.label());
+    Ok(())
+}
+
 /// Décharge les agents (le cluster s'arrête proprement) et supprime leurs fichiers. Les
 /// applications natives continuent : `oasys native down` les arrête.
 pub fn uninstall() -> Result<()> {
-    for agent in Agent::ALL.iter().rev() {
-        let plist = plist_path(*agent)?;
-        if !plist.is_file() {
-            continue;
-        }
-        unload(*agent)?;
-        std::fs::remove_file(&plist)?;
-        println!("✔ {} retiré", agent.label());
+    for agent in Agent::ALL.into_iter().rev() {
+        remove(agent)?;
     }
     Ok(())
 }
 
 /// Redémarre un agent installé (SIGTERM puis relance par launchd).
 pub fn restart(agent: Agent) -> Result<()> {
+    if !installed(agent) {
+        let option = if agent == Agent::Cluster {
+            " --cluster"
+        } else {
+            ""
+        };
+        bail!(
+            "{} non installé : `oasys service install{option}` l'ajoute",
+            agent.label()
+        );
+    }
     let target = format!("{}/{}", domain(), agent.label());
     let output = launchctl(&["kickstart", "-k", &target])?;
     if !output.status.success() {
@@ -546,8 +604,35 @@ mod tests {
     }
 
     #[test]
+    fn the_cluster_is_kept_where_it_was_and_absent_from_new_installs() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = OasysPaths {
+            root: home.path().into(),
+        };
+        assert!(!cluster_choice(&paths, None).unwrap());
+        assert!(cluster_choice(&paths, Some(true)).unwrap());
+
+        // Écrit par une version qui installait toujours le cluster.
+        std::fs::write(options_path(&paths), r#"{ "darwin_runtime": null }"#).unwrap();
+        assert!(cluster_choice(&paths, None).unwrap());
+        assert!(!cluster_choice(&paths, Some(false)).unwrap());
+
+        let options = ServiceOptions::default();
+        std::fs::write(
+            options_path(&paths),
+            serde_json::to_string(&options).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(recorded(&paths).unwrap(), Some(options.clone()));
+        assert!(!cluster_choice(&paths, None).unwrap());
+        let wanted = Agent::ALL.map(|agent| options.wants(agent));
+        assert_eq!(wanted, [true, false, true, true]);
+    }
+
+    #[test]
     fn cluster_agent_keeps_darwin_runtime_options() {
         let options = ServiceOptions {
+            cluster: true,
             darwin_runtime: Some(Some("_oasysdarwin".into())),
         };
         assert_eq!(
