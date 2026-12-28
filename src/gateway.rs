@@ -18,6 +18,7 @@ use rustls_pki_types::{
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
+use std::ffi::OsStr;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -817,7 +818,21 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
     })
 }
 
+/// `$KUBECONFIG` ne nomme que des fichiers absents : ce Mac n'a pas de cluster. `kubectl`
+/// interrogerait alors `localhost:8080`, où peut écouter une tout autre application.
+fn without_cluster(kubeconfig: Option<&OsStr>) -> bool {
+    kubeconfig.is_some_and(|value| {
+        let mut files = std::env::split_paths(value)
+            .filter(|path| !path.as_os_str().is_empty())
+            .peekable();
+        files.peek().is_some() && files.all(|path| !path.exists())
+    })
+}
+
 fn sync_ingress_routes(publisher: &Publisher, forwards: &ForwardMap) {
+    if without_cluster(std::env::var_os("KUBECONFIG").as_deref()) {
+        return;
+    }
     let Ok(discovered) = discover_ingress_routes() else {
         return;
     };
@@ -935,6 +950,20 @@ mod tests {
         assert_eq!(routes[0].port, 8080);
         assert_eq!(routes[1].host, "grafana.oasys");
         assert_eq!(routes[1].port, 3000);
+    }
+
+    #[test]
+    fn a_missing_kubeconfig_means_no_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let present = dir.path().join("kubeconfig");
+        std::fs::write(&present, "").unwrap();
+        let both = std::env::join_paths([&missing, &present]).unwrap();
+        assert!(without_cluster(Some(missing.as_os_str())));
+        assert!(!without_cluster(Some(&both)));
+        // `kubectl` lit alors ~/.kube/config.
+        assert!(!without_cluster(Some(OsStr::new(""))));
+        assert!(!without_cluster(None));
     }
 
     #[test]

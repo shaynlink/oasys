@@ -48,15 +48,23 @@ pub fn run_doctor(paths: &OasysPaths) -> DoctorReport {
 
     let mut checks = vec![
         check_binary("container", &["--version"], CheckStatus::Missing),
-        check_binary("kubectl", &["version", "--client"], CheckStatus::Missing),
-        check_binary("helm", &["version", "--short"], CheckStatus::Warn),
+        for_kubernetes(check_binary(
+            "kubectl",
+            &["version", "--client"],
+            CheckStatus::Warn,
+        )),
+        for_kubernetes(check_binary(
+            "helm",
+            &["version", "--short"],
+            CheckStatus::Warn,
+        )),
         check_binary("security", &["help"], CheckStatus::Warn),
         check_binary("openssl", &["version"], CheckStatus::Warn),
         check_binary("pfctl", &["-s", "info"], CheckStatus::Warn),
     ];
 
     let k8s_plugin = Path::new("/usr/local/libexec/container/plugins/k8s/bin/k8s");
-    checks.push(if k8s_plugin.exists() {
+    checks.push(for_kubernetes(if k8s_plugin.exists() {
         DiagnosticItem {
             name: "container k8s plugin".into(),
             status: CheckStatus::Ok,
@@ -65,10 +73,10 @@ pub fn run_doctor(paths: &OasysPaths) -> DoctorReport {
     } else {
         DiagnosticItem {
             name: "container k8s plugin".into(),
-            status: CheckStatus::Missing,
+            status: CheckStatus::Warn,
             detail: format!("Absent à {}", k8s_plugin.display()),
         }
-    });
+    }));
 
     checks.push(check_qemu());
     checks.push(check_binary("hdiutil", &["help"], CheckStatus::Warn));
@@ -85,6 +93,15 @@ pub fn run_doctor(paths: &OasysPaths) -> DoctorReport {
         memory_gb,
         checks,
     }
+}
+
+/// Dit d'un outil absent que seuls les projets sur Kubernetes en ont besoin.
+fn for_kubernetes(mut item: DiagnosticItem) -> DiagnosticItem {
+    if item.status != CheckStatus::Ok {
+        item.detail
+            .push_str(" (inutile sans `engine = \"kubernetes\"`)");
+    }
+    item
 }
 
 /// QEMU + firmware EDK2 (VM Windows ARM, ADR-012) et swtpm (TPM émulé, facultatif).
