@@ -528,11 +528,13 @@ app "admin" {
 
 The first `apply` that needs it starts Pocket ID, Dex and oauth2-proxy, in three more
 VMs that use about 1 GB together. Create the first account on
-`https://passkey.oasys/setup`, with a passkey; one sign-in then opens every protected
-site. `oasys device enroll` works too. The application receives `X-Forwarded-User` and
-`X-Forwarded-Email`, which a visitor cannot forge through the gateway. A port opened by
-`network.local` bypasses the sign-in. Accounts are separate from those of a cluster, and
-Oasys does not back them up. The Kubernetes engine refuses `sso = true`.
+`https://passkey.oasys/signup/setup`, with a passkey; one sign-in then opens every
+protected site. Leave the email empty: Oasys gives each account its own
+`<username>@mail.oasys` address, and puts it back if someone changes it. `oasys device
+enroll` works too. The application receives `X-Forwarded-User` and `X-Forwarded-Email`,
+which a visitor cannot forge through the gateway. A port opened by `network.local`
+bypasses the sign-in. Accounts are separate from those of a cluster, and Oasys does not
+back them up. The Kubernetes engine refuses `sso = true`.
 
 A `runner` takes the jobs of GitHub Actions that ask for `runs-on: <name>`:
 
