@@ -421,6 +421,7 @@ guest/kernel/build.sh
 guest/initfs/build.sh
 guest/build-images.sh
 services/postgres/build.sh
+services/valkey/build.sh
 export PATH="$HOME/.oasys/bin:$PATH"
 oasys cri up
 export KUBECONFIG=~/.oasys/cri/kubeconfig
@@ -443,7 +444,7 @@ the VM-less Darwin runtime with trusted code: it shares the host network.
 ### Native engine, without Kubernetes
 
 Each application of the manifest runs in a micro-VM managed by Oasys itself; the shared
-PostgreSQL runs directly on the Mac. This is the default. It covers applications, routes, tunnels, metrics, Linux runners, PostgreSQL and
+PostgreSQL and Valkey run directly on the Mac. This is the default. It covers applications, routes, tunnels, metrics, Linux runners, PostgreSQL and
 Valkey for now: a manifest that enables another shared service is refused with the list of
 what is missing.
 
@@ -517,7 +518,8 @@ with PostgreSQL (`pgcrypto`, `citext`, `pg_trgm`…): `pgvector`, present on Kub
 
 A `valkey` block starts a Valkey server shared the same way, and gives `REDIS_URL` and
 `REDIS_KEY_PREFIX`. An environment reaches the keys under its prefix and no others.
-They survive restarts, but Oasys does not back them up.
+They survive restarts, but Oasys does not back them up. This server is a process of the Mac
+too, and `apply` moves the keys of one that still runs in a VM the same way.
 
 `route`, `routes` and `router` hosts are served by `oasys gateway serve`, next to those
 of a cluster if there is one. The gateway finds them within two seconds of `apply`. A

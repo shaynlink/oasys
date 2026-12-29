@@ -6,10 +6,10 @@
 //! both engines.
 
 use super::platform::Shell;
-use super::process::{Launch, Place, Service};
+use super::process::{Launch, Place, Service, write_private};
 use super::spec::{AppSpec, EnvironmentSpec};
 use super::store::{Layout, app_key, create_dir, remove};
-use super::{NativeEngine, Until, ports};
+use super::{NativeEngine, ports};
 use crate::kube_client::OasysKubeClient;
 use crate::kube_target::project_context;
 use crate::pki::ensure_domain_cert;
@@ -22,14 +22,11 @@ use crate::services::{
 use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 
 /// Name of the application, which makes `POSTGRES_HOST` resolve.
@@ -77,9 +74,6 @@ const SETTINGS: [&str; 10] = [
 const CERTIFICATE: &str = "TLS_CERT";
 const KEY: &str = "TLS_KEY";
 const PASSWORD: &str = "POSTGRES_PASSWORD";
-/// Time for a server whose data was just created to answer.
-const START_LIMIT: Duration = Duration::from_secs(60);
-
 /// Fills `$1`, owned by `$2`, with a copy of the database `$3`, or with the dump read on stdin when
 /// `$3` is empty. The project's role creates everything
 /// but the extensions, which only the superuser may install, in a schema that may come from the
@@ -150,19 +144,6 @@ fn server(certificate: String, key: String, password: String) -> AppSpec {
         caches: Vec::new(),
         data: None,
     }
-}
-
-/// Replaces a file that only its owner reads.
-fn write_private(path: &Path, contents: &str) -> Result<()> {
-    remove(fs::remove_file(path))?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("écriture de {}", path.display()))?;
-    file.write_all(contents.as_bytes())?;
-    Ok(())
 }
 
 /// Creates the data directory. It appears complete or not at all.
@@ -643,67 +624,26 @@ struct Moved {
 }
 
 impl NativeEngine<'_> {
-    /// Moves the server from its machine to the Mac. The new one is filled aside, then takes its
-    /// place at once: whatever fails before, the machine goes on with its data.
-    pub(super) fn leave_machine(&self, platform: &EnvironmentSpec, server: &AppSpec) -> Result<()> {
-        let place = Place::new(&self.layout, Service::Postgres);
-        let disk = self.layout.app_data(PLATFORM_NAMESPACE, APP);
-        if !disk.exists() {
-            return Ok(());
-        }
-        if !platform.apps.contains_key(APP) {
-            bail!(
-                "{} contient des bases, mais aucun serveur ne les ouvre plus",
-                disk.display()
-            );
-        }
-        place.ensure_installed()?;
-        println!("  PostgreSQL quitte sa VM pour le Mac, les applications attendent leurs bases…");
-        let names = BTreeSet::from([APP.to_string()]);
-        self.converge(PLATFORM_NAMESPACE, platform, &names, Until::Ready)?;
+    /// Moves the server from its machine to the Mac.
+    pub(super) fn move_postgres(
+        &self,
+        platform: &EnvironmentSpec,
+        server: &AppSpec,
+    ) -> Result<bool> {
         let postgres = Postgres::new(self)?;
         let _lock = postgres.lock()?;
-        let draft = Place::draft(&self.layout, Service::Postgres);
-        let moved = postgres.move_to(&draft, server);
-        // Before the next line: the data must not move while the server uses it.
-        let stopped = postgres.shell.runtime.block_on(draft.stop());
-        let result = moved.and_then(|saved| {
-            stopped?;
-            if place.data.exists() {
-                // An older Oasys went back to the machine, whose data has moved on since.
-                postgres.shell.runtime.block_on(place.stop())?;
-                let aside = place
-                    .data
-                    .with_extension(timestamp(OffsetDateTime::now_utc()));
-                fs::rename(&place.data, &aside)?;
-                println!("  données précédentes gardées dans {}", aside.display());
-            }
-            fs::rename(&draft.data, &place.data)?;
-            Ok(saved)
-        });
-        remove(fs::remove_dir_all(&draft.run))?;
-        match result {
-            Ok(saved) => {
-                println!("  bases copiées ; sauvegarde : {}", saved.display());
-                println!("  l'ancien disque reste dans {}", disk.display());
-                Ok(())
-            }
-            Err(error) => {
-                if draft.running().is_none() {
-                    remove(fs::remove_dir_all(&draft.data))?;
-                }
-                if let Err(error) = postgres.shell.sql(&reopen()) {
-                    eprintln!("réouverture des bases de la VM impossible : {error:#}");
-                }
-                Err(error.context("PostgreSQL reste dans sa VM"))
-            }
-        }
+        self.leave_machine(
+            platform,
+            Service::Postgres,
+            |draft| postgres.move_to(draft, server),
+            || postgres.shell.sql(&every_role("LOGIN")).map(drop),
+        )
     }
 }
 
 impl Postgres<'_> {
     /// Copies every role and database of the server to a new one, and returns where they are saved.
-    fn move_to(&self, draft: &Place, server: &AppSpec) -> Result<PathBuf> {
+    fn move_to(&self, draft: &Place, server: &AppSpec) -> Result<String> {
         let saved = self
             .paths
             .root
@@ -732,18 +672,11 @@ impl Postgres<'_> {
                 .with_context(|| format!("copie de {}", moved.database))?;
         }
 
-        remove(fs::remove_dir_all(&draft.data))?;
         let log = self.layout.app_log(PLATFORM_NAMESPACE, APP);
         let shell = Shell::to(self.layout, draft.clone())?;
         let _process = shell.runtime.block_on(async {
             let process = draft.start(server, &log).await?;
-            let started = Instant::now();
-            while let Err(error) = draft.probe().await {
-                if started.elapsed() > START_LIMIT {
-                    return Err(error.context("le nouveau serveur ne répond pas"));
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
+            draft.wait_until_ready().await?;
             anyhow::Ok(process)
         })?;
         shell.sql(&roles).context("création des rôles")?;
@@ -752,7 +685,7 @@ impl Postgres<'_> {
                 .fill(moved)
                 .with_context(|| format!("restauration de {}", moved.database))?;
         }
-        Ok(saved)
+        Ok(format!("bases copiées ; sauvegarde : {}", saved.display()))
     }
 }
 
@@ -802,10 +735,6 @@ WHERE backend_type = 'client backend' AND pid <> pg_backend_pid();
 ",
         every_role("NOLOGIN")
     )
-}
-
-fn reopen() -> String {
-    every_role("LOGIN")
 }
 
 fn every_role(option: &str) -> String {
@@ -869,7 +798,7 @@ fn replaced(suffix: &str) -> String {
 }
 
 /// Sorts like the dates it stands for. Down to the millisecond: two backups may follow at once.
-fn timestamp(at: OffsetDateTime) -> String {
+pub fn timestamp(at: OffsetDateTime) -> String {
     format!(
         "{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
         at.year(),

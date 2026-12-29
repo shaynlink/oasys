@@ -25,6 +25,7 @@ use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -32,6 +33,8 @@ pub const DEFAULT_REPOSITORY: &str = "https://github.com/shaynlink/oasys.git";
 const LILIA_REPOSITORY: &str = "https://github.com/shaynlink/lilia.git";
 /// Binaires Rust d'une version (oasys-vmd vient de Swift).
 const CARGO_BINARIES: [&str; 4] = ["oasys", "oasys-cri", "oasys-csi", "oasys-guest-agent"];
+/// Services du Mac, compilés par `services/<nom>/build.sh`.
+const SERVICES: [&str; 2] = ["postgres", "valkey"];
 /// Versions conservées en plus de la courante et de la précédente.
 const KEPT_RELEASES: usize = 3;
 
@@ -276,8 +279,9 @@ pub struct GuestVersions {
     pub kernel: Option<String>,
     pub initfs: Option<String>,
     pub images: Option<String>,
+    /// Services du Mac, par nom.
     #[serde(default)]
-    pub postgres: Option<String>,
+    pub services: BTreeMap<String, String>,
 }
 
 fn object(source: &Path, commit: &str, path: &str) -> Result<String> {
@@ -300,11 +304,18 @@ fn guest_versions(source: &Path, commit: &str) -> Result<GuestVersions> {
     .map(|path| object(source, commit, path))
     .collect::<Result<Vec<_>>>()?
     .join("+");
+    let services = SERVICES
+        .iter()
+        .map(|service| {
+            let object = object(source, commit, &format!("services/{service}"))?;
+            Ok((service.to_string(), object))
+        })
+        .collect::<Result<_>>()?;
     Ok(GuestVersions {
         kernel: Some(format!("{kernel}+{containerization}")),
         initfs: Some(containerization),
         images: Some(images),
-        postgres: Some(object(source, commit, "services/postgres")?),
+        services,
     })
 }
 
@@ -363,12 +374,15 @@ fn build_guest(paths: &OasysPaths, layout: &Layout, commit: &str) -> Result<()> 
     }
     current.kernel = wanted.kernel.clone();
     write_guest_versions(&layout.guest_versions, &current)?;
-    if current.postgres != wanted.postgres || !paths.root.join("services/postgres").is_dir() {
-        println!("PostgreSQL : compilation (quelques minutes)");
-        run(&mut Command::new(
-            layout.source.join("services/postgres/build.sh"),
-        ))?;
-        current.postgres.clone_from(&wanted.postgres);
+    for (service, wanted) in &wanted.services {
+        let installed = paths.root.join("services").join(service).is_dir();
+        if installed && current.services.get(service) == Some(wanted) {
+            continue;
+        }
+        println!("service {service} : compilation (quelques minutes au plus)");
+        let script = format!("services/{service}/build.sh");
+        run(&mut Command::new(layout.source.join(script)))?;
+        current.services.insert(service.clone(), wanted.clone());
         write_guest_versions(&layout.guest_versions, &current)?;
     }
     if initfs {
@@ -572,7 +586,7 @@ mod tests {
             kernel: Some(kernel.into()),
             initfs: Some(initfs.into()),
             images: Some(images.into()),
-            postgres: None,
+            services: BTreeMap::new(),
         }
     }
 

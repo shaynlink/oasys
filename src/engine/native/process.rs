@@ -6,9 +6,10 @@
 
 use super::exec::BUFFER;
 use super::machine::{MAX_LOG_BYTES, RETRY, STOP_GRACE};
-use super::postgres;
 use super::spec::AppSpec;
 use super::store::{Layout, create_dir, remove};
+use super::{postgres, valkey};
+use crate::platform_shared::{POSTGRES_PORT, VALKEY_PORT};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
@@ -16,7 +17,7 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -30,6 +31,9 @@ use tokio::process::{Child, Command};
 
 const PROFILE: &str = include_str!("sandbox.sb");
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time for a server whose data was just created or copied to answer.
+const START_LIMIT: Duration = Duration::from_secs(60);
+const PROBE_POLL: Duration = Duration::from_millis(200);
 const STOP_POLL: Duration = Duration::from_millis(50);
 /// A longer line is cut in several entries.
 const MAX_LINE: u64 = 16 * 1024;
@@ -46,6 +50,7 @@ const KEEPALIVE: [(libc::c_int, libc::c_int); 3] = [
 #[serde(rename_all = "kebab-case")]
 pub enum Service {
     Postgres,
+    Valkey,
 }
 
 /// How to run a service once its files are ready.
@@ -55,25 +60,28 @@ pub struct Launch {
 }
 
 impl Service {
-    pub const ALL: [Self; 1] = [Self::Postgres];
+    pub const ALL: [Self; 2] = [Self::Postgres, Self::Valkey];
 
     /// Name of its application in the platform environment.
     pub fn app(self) -> &'static str {
         match self {
             Self::Postgres => postgres::APP,
+            Self::Valkey => valkey::APP,
         }
     }
 
     fn name(self) -> &'static str {
         match self {
             Self::Postgres => "postgres",
+            Self::Valkey => "valkey",
         }
     }
 
     /// Port on the machines' network.
     pub fn port(self) -> u16 {
         match self {
-            Self::Postgres => crate::platform_shared::POSTGRES_PORT,
+            Self::Postgres => POSTGRES_PORT,
+            Self::Valkey => VALKEY_PORT,
         }
     }
 
@@ -81,6 +89,7 @@ impl Service {
     fn prepare(self, place: &Place, spec: &AppSpec, port: u16) -> Result<Launch> {
         match self {
             Self::Postgres => postgres::prepare(place, spec, port),
+            Self::Valkey => valkey::prepare(place, spec, port),
         }
     }
 
@@ -88,6 +97,7 @@ impl Service {
     fn probe(self) -> &'static [&'static str] {
         match self {
             Self::Postgres => postgres::PROBE,
+            Self::Valkey => valkey::PROBE,
         }
     }
 
@@ -95,12 +105,14 @@ impl Service {
     fn client_environment(self, place: &Place, port: u16) -> Vec<(&'static str, OsString)> {
         match self {
             Self::Postgres => postgres::client_environment(place, port),
+            Self::Valkey => valkey::client_environment(place, port),
         }
     }
 
     fn stop_signal(self) -> libc::c_int {
         match self {
             Self::Postgres => libc::SIGINT,
+            Self::Valkey => libc::SIGTERM,
         }
     }
 }
@@ -115,6 +127,19 @@ pub struct Place {
     pub data: PathBuf,
     /// Its sockets and configuration, written again at every start.
     pub run: PathBuf,
+}
+
+/// Replaces a file that only its owner reads.
+pub fn write_private(path: &Path, contents: &str) -> Result<()> {
+    remove(fs::remove_file(path))?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("écriture de {}", path.display()))?;
+    file.write_all(contents.as_bytes())?;
+    Ok(())
 }
 
 impl Place {
@@ -155,7 +180,7 @@ impl Place {
     }
 
     /// Port on the loopback, the same as long as nothing else takes it.
-    fn port(&self) -> Result<u16> {
+    pub fn port(&self) -> Result<u16> {
         let path = self.port_file();
         fs::read_to_string(&path)
             .with_context(|| format!("lecture de {}", path.display()))?
@@ -255,6 +280,21 @@ impl Place {
             .with_context(|| format!("pas de réponse en {} s", PROBE_TIMEOUT.as_secs()))??;
         if code != 0 {
             bail!("pas encore prête (code {code}) {}", stderr.trim());
+        }
+        Ok(())
+    }
+
+    /// Waits until a service that was just started can be used.
+    pub async fn wait_until_ready(&self) -> Result<()> {
+        let started = Instant::now();
+        while let Err(error) = self.probe().await {
+            if self.running().is_none() {
+                bail!("le nouveau serveur s'est arrêté, voir `oasys native logs oasys-platform`");
+            }
+            if started.elapsed() > START_LIMIT {
+                return Err(error.context("le nouveau serveur ne répond pas"));
+            }
+            tokio::time::sleep(PROBE_POLL).await;
         }
         Ok(())
     }

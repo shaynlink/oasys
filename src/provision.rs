@@ -9,7 +9,7 @@
 use crate::engine::{Action, ProjectPlan};
 use crate::kube_client::{ExecOutput, ExecTarget, OasysKubeClient};
 use crate::platform::PLATFORM_NAMESPACE;
-use crate::platform_shared::{POSTGRES_CLUSTER, VALKEY_ADMIN_USER, VALKEY_PORT};
+use crate::platform_shared::{POSTGRES_CLUSTER, VALKEY_ADMIN_USER};
 use crate::services::{
     PostgresBinding, ProjectServiceCredentials, RedisBinding, render_postgres_provisioning_sql,
     render_redis_acl,
@@ -68,6 +68,11 @@ impl Backend {
 pub trait BackendShell {
     /// The instance able to answer, `None` while there is none.
     fn ready_instance(&self, backend: Backend) -> Result<Option<String>>;
+
+    /// Port of the server on the loopback of `run`, given the one its applications use.
+    fn local_port(&self, _backend: Backend, port: u16) -> Result<u16> {
+        Ok(port)
+    }
 
     /// Runs a command next to the server and feeds it `script`, the only channel for secrets.
     fn run(
@@ -149,6 +154,21 @@ enum BackendState {
     Unreachable,
 }
 
+/// The credentials as a command run next to the servers uses them.
+fn next_to_servers(
+    shell: &dyn BackendShell,
+    creds: &ProjectServiceCredentials,
+) -> Result<ProjectServiceCredentials> {
+    let mut creds = creds.clone();
+    if let Some(postgres) = &mut creds.postgres {
+        postgres.port = shell.local_port(Backend::Postgres, postgres.port)?;
+    }
+    if let Some(redis) = &mut creds.redis {
+        redis.port = shell.local_port(Backend::Valkey, redis.port)?;
+    }
+    Ok(creds)
+}
+
 /// Adds to a plan what every backend the project enables would have to change, by reading only.
 pub fn plan_backends(
     plan: &mut ProjectPlan,
@@ -156,7 +176,7 @@ pub fn plan_backends(
     creds: &ProjectServiceCredentials,
     valkey_admin_password: &str,
 ) -> Result<()> {
-    for step in provision_steps(creds, valkey_admin_password) {
+    for step in provision_steps(&next_to_servers(shell, creds)?, valkey_admin_password) {
         let name = step.backend.name();
         let state = step
             .state(shell)
@@ -185,7 +205,7 @@ pub fn provision_backends(
     valkey_admin_password: &str,
 ) -> Result<Vec<String>> {
     let mut changed = Vec::new();
-    for step in provision_steps(creds, valkey_admin_password) {
+    for step in provision_steps(&next_to_servers(shell, creds)?, valkey_admin_password) {
         let provision = || -> Result<bool> {
             if step.state(shell)? == BackendState::Current {
                 return Ok(false);
@@ -280,7 +300,7 @@ fn valkey_step(redis: &RedisBinding, admin_password: &str) -> ProvisionStep {
         summary: format!("utilisateur {}, clés {}", redis.username, redis.key_prefix),
         command: to_args(&["valkey-cli", "-h", "127.0.0.1", "-p"])
             .into_iter()
-            .chain([VALKEY_PORT.to_string()])
+            .chain([redis.port.to_string()])
             .collect(),
         verification: Verification::OkReplies(commands.lines().count()),
         script: format!("{commands}\nQUIT\n"),

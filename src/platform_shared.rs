@@ -33,7 +33,7 @@ pub const POSTGRES_IMAGE: &str = "ghcr.io/cloudnative-pg/postgresql:17.6";
 pub const VALKEY_HOST: &str = "oasys-valkey.oasys-platform.svc.cluster.local";
 pub const VALKEY_PORT: u16 = 6379;
 pub const VALKEY_ADMIN_USER: &str = "oasys_admin";
-pub const VALKEY_IMAGE: &str = "valkey/valkey:9.2.1-alpine";
+const VALKEY_IMAGE: &str = "valkey/valkey:9.2.1-alpine";
 
 pub const PROMETHEUS_SERVICE: &str = "oasys-prometheus";
 pub const PROMETHEUS_PORT: u16 = 9090;
@@ -570,7 +570,7 @@ pub fn postgres_uri(secrets: &PlatformSecrets, consumer: &PostgresConsumer) -> R
 /// Merges the accounts of `/seed/platform.acl` into the ones `/data/users.acl` keeps for the
 /// projects. The file is replaced in one step and written to the disk at once: a power cut
 /// during a start must not lose the accounts of the projects.
-pub const VALKEY_SEED_ACL: &str = r#"touch /data/users.acl
+const VALKEY_SEED_ACL: &str = r#"touch /data/users.acl
 cp /data/users.acl /tmp/users.acl
 while IFS= read -r line; do
   [ -z "$line" ] && continue
@@ -584,19 +584,18 @@ sync
 mv /data/users.acl.next /data/users.acl
 sync"#;
 
-/// `valkey.conf`, the same on both engines.
-pub fn render_valkey_config() -> String {
-    format!(
-        "port {VALKEY_PORT}
-dir /data
-aclfile /data/users.acl
-appendonly yes
+/// Settings of `valkey.conf` that are the same on both engines. Every account has a password, and
+/// the default one is off: the protected mode would only refuse the applications.
+pub const VALKEY_SETTINGS: &str = r#"appendonly yes
 appendfsync everysec
-save \"\"
+save ""
 maxmemory 256mb
 maxmemory-policy volatile-lru
-protected-mode no"
-    )
+protected-mode no"#;
+
+/// `valkey.conf` on Kubernetes.
+fn render_valkey_config() -> String {
+    format!("port {VALKEY_PORT}\ndir /data\naclfile /data/users.acl\n{VALKEY_SETTINGS}")
 }
 
 /// Renders the platform-owned ACL lines (admin + one user per consuming module).

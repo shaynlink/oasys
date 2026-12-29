@@ -153,22 +153,24 @@ is retried after 1 to 30 seconds.
   and relays the connections of the machines allowed to use the service, as their firewall would
   have. That address only exists while a machine runs, and the relay waits for it. The process
   outlives the supervisor, whose successor replaces it; a process identifier and its start time
-  tell it from any other.
+  tell it from any other. A service that still has a machine is moved by `apply`: its data is
+  copied to a new directory, opened there by a new server, then takes its place at once. Until
+  then a failure leaves the machine in charge.
 - **PostgreSQL.** One server for every project, compiled from the official
   sources with OpenSSL linked in ([`build.sh`](services/postgres/build.sh)). It keeps its
   Kubernetes name, so `DATABASE_URL` is the same on both engines. TLS is mandatory, the superuser
-  only connects through a socket that the owner of the Mac's session alone can open, and the same idempotent script as on
-  Kubernetes creates one role and one database per environment
-  ([`provision.rs`](src/provision.rs)). Its data is in `~/.oasys/native/data/postgres`. A server
-  that still has a machine is moved by `apply`: the projects are locked out, every database is
-  dumped, then restored into a new directory that takes its place at once.
-- **Backups.** `pg_dump` and `pg_restore` run next to the server, on the Mac. A restore fills a second database, locks the project out, saves the
-  current database, then swaps both names in one transaction. A failure before the
-  swap leaves the project's database as it was.
-- **Valkey.** Same image, configuration and accounts as on Kubernetes, in a machine. Its disk
-  outlives it: oasys-vmd gives it a journal, checks it before mounting it and unmounts it before
-  stopping. Without that journal the server does not start. The accounts live next to the data; the file is replaced in one step, then flushed, so that a power cut
-  during a start loses none.
+  only connects through a socket that the owner of the Mac's session alone can open, and the
+  same idempotent script as on Kubernetes creates one role and one database per environment
+  ([`provision.rs`](src/provision.rs)). Its data is in `~/.oasys/native/data/postgres`. Leaving
+  a machine locks the projects out while every database is dumped, then restored.
+- **Backups.** `pg_dump` and `pg_restore` run next to the server, on the Mac. A restore fills a
+  second database, locks the project out, saves the current database, then swaps both names in
+  one transaction. A failure before the swap leaves the project's database as it was.
+- **Valkey.** Compiled from the official sources ([`build.sh`](services/valkey/build.sh)), with
+  the settings and accounts it has on Kubernetes. The accounts live next to the data, in
+  `~/.oasys/native/data/valkey`; the file is replaced in one step, then flushed, so that a power
+  cut during a start loses none. Leaving a machine pauses the writes of the projects, takes a
+  snapshot, and checks that the new server reads as many keys.
 - **Routes.** The specification lists the hosts of the environment. `oasys gateway serve`
   reads it every two seconds, apart from the cluster's Ingress, and opens one loopback
   relay per application port. The relay goes through oasys-vmd: the gateway needs no
