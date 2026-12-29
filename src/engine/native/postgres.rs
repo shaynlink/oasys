@@ -322,7 +322,7 @@ impl<'a> Postgres<'a> {
             return Ok(());
         }
         self.engine
-            .start_services(|| Ok(BTreeMap::from([(APP.to_string(), server)])))
+            .start_services(|_| Ok(BTreeMap::from([(APP.to_string(), server)])))
     }
 
     fn binding(&self, namespace: &str) -> Result<PostgresBinding> {

@@ -29,10 +29,10 @@ fn app(backend: Backend) -> &'static str {
 
 impl NativeEngine<'_> {
     /// Starts services, or brings them up to date, and waits until they answer. No other project
-    /// changes the shared environment between the call to `services` and the end.
+    /// changes the shared environment, which `services` receives, before the end.
     pub(super) fn start_services(
         &self,
-        services: impl FnOnce() -> Result<BTreeMap<String, AppSpec>>,
+        services: impl FnOnce(&BTreeMap<String, AppSpec>) -> Result<BTreeMap<String, AppSpec>>,
     ) -> Result<()> {
         self.layout.ensure()?;
         // Two projects applied together must not forget each other's services.
@@ -55,7 +55,7 @@ impl NativeEngine<'_> {
                 metrics: BTreeMap::new(),
                 scales: BTreeMap::new(),
             });
-        let services = services()?;
+        let services = services(&platform.apps)?;
         for service in Service::ALL {
             let on_mac = |app: &&AppSpec| app.service.is_some();
             let Some(server) = services.get(service.app()).filter(on_mac) else {

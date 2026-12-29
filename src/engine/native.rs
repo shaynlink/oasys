@@ -53,7 +53,7 @@ use oasys_cri_state::CriStore;
 use platform::Shell;
 use process::{Place, Service};
 use rollout::machine_name;
-use spec::{EnvironmentSpec, compile, diff};
+use spec::{AppSpec, EnvironmentSpec, compile, diff};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -486,6 +486,33 @@ impl<'a> NativeEngine<'a> {
     }
 }
 
+/// Whether an earlier Oasys started this shared service in a machine.
+fn in_machine(platform: &BTreeMap<String, AppSpec>, service: &str) -> bool {
+    platform
+        .get(service)
+        .is_some_and(|app| app.service.is_none())
+}
+
+/// The shared databases that applying an environment brings up to date: those it uses, and those
+/// still in a machine, which no project may ask for any more.
+fn databases(
+    wanted: &EnvironmentSpec,
+    platform: &BTreeMap<String, AppSpec>,
+) -> BTreeSet<&'static str> {
+    let sso = sso::is_used(wanted);
+    if !sso && wanted.services.is_empty() {
+        return BTreeSet::new();
+    }
+    [postgres::APP, valkey::APP]
+        .into_iter()
+        .filter(|app| {
+            wanted.services.contains_key(*app)
+                || sso && *app == postgres::APP
+                || in_machine(platform, app)
+        })
+        .collect()
+}
+
 fn describe(app: &AppStatus) -> String {
     let phase = match app.phase {
         Phase::Starting => "démarrage",
@@ -527,18 +554,23 @@ impl Engine for NativeEngine<'_> {
             .map(String::as_str)
             .collect::<BTreeSet<_>>();
         if sso::is_used(&wanted) {
-            services.extend([postgres::APP, pocket_id::APP]);
+            services.insert(pocket_id::APP);
         }
         if !wanted.metrics.is_empty() {
             services.extend([metrics::APP, perses::APP]);
         }
         let platform = self.layout.environment(PLATFORM_NAMESPACE)?;
-        let platform = platform.as_ref();
+        let platform = platform.map_or_else(BTreeMap::new, |platform| platform.apps);
+        services.extend(databases(&wanted, &platform));
         for service in services {
-            if platform.is_some_and(|platform| platform.apps.contains_key(service)) {
+            let resource = format!("service/{service}");
+            if in_machine(&platform, service) {
+                let details = vec!["quitte sa VM pour le Mac".into()];
+                plan.pending(Action::Update, resource, details);
+            } else if platform.contains_key(service) {
                 plan.unchanged += 1;
             } else {
-                plan.pending(Action::Create, format!("service/{service}"), Vec::new());
+                plan.pending(Action::Create, resource, Vec::new());
             }
         }
         if let Some(credentials) = &credentials {
@@ -595,14 +627,15 @@ impl Engine for NativeEngine<'_> {
             None
         };
         if secrets.is_some() || !wanted.metrics.is_empty() {
-            self.start_services(|| {
+            self.start_services(|platform| {
                 let mut services = BTreeMap::new();
                 if let Some(secrets) = &secrets {
-                    if sso || wanted.services.contains_key(postgres::APP) {
+                    let databases = databases(&wanted, platform);
+                    if databases.contains(postgres::APP) {
                         let server = postgres::service(self.paths, &secrets.postgres_admin)?;
                         services.insert(postgres::APP.to_string(), server);
                     }
-                    if wanted.services.contains_key(valkey::APP) {
+                    if databases.contains(valkey::APP) {
                         services.insert(valkey::APP.to_string(), valkey::service(secrets)?);
                     }
                 }
@@ -614,7 +647,7 @@ impl Engine for NativeEngine<'_> {
         }
         if !wanted.metrics.is_empty() {
             // Apart: it needs to know where Prometheus is.
-            self.start_services(|| {
+            self.start_services(|_| {
                 Ok(BTreeMap::from([(
                     perses::APP.to_string(),
                     perses::service(),
@@ -752,5 +785,61 @@ app "api" {
             ]
         );
         assert!(!paths.root.exists());
+    }
+
+    #[test]
+    fn a_service_nobody_uses_any_more_leaves_its_machine_too() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = OasysPaths {
+            root: home.path().join("oasys"),
+        };
+        let engine = NativeEngine::new(&paths);
+        let manifest = |body: &str| {
+            let header = r#"project "demo" {
+  environment = "dev"
+  domain = "demo.test"
+  engine = "native"
+}
+"#;
+            Manifest::from_hcl(&format!("{header}{body}")).unwrap()
+        };
+        let compiled = |body| engine.compile(&manifest(body), Missing::Placeholder);
+        let (wanted, _) = compiled("postgres \"main\" { enabled = true }\n").unwrap();
+        let (alone, _) =
+            compiled("app \"api\" {\n image = \"example/api\"\n port = 80\n}\n").unwrap();
+
+        let on_mac = AppSpec::on_mac(Service::Valkey);
+        let machine = AppSpec {
+            service: None,
+            ..on_mac.clone()
+        };
+        let before = BTreeMap::from([(valkey::APP.to_string(), machine)]);
+        let after = BTreeMap::from([(valkey::APP.to_string(), on_mac)]);
+        assert_eq!(
+            databases(&wanted, &before),
+            BTreeSet::from([postgres::APP, valkey::APP])
+        );
+        assert_eq!(databases(&wanted, &after), BTreeSet::from([postgres::APP]));
+        assert!(databases(&alone, &before).is_empty());
+
+        let platform = EnvironmentSpec {
+            apps: before,
+            ..alone
+        };
+        engine.layout.ensure().unwrap();
+        engine
+            .layout
+            .write_environment(PLATFORM_NAMESPACE, &platform)
+            .unwrap();
+        let plan = engine
+            .plan(&manifest("valkey \"main\" { enabled = true }\n"))
+            .unwrap();
+        let change = plan
+            .changes
+            .iter()
+            .find(|change| change.resource == "service/oasys-valkey")
+            .unwrap();
+        assert_eq!(change.action, Action::Update);
+        assert_eq!(change.details, ["quitte sa VM pour le Mac"]);
     }
 }

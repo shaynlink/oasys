@@ -130,7 +130,7 @@ impl NativeEngine<'_> {
             .layout
             .environment(PLATFORM_NAMESPACE)?
             .is_some_and(|platform| platform.apps.contains_key(pocket_id::APP));
-        self.start_services(|| {
+        self.start_services(|_| {
             let server = pocket_id::service(self.paths, secrets)?;
             Ok(BTreeMap::from([(pocket_id::APP.to_string(), server)]))
         })?;

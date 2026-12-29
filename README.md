@@ -522,7 +522,9 @@ with PostgreSQL (`pgcrypto`, `citext`, `pg_trgm`…): `pgvector`, present on Kub
 A `valkey` block starts a Valkey server shared the same way, and gives `REDIS_URL` and
 `REDIS_KEY_PREFIX`. An environment reaches the keys under its prefix and no others.
 They survive restarts, but Oasys does not back them up. This server is a process of the Mac
-too, and `apply` moves the keys of one that still runs in a VM the same way.
+too, and `apply` moves the keys of one that still runs in a VM the same way. `oasys plan`
+announces such a move, and any project with a database or a sign-in brings along the servers
+still in a VM, even those no project uses any more.
 
 `route`, `routes` and `router` hosts are served by `oasys gateway serve`, next to those
 of a cluster if there is one. The gateway finds them within two seconds of `apply`. A
