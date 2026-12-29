@@ -9,11 +9,12 @@ use super::platform::Shell;
 use super::portal::{self, Listed, Person, Portal};
 use super::process::{Place, Service};
 use super::spec::{AppSpec, EnvironmentSpec, RouteSpec};
+use super::store::Layout;
 use super::{NativeEngine, PLATFORM_NAMESPACE, pocket_id};
 use crate::platform::PlatformComponent;
 use crate::platform_shared::{POSTGRES_HOST, POSTGRES_PORT, PlatformSecrets, postgres_consumer};
 use crate::pocket_id::{
-    Account, GATEWAY_CLIENT, api_request, ensure_client, internal_address, is_internal,
+    Account, GATEWAY_CLIENT, api_request, assign_addresses, ensure_client, make_email_optional,
 };
 use crate::provision::provision_backends;
 use crate::services::{PostgresBinding, ProjectServiceCredentials};
@@ -22,7 +23,7 @@ use anyhow::{Context, Result, bail};
 use http::{Method, Request, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,7 +54,7 @@ pub fn pocket_id_url() -> String {
 
 /// Where the first account is created.
 pub fn setup_url() -> String {
-    format!("{}/setup", pocket_id_url())
+    format!("{}/signup/setup", pocket_id_url())
 }
 
 /// The gateway holds the sessions itself, once Pocket ID runs on the Mac.
@@ -140,12 +141,9 @@ impl NativeEngine<'_> {
             client_secret: None,
         };
         let api = PocketIdApi::new(self.paths, directory)?;
-        ensure_client(
-            |request| shell.runtime.block_on(api.send(request)),
-            secrets,
-            &GATEWAY_CLIENT,
-            &portal::callback(),
-        )?;
+        let send = |request| shell.runtime.block_on(api.send(request));
+        ensure_client(send, secrets, &GATEWAY_CLIENT, &portal::callback())?;
+        make_email_optional(send, &secrets.pocket_id_api_key)?;
         if !known {
             println!("connexion : crée le premier compte sur {}", setup_url());
         }
@@ -174,6 +172,7 @@ impl AccountDirectory {
 }
 
 pub struct PocketIdApi {
+    layout: Layout,
     http: reqwest::Client,
     directory: AccountDirectory,
 }
@@ -200,7 +199,11 @@ impl PocketIdApi {
             .resolve(POCKET_ID_HOST, directory.address)
             .timeout(API_TIMEOUT)
             .build()?;
-        Ok(Self { http, directory })
+        Ok(Self {
+            layout: Layout::new(paths),
+            http,
+            directory,
+        })
     }
 
     async fn send(&self, mut request: Request<Vec<u8>>) -> Result<(StatusCode, String)> {
@@ -265,17 +268,21 @@ impl PocketIdApi {
         portal::account_of(&serde_json::from_str::<Tokens>(&body)?.id_token, nonce)
     }
 
-    /// Gives every account its internal address, marked as verified, and lists them.
-    pub async fn verify(&self) -> Result<Vec<Listed>> {
+    /// Gives every account its internal address, marked as verified, and lists them. A refused
+    /// address comes with the list: the sign-in still has to know who was disabled.
+    pub async fn verify(&self) -> Result<(Vec<Listed>, Option<String>)> {
         let accounts = self.accounts().await?;
-        let mut taken = accounts
-            .iter()
-            .map(|account| account.email.to_lowercase())
-            .filter(|email| is_internal(email))
-            .collect::<HashSet<_>>();
+        let known = self.layout.account_addresses()?;
+        let addresses = assign_addresses(&accounts, known.as_ref());
+        if known.as_ref() != Some(&addresses) {
+            self.layout.write_account_addresses(&addresses)?;
+        }
+        // An address can be held by an account that is about to lose it: the others go on, and
+        // the next pass gives it to its owner.
+        let mut refusal = None;
         let mut listed = Vec::new();
         for account in &accounts {
-            let address = internal_address(account, &mut taken);
+            let address = &addresses[&account.id];
             listed.push(Listed {
                 person: Person {
                     id: account.id.clone(),
@@ -284,26 +291,26 @@ impl PocketIdApi {
                 },
                 disabled: account.disabled,
             });
-            if account.email_verified && account.email == address {
+            if account.email_verified && account.email == *address {
                 continue;
             }
-            let mut request = api_request(
+            let request = api_request(
                 &self.directory.api_key,
                 Method::PATCH,
                 &format!("/api/admin/users/{}", account.id),
                 Some(&json!({"email": address, "emailVerified": true})),
             )?;
-            request.headers_mut().insert(
-                http::header::CONTENT_TYPE,
-                http::HeaderValue::from_static("application/merge-patch+json"),
-            );
             let (status, _) = self.send(request).await?;
-            if !status.is_success() {
-                bail!("adresse du compte {} refusée ({status})", account.username);
+            if status.is_success() {
+                println!("Pocket ID : {} a pour adresse {address}", account.username);
+            } else {
+                refusal = Some(format!(
+                    "adresse du compte {} refusée ({status})",
+                    account.username
+                ));
             }
-            println!("Pocket ID : {} a pour adresse {address}", account.username);
         }
-        Ok(listed)
+        Ok((listed, refusal))
     }
 }
 
@@ -341,7 +348,8 @@ pub async fn verify_accounts(
             }
         };
         let (accounts, problem) = match verified.await {
-            Ok(accounts) => (accounts, None),
+            Ok(Some((accounts, refusal))) => (Some(accounts), refusal),
+            Ok(None) => (None, None),
             Err(error) => (None, Some(format!("{error:#}"))),
         };
         portal.update(accounts);

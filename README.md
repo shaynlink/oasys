@@ -542,8 +542,10 @@ app "admin" {
 
 The first `apply` that needs it starts Pocket ID, a process of the Mac that `oasys upgrade`
 compiles (`brew install go pnpm` first) and that keeps its accounts in the shared PostgreSQL.
-Create the first account on `https://passkey.oasys/setup`, with a passkey; one sign-in then
-opens every protected site for seven days. `oasys device enroll` works too. Open
+Create the first account on `https://passkey.oasys/signup/setup`, with a passkey; one sign-in
+then opens every protected site for seven days. Leave the email empty: Oasys gives each account
+its own `<username>@mail.oasys` address, and puts it back if someone changes it. `oasys device
+enroll` works too. Open
 `/oauth2/sign_out` on any of these sites to sign out of all of them. The application receives
 `X-Forwarded-User` (the identifier of the account in Pocket ID), `X-Forwarded-Email` and
 `X-Forwarded-Preferred-Username`, which a visitor cannot forge through the gateway. If your

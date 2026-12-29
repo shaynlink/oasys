@@ -14,7 +14,7 @@ use http::{Method, Request, StatusCode};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub const POCKET_ID_HOST: &str = "id";
@@ -475,13 +475,36 @@ fn dex_callback(dex: &str) -> String {
     format!("{dex}/callback")
 }
 
-/// Adresse interne d'un compte : celle qu'il a déjà, sinon une adresse libre tirée de son nom.
-/// Même règle que le réconciliateur du cluster. `taken` reçoit l'adresse attribuée.
-pub fn internal_address(account: &Account, taken: &mut HashSet<String>) -> String {
-    let current = account.email.to_lowercase();
-    if is_internal(&current) {
-        return current;
+/// Adresses internes des comptes, par identifiant. `known` contient celles déjà attribuées : un
+/// compte garde la sienne quoi qu'il saisisse, même renommé. Les autres en reçoivent une libre,
+/// tirée de leur nom d'utilisateur. Sans registre (`None`), les adresses internes en place sont
+/// reprises. Un compte supprimé libère la sienne.
+pub fn assign_addresses(
+    accounts: &[Account],
+    known: Option<&BTreeMap<String, String>>,
+) -> BTreeMap<String, String> {
+    let mut addresses = accounts
+        .iter()
+        .filter_map(|account| {
+            let address = match known {
+                Some(known) => known.get(&account.id)?.clone(),
+                None => Some(account.email.to_lowercase()).filter(|email| is_internal(email))?,
+            };
+            Some((account.id.clone(), address))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut taken = addresses.values().cloned().collect::<HashSet<_>>();
+    for account in accounts {
+        if !addresses.contains_key(&account.id) {
+            let address = new_address(account, &taken);
+            taken.insert(address.clone());
+            addresses.insert(account.id.clone(), address);
+        }
     }
+    addresses
+}
+
+fn new_address(account: &Account, taken: &HashSet<String>) -> String {
     let mut name = String::new();
     for c in account.username.to_lowercase().chars() {
         if c.is_ascii_alphanumeric() {
@@ -501,16 +524,15 @@ pub fn internal_address(account: &Account, taken: &mut HashSet<String>) -> Strin
         "" => format!("user-{}", id(12)),
         name => name.to_string(),
     };
-    let mut address = format!("{name}@{INTERNAL_MAIL_DOMAIN}");
+    let address = format!("{name}@{INTERNAL_MAIL_DOMAIN}");
     if taken.contains(&address) {
-        address = format!("{name}-{}@{INTERNAL_MAIL_DOMAIN}", id(8));
+        return format!("{name}-{}@{INTERNAL_MAIL_DOMAIN}", id(8));
     }
-    taken.insert(address.clone());
     address
 }
 
 /// `email` en minuscules.
-pub fn is_internal(email: &str) -> bool {
+fn is_internal(email: &str) -> bool {
     email
         .strip_suffix(INTERNAL_MAIL_DOMAIN)
         .is_some_and(|local| local.ends_with('@'))
@@ -540,6 +562,10 @@ pub fn api_request(
     path: &str,
     body: Option<&Value>,
 ) -> Result<Request<Vec<u8>>> {
+    let content_type = match method {
+        Method::PATCH => "application/merge-patch+json",
+        _ => "application/json",
+    };
     let builder = Request::builder()
         .method(method)
         .uri(path)
@@ -547,10 +573,27 @@ pub fn api_request(
         .header("accept", "application/json");
     Ok(match body {
         Some(body) => builder
-            .header("content-type", "application/json")
+            .header("content-type", content_type)
             .body(serde_json::to_vec(body)?)?,
         None => builder.body(Vec::new())?,
     })
+}
+
+/// N'exige plus d'adresse à la création d'un compte : Oasys attribue la sienne.
+pub fn make_email_optional(
+    send: impl Fn(Request<Vec<u8>>) -> Result<(StatusCode, String)>,
+    api_key: &str,
+) -> Result<()> {
+    let (status, body) = send(api_request(
+        api_key,
+        Method::PATCH,
+        "/api/admin/application-configuration",
+        Some(&json!({"requireUserEmail": "false"})),
+    )?)?;
+    if !status.is_success() {
+        bail!("Réglage de l'adresse des comptes dans Pocket ID impossible : {status} {body}");
+    }
+    Ok(())
 }
 
 /// Inscrit Dex comme client OIDC de Pocket ID ; `dex` est son issuer.
@@ -683,24 +726,63 @@ mod tests {
         assert!(script.contains("method: \"PATCH\""));
     }
 
-    #[test]
-    fn accounts_get_one_internal_address_each() {
-        let account = |id: &str, username: &str, email: &str| Account {
+    fn account(id: &str, username: &str, email: &str) -> Account {
+        Account {
             id: id.into(),
             username: username.into(),
             email: email.into(),
             email_verified: false,
             disabled: false,
-        };
-        let mut taken = HashSet::from(["ada@mail.oasys".to_string()]);
-        let mut address =
-            |id, username, email| internal_address(&account(id, username, email), &mut taken);
-        assert_eq!(address("1", "x", "Ada@mail.oasys"), "ada@mail.oasys");
-        assert_eq!(address("2", "Ada", "a@b.c"), "ada-2@mail.oasys");
-        assert_eq!(address("3", "Jean  Dupont!", ""), "jean-dupont@mail.oasys");
-        assert_eq!(address("4-F", "é", ""), "user-4f@mail.oasys");
-        // Le domaine d'un autre, qui finit pareil, n'est pas le nôtre.
-        assert!(!is_internal("a@notmail.oasys"));
+        }
+    }
+
+    #[test]
+    fn accounts_get_one_internal_address_each() {
+        let accounts = [
+            account("2", "Ada", "a@b.c"),
+            account("1", "x", "Ada@mail.oasys"),
+            account("3", "Jean  Dupont!", ""),
+            account("4-F", "é", ""),
+            // Le domaine d'un autre, qui finit pareil, n'est pas le nôtre.
+            account("5", "eve", "a@notmail.oasys"),
+        ];
+        let addresses = assign_addresses(&accounts, None);
+        let expected = [
+            ("1", "ada@mail.oasys"),
+            ("2", "ada-2@mail.oasys"),
+            ("3", "jean-dupont@mail.oasys"),
+            ("4-F", "user-4f@mail.oasys"),
+            ("5", "eve@mail.oasys"),
+        ];
+        assert_eq!(
+            addresses,
+            expected.map(|(id, email)| (id.into(), email.into())).into()
+        );
+    }
+
+    #[test]
+    fn nobody_chooses_an_internal_address() {
+        let known = BTreeMap::from([
+            ("1".to_string(), "ada@mail.oasys".to_string()),
+            ("gone".to_string(), "bob@mail.oasys".to_string()),
+        ]);
+        let accounts = [
+            // Renommé, et son adresse remplacée dans les réglages du compte.
+            account("1", "lovelace", "boss@mail.oasys"),
+            // Saisie à l'inscription.
+            account("2", "eve", "ada@mail.oasys"),
+            account("3", "bob", ""),
+        ];
+        let addresses = assign_addresses(&accounts, Some(&known));
+        let expected = [
+            ("1", "ada@mail.oasys"),
+            ("2", "eve@mail.oasys"),
+            ("3", "bob@mail.oasys"),
+        ];
+        assert_eq!(
+            addresses,
+            expected.map(|(id, email)| (id.into(), email.into())).into()
+        );
     }
 
     #[test]

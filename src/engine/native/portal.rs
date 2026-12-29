@@ -681,7 +681,7 @@ impl Portal {
             let api = api.context("Pocket ID est arrêté")?;
             let account = api.redeem(code, &passkey.verifier, &passkey.nonce).await?;
             // An account created a moment ago has not been listed yet.
-            self.update(Some(api.verify().await?));
+            self.update(Some(api.verify().await?.0));
             self.account(|person| person.id == account)
                 .context("compte inconnu ou désactivé")
         };
