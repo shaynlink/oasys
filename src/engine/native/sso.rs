@@ -8,7 +8,7 @@
 use super::platform::Shell;
 use super::ports::{listen, relay_all};
 use super::spec::{AppSpec, EnvironmentSpec, FILES, Readiness, RouteSpec};
-use super::store::app_key;
+use super::store::{Layout, app_key};
 use super::{NativeEngine, PLATFORM_NAMESPACE};
 use crate::config::WorkloadReadinessConfig;
 use crate::pki::ensure_domain_cert;
@@ -19,7 +19,7 @@ use crate::platform_shared::{
 };
 use crate::platform_values::{DexSite, dex_client, dex_config};
 use crate::pocket_id::{
-    Account, POCKET_ID_IMAGE, api_request, ensure_dex_client, internal_address, is_internal,
+    Account, POCKET_ID_IMAGE, api_request, assign_addresses, ensure_dex_client, make_email_optional,
 };
 use crate::provision::provision_backends;
 use crate::services::{PostgresBinding, ProjectServiceCredentials};
@@ -28,7 +28,7 @@ use anyhow::{Context, Result, bail};
 use http::{Method, Request, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -66,7 +66,7 @@ fn pocket_id_url() -> String {
 
 /// Where the first account is created.
 pub fn setup_url() -> String {
-    format!("{}/setup", pocket_id_url())
+    format!("{}/signup/setup", pocket_id_url())
 }
 
 /// Routes of the shared environment, once it runs these applications.
@@ -332,11 +332,9 @@ impl NativeEngine<'_> {
         let machine = app_key(PLATFORM_NAMESPACE, POCKET_ID);
         let _relay = relay_all(&self.layout, vec![(listener, machine, HTTPS_PORT)])?;
         let api = PocketIdApi::new(self.paths, directory)?;
-        ensure_dex_client(
-            |request| shell.runtime.block_on(api.send(request)),
-            secrets,
-            &issuer(),
-        )?;
+        let send = |request| shell.runtime.block_on(api.send(request));
+        ensure_dex_client(send, secrets, &issuer())?;
+        make_email_optional(send, &secrets.pocket_id_api_key)?;
 
         // Read under the lock of the shared services: two projects applied together both count.
         self.start_services(|| {
@@ -369,6 +367,7 @@ impl AccountDirectory {
 }
 
 struct PocketIdApi {
+    layout: Layout,
     http: reqwest::Client,
     directory: AccountDirectory,
 }
@@ -395,7 +394,11 @@ impl PocketIdApi {
             .resolve(POCKET_ID_HOST, directory.address)
             .timeout(API_TIMEOUT)
             .build()?;
-        Ok(Self { http, directory })
+        Ok(Self {
+            layout: Layout::new(paths),
+            http,
+            directory,
+        })
     }
 
     async fn send(&self, mut request: Request<Vec<u8>>) -> Result<(StatusCode, String)> {
@@ -432,33 +435,39 @@ impl PocketIdApi {
     /// Gives every account its internal address, marked as verified: Dex refuses any other.
     async fn verify(&self) -> Result<()> {
         let accounts = self.accounts().await?;
-        let mut taken = accounts
-            .iter()
-            .map(|account| account.email.to_lowercase())
-            .filter(|email| is_internal(email))
-            .collect::<HashSet<_>>();
+        let known = self.layout.account_addresses()?;
+        let addresses = assign_addresses(&accounts, known.as_ref());
+        if known.as_ref() != Some(&addresses) {
+            self.layout.write_account_addresses(&addresses)?;
+        }
+        // An address can be held by an account that is about to lose it: the others go on, and
+        // the next pass gives it to its owner.
+        let mut refusal = None;
         for account in &accounts {
-            let address = internal_address(account, &mut taken);
-            if account.email_verified && account.email == address {
+            let address = &addresses[&account.id];
+            if account.email_verified && account.email == *address {
                 continue;
             }
-            let mut request = api_request(
+            let request = api_request(
                 &self.directory.api_key,
                 Method::PATCH,
                 &format!("/api/admin/users/{}", account.id),
                 Some(&json!({"email": address, "emailVerified": true})),
             )?;
-            request.headers_mut().insert(
-                http::header::CONTENT_TYPE,
-                http::HeaderValue::from_static("application/merge-patch+json"),
-            );
             let (status, _) = self.send(request).await?;
-            if !status.is_success() {
-                bail!("adresse du compte {} refusée ({status})", account.username);
+            if status.is_success() {
+                println!("Pocket ID : {} a pour adresse {address}", account.username);
+            } else {
+                refusal = Some(format!(
+                    "adresse du compte {} refusée ({status})",
+                    account.username
+                ));
             }
-            println!("Pocket ID : {} a pour adresse {address}", account.username);
         }
-        Ok(())
+        match refusal {
+            Some(refusal) => bail!(refusal),
+            None => Ok(()),
+        }
     }
 }
 

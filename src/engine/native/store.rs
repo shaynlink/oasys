@@ -167,6 +167,32 @@ impl Layout {
         Ok(())
     }
 
+    fn accounts_file(&self) -> PathBuf {
+        self.daemons.dir("accounts.json")
+    }
+
+    /// Address given to each account of the sign-in, by its identifier. None before the first
+    /// time they are assigned.
+    pub fn account_addresses(&self) -> Result<Option<BTreeMap<String, String>>> {
+        let path = self.accounts_file();
+        match fs::read(&path) {
+            Ok(raw) => serde_json::from_slice(&raw)
+                .map(Some)
+                .with_context(|| format!("adresses illisibles : {}", path.display())),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("lecture de {}", path.display())),
+        }
+    }
+
+    pub fn write_account_addresses(&self, addresses: &BTreeMap<String, String>) -> Result<()> {
+        let path = self.accounts_file();
+        let mut file = tempfile::NamedTempFile::new_in(&self.daemons.root)?;
+        file.write_all(&serde_json::to_vec(addresses)?)?;
+        file.persist(&path)
+            .with_context(|| format!("écriture de {}", path.display()))?;
+        Ok(())
+    }
+
     /// Forgets the environment; the supervisor then stops its machines.
     pub fn remove_environment(&self, namespace: &str) -> Result<bool> {
         remove(fs::remove_file(self.environment_file(namespace)))
