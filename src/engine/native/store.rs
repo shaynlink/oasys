@@ -27,6 +27,8 @@ pub struct Layout {
     pub daemons: CriLayout,
     /// Kernel and initial file system of the machines, shared with `oasys cri`.
     pub guest: PathBuf,
+    /// Programs of the services that run on the Mac.
+    pub services: PathBuf,
 }
 
 impl Layout {
@@ -36,6 +38,7 @@ impl Layout {
                 root: paths.root.join("native"),
             },
             guest: paths.root.join("cri/guest"),
+            services: paths.root.join("services"),
         }
     }
 

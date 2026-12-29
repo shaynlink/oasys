@@ -120,8 +120,7 @@ is retried after 1 to 30 seconds.
   `api.<namespace>` and `api.<namespace>.svc.cluster.local` resolve as they do on
   Kubernetes. A name leads to the machine itself, unless several may answer for it.
 - **Copies of a database.** `clone_from` names another environment of the project. `apply` fills
-  a database under a temporary name with `pg_dump` and `pg_restore`, inside the server's machine,
-  then renames it: the target exists complete or not at all, and the source is never locked. A
+  a database under a temporary name with `pg_dump` and `pg_restore`, then renames it: the target exists complete or not at all, and the source is never locked. A
   `CREATE DATABASE … TEMPLATE` would be faster but refuses a source with open connections.
 - **Replicas and updates.** [`rollout.rs`](src/engine/native/rollout.rs) compares the
   machines of an application with the wanted version, and says which ones to start and stop
@@ -147,20 +146,28 @@ is retried after 1 to 30 seconds.
   supervisor alone. Development caches are sparse disks that outlive the machine
   and go away with the application.
 - **Shared services.** They are the applications of the reserved `oasys-platform`
-  environment, which no manifest can name.
-- **PostgreSQL.** One server for every project, from the official image. It keeps its
+  environment, which no manifest can name. Those with a `service` in their specification run
+  on the Mac, without a machine ([`process.rs`](src/engine/native/process.rs)): the supervisor
+  starts the program in a [sandbox](src/engine/native/sandbox.sb) that leaves it its own files
+  and the loopback. It then opens the usual port on the Mac's address of the machines' network,
+  and relays the connections of the machines allowed to use the service, as their firewall would
+  have. That address only exists while a machine runs, and the relay waits for it. The process
+  outlives the supervisor, whose successor replaces it; a process identifier and its start time
+  tell it from any other.
+- **PostgreSQL.** One server for every project, compiled from the official
+  sources with OpenSSL linked in ([`build.sh`](services/postgres/build.sh)). It keeps its
   Kubernetes name, so `DATABASE_URL` is the same on both engines. TLS is mandatory, the superuser
-  only connects from inside the machine, and the same idempotent script as on
+  only connects through a socket that the owner of the Mac's session alone can open, and the same idempotent script as on
   Kubernetes creates one role and one database per environment
-  ([`provision.rs`](src/provision.rs)). Its disk, `~/.oasys/native/data`, outlives the
-  machine: oasys-vmd gives it a journal, checks it before mounting it and unmounts it
-  before stopping. Without that journal the server does not start.
-- **Backups.** `pg_dump` and `pg_restore` run inside the machine and stream through
-  oasys-vmd. A restore fills a second database, locks the project out, saves the
+  ([`provision.rs`](src/provision.rs)). Its data is in `~/.oasys/native/data/postgres`. A server
+  that still has a machine is moved by `apply`: the projects are locked out, every database is
+  dumped, then restored into a new directory that takes its place at once.
+- **Backups.** `pg_dump` and `pg_restore` run next to the server, on the Mac. A restore fills a second database, locks the project out, saves the
   current database, then swaps both names in one transaction. A failure before the
   swap leaves the project's database as it was.
-- **Valkey.** Same image, configuration and accounts as on Kubernetes. The accounts live
-  next to the data; the file is replaced in one step, then flushed, so that a power cut
+- **Valkey.** Same image, configuration and accounts as on Kubernetes, in a machine. Its disk
+  outlives it: oasys-vmd gives it a journal, checks it before mounting it and unmounts it before
+  stopping. Without that journal the server does not start. The accounts live next to the data; the file is replaced in one step, then flushed, so that a power cut
   during a start loses none.
 - **Routes.** The specification lists the hosts of the environment. `oasys gateway serve`
   reads it every two seconds, apart from the cluster's Ingress, and opens one loopback

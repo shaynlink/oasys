@@ -42,6 +42,14 @@ pub struct Policy {
     pub balanced: BTreeMap<Ipv4Addr, Vec<Ipv4Addr>>,
 }
 
+impl Policy {
+    /// Machines that may reach a port it serves.
+    pub fn clients_of(&self, port: u16) -> Vec<Ipv4Addr> {
+        let others = self.clients.get(&port).into_iter().flatten();
+        self.peers.iter().chain(others).copied().collect()
+    }
+}
+
 /// Table that spreads connections, on the side of the client: nothing stands between machines.
 fn balancing(balanced: &BTreeMap<Ipv4Addr, Vec<Ipv4Addr>>) -> String {
     if balanced.is_empty() {

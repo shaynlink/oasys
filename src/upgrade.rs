@@ -9,6 +9,7 @@
 //!   installée et celle de `--rollback`.
 //! - Artefacts invités (noyau, initfs, images tools/cp-vm/node-vm) reconstruits seulement si
 //!   leurs sources ont changé (`~/.oasys/cri/guest/versions.json`).
+//! - Services du Mac (`~/.oasys/services`) compilés de la même façon, si leur script a changé.
 //! - Signature : ad hoc par défaut. Avec `--codesign-identity` (mémorisée dans
 //!   `~/.oasys/codesign-identity`), les binaires Rust sont signés par cette identité : macOS
 //!   reconnaît alors le même programme d'une version à l'autre (une signature ad hoc change à
@@ -275,6 +276,8 @@ pub struct GuestVersions {
     pub kernel: Option<String>,
     pub initfs: Option<String>,
     pub images: Option<String>,
+    #[serde(default)]
+    pub postgres: Option<String>,
 }
 
 fn object(source: &Path, commit: &str, path: &str) -> Result<String> {
@@ -301,6 +304,7 @@ fn guest_versions(source: &Path, commit: &str) -> Result<GuestVersions> {
         kernel: Some(format!("{kernel}+{containerization}")),
         initfs: Some(containerization),
         images: Some(images),
+        postgres: Some(object(source, commit, "services/postgres")?),
     })
 }
 
@@ -359,6 +363,14 @@ fn build_guest(paths: &OasysPaths, layout: &Layout, commit: &str) -> Result<()> 
     }
     current.kernel = wanted.kernel.clone();
     write_guest_versions(&layout.guest_versions, &current)?;
+    if current.postgres != wanted.postgres || !paths.root.join("services/postgres").is_dir() {
+        println!("PostgreSQL : compilation (quelques minutes)");
+        run(&mut Command::new(
+            layout.source.join("services/postgres/build.sh"),
+        ))?;
+        current.postgres.clone_from(&wanted.postgres);
+        write_guest_versions(&layout.guest_versions, &current)?;
+    }
     if initfs {
         println!("initfs : reconstruction");
         run(&mut Command::new(
@@ -560,6 +572,7 @@ mod tests {
             kernel: Some(kernel.into()),
             initfs: Some(initfs.into()),
             images: Some(images.into()),
+            postgres: None,
         }
     }
 

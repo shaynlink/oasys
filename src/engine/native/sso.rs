@@ -118,6 +118,7 @@ fn application(image: &str, command: &[&str], memory_mib: u64, readiness: Readin
         job: false,
         root: false,
         targets: false,
+        service: None,
     }
 }
 

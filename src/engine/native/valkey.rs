@@ -64,6 +64,7 @@ pub fn service(secrets: &PlatformSecrets) -> Result<AppSpec> {
         job: false,
         root: false,
         targets: false,
+        service: None,
         caches: Vec::new(),
         data: Some("/data".into()),
     })

@@ -14,6 +14,7 @@ mod observe;
 mod platform;
 mod ports;
 mod postgres;
+mod process;
 mod rollout;
 mod routes;
 mod runners;
@@ -45,6 +46,7 @@ use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
 use oasys_cri_state::CriStore;
 use platform::Shell;
+use process::{Place, Service};
 use rollout::machine_name;
 use spec::{EnvironmentSpec, compile, diff};
 use std::collections::btree_map::Entry;
@@ -371,6 +373,15 @@ impl<'a> NativeEngine<'a> {
             })?;
             stop_daemon(&self.layout.daemons, VMD);
             println!("{stopped} VM arrêtée(s)");
+        }
+        // After the machines, which write to them until they stop.
+        let runtime = tokio::runtime::Runtime::new().context("runtime Tokio")?;
+        for service in Service::ALL {
+            let place = Place::new(&self.layout, service);
+            if place.running().is_some() {
+                runtime.block_on(place.stop())?;
+                println!("{} arrêté", service.app());
+            }
         }
         println!("moteur natif arrêté ; oasys native up relance les environnements");
         Ok(())

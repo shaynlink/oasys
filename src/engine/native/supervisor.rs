@@ -6,6 +6,7 @@ use super::machine::{App, Host, ensure_vmd};
 use super::metrics::{self, report, target_list};
 use super::network::{Policy, hosts, ruleset};
 use super::ports::probe;
+use super::process::Place;
 use super::rollout::{Slot, application, machine_name};
 use super::runners::{End, Order, Pool, Record, declared};
 use super::spec::{EnvironmentSpec, Readiness};
@@ -90,16 +91,25 @@ struct Supervised {
     address: Ipv4Addr,
     /// Once it has to stop, how long it goes on first.
     stop: watch::Sender<Option<Duration>>,
-    ruleset: watch::Sender<String>,
+    access: watch::Sender<Access>,
     /// Key of the runner it takes a job for.
     runner: Option<String>,
     task: JoinHandle<End>,
 }
 
-/// A machine that should run.
+/// Who may reach an application, and what it may reach.
+#[derive(Clone, PartialEq, Eq)]
+enum Access {
+    /// Firewall of its machine.
+    Ruleset(String),
+    /// Machines let in to a service of the Mac.
+    Clients(Vec<Ipv4Addr>),
+}
+
+/// A machine that should run, or a service of the Mac.
 struct Wanted {
     app: App,
-    rules: String,
+    access: Access,
     runner: Option<String>,
 }
 
@@ -330,7 +340,11 @@ impl Supervisor {
             for app in environment.apps.keys() {
                 for slot in environment.scale(app).slots() {
                     let machine = machine_name(app, slot);
-                    let address = host.address(&app_key(namespace, &machine))?;
+                    let address = if environment.apps[app].service.is_some() {
+                        host.gateway()
+                    } else {
+                        host.address(&app_key(namespace, &machine))?
+                    };
                     addresses.insert((namespace.clone(), machine), address);
                 }
             }
@@ -375,7 +389,13 @@ impl Supervisor {
                 );
                 for slot in slots.keys().chain(&step.start) {
                     let machine = machine(*slot);
-                    let mut policy = policy(namespace, &machine, &environments, &addresses);
+                    let mut policy = policy(
+                        namespace,
+                        &machine,
+                        &environments,
+                        &addresses,
+                        host.gateway(),
+                    );
                     policy.balanced.clone_from(&balanced);
                     let app = App {
                         namespace: namespace.clone(),
@@ -385,7 +405,10 @@ impl Supervisor {
                         spec: spec.clone(),
                     };
                     let machine = Wanted {
-                        rules: ruleset(&policy, host.gateway()),
+                        access: match spec.service {
+                            Some(service) => Access::Clients(policy.clients_of(service.port())),
+                            None => Access::Ruleset(ruleset(&policy, host.gateway())),
+                        },
                         runner: None,
                         app,
                     };
@@ -398,7 +421,7 @@ impl Supervisor {
             let rules = ruleset(&job_policy(job.address), host.gateway());
             let machine = Wanted {
                 app: job,
-                rules,
+                access: Access::Ruleset(rules),
                 runner: Some(runner),
             };
             wanted.insert(machine.app.key(), machine);
@@ -411,10 +434,10 @@ impl Supervisor {
         for (key, app) in &self.apps {
             match wanted.get(key) {
                 Some(next) if !stops.contains(key) => {
-                    app.ruleset.send_if_modified(|current| {
-                        let changed = *current != next.rules;
+                    app.access.send_if_modified(|current| {
+                        let changed = *current != next.access;
                         if changed {
-                            current.clone_from(&next.rules);
+                            current.clone_from(&next.access);
                         }
                         changed
                     });
@@ -433,9 +456,13 @@ impl Supervisor {
             if self.apps.contains_key(&key) {
                 continue;
             }
-            let Wanted { app, rules, runner } = machine;
+            let Wanted {
+                app,
+                access,
+                runner,
+            } = machine;
             let (stop, stopped) = watch::channel(None);
-            let (ruleset, rules) = watch::channel(rules);
+            let (access, accesses) = watch::channel(access);
             self.apps.insert(
                 key,
                 Supervised {
@@ -444,14 +471,14 @@ impl Supervisor {
                     fingerprint: app.fingerprint.clone(),
                     address: app.address,
                     stop,
-                    ruleset,
+                    access,
                     runner,
                     task: tokio::spawn(supervise(
                         host.clone(),
                         app,
                         self.board.clone(),
                         stopped,
-                        rules,
+                        accesses,
                     )),
                 },
             );
@@ -608,11 +635,12 @@ fn policy(
     machine: &str,
     environments: &BTreeMap<String, EnvironmentSpec>,
     addresses: &Addresses,
+    gateway: Ipv4Addr,
 ) -> Policy {
     let of = |namespace: &str| {
         addresses
             .iter()
-            .filter(|((owner, _), _)| owner == namespace)
+            .filter(|((owner, _), address)| owner == namespace && **address != gateway)
             .map(|(_, address)| *address)
             .collect::<Vec<_>>()
     };
@@ -631,6 +659,11 @@ fn policy(
         clients: BTreeMap::new(),
         balanced: BTreeMap::new(),
     };
+    // The Mac is not a peer: only the ports of its services are open.
+    let services = environment.apps.values().filter_map(|app| app.service);
+    policy
+        .services
+        .extend(services.map(|service| SocketAddrV4::new(gateway, service.port())));
     if namespace == PLATFORM_NAMESPACE {
         for (client, environment) in environments {
             if let Some(port) = environment.services.get(machine) {
@@ -653,10 +686,13 @@ fn policy(
     policy
 }
 
-/// Machines of applications removed while no supervisor was running.
-async fn remove_orphans<T>(host: &Host, wanted: &BTreeMap<String, T>) -> Result<()> {
+/// Machines of applications removed, or moved to the Mac, while no supervisor was running.
+async fn remove_orphans(host: &Host, wanted: &BTreeMap<String, Wanted>) -> Result<()> {
     for key in host.machines().await? {
-        if wanted.contains_key(&key) {
+        if wanted
+            .get(&key)
+            .is_some_and(|wanted| wanted.app.spec.service.is_none())
+        {
             continue;
         }
         host.stop_surely(&key).await;
@@ -700,7 +736,7 @@ async fn supervise(
     app: App,
     board: Board,
     mut stop: watch::Receiver<Option<Duration>>,
-    ruleset: watch::Receiver<String>,
+    access: watch::Receiver<Access>,
 ) -> End {
     let mut backoff = MIN_BACKOFF;
     let mut attempts = 0;
@@ -709,7 +745,7 @@ async fn supervise(
         let end = tokio::select! {
             biased;
             () = requested(&mut stop) => break End::Done,
-            end = run(&host, &app, &board, ruleset.clone()) => end,
+            end = run(&host, &app, &board, access.clone()) => end,
         };
         if started.elapsed() > STABLE {
             backoff = MIN_BACKOFF;
@@ -725,7 +761,7 @@ async fn supervise(
         }
         board.set(&app, Phase::Failing, reason);
         // Nothing of a failed machine is worth taking back: the next attempt starts a new one.
-        host.stop_surely(&app.key()).await;
+        stop_surely(&host, &app).await;
         tokio::select! {
             biased;
             () = requested(&mut stop) => break End::Done,
@@ -738,8 +774,67 @@ async fn supervise(
         board.set(&app, Phase::Stopping, "");
         tokio::time::sleep(drain).await;
     }
-    host.stop_surely(&app.key()).await;
+    stop_surely(&host, &app).await;
     result
+}
+
+async fn stop_surely(host: &Host, app: &App) {
+    let Some(service) = app.spec.service else {
+        return host.stop_surely(&app.key()).await;
+    };
+    while let Err(error) = Place::new(host.layout(), service).stop().await {
+        eprintln!("{} : arrêt impossible, nouvel essai : {error:#}", app.key());
+        tokio::time::sleep(RETRY).await;
+    }
+}
+
+/// Runs a service of the Mac once, until it ends by itself, and returns its exit code.
+async fn run_on_mac(
+    host: &Host,
+    app: &App,
+    place: &Place,
+    board: &Board,
+    access: watch::Receiver<Access>,
+) -> Result<i32> {
+    board.set(app, Phase::Starting, "processus en démarrage");
+    let log = host.layout().app_log(&app.namespace, &app.name);
+    let mut process = place.start(&app.spec, &log).await?;
+    let allowed =
+        |client| matches!(&*access.borrow(), Access::Clients(clients) if clients.contains(&client));
+    let watch = async {
+        let mut probes = tokio::time::interval(Duration::from_secs(COMMAND_PERIOD));
+        probes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut missed = 0;
+        loop {
+            probes.tick().await;
+            match place.probe().await {
+                Ok(()) => {
+                    missed = 0;
+                    board.set(app, Phase::Ready, "");
+                }
+                Err(error) => {
+                    missed += 1;
+                    if missed >= MISSED_CHECKS || !board.is_ready(app) {
+                        board.set(app, Phase::Running, format!("{error:#}"));
+                        probes.reset_after(TICK);
+                    }
+                }
+            }
+        }
+    };
+    tokio::select! {
+        code = process.wait() => code,
+        never = place.serve(host.gateway(), allowed) => match never {},
+        () = watch => bail!("surveillance interrompue"),
+    }
+}
+
+/// A machine never starts without its firewall.
+fn rules_of(access: &Access) -> Result<String> {
+    match access {
+        Access::Ruleset(rules) => Ok(rules.clone()),
+        Access::Clients(_) => bail!("aucune règle de pare-feu pour cette VM"),
+    }
 }
 
 /// Runs the application once, until it ends by itself, and returns its exit code.
@@ -747,9 +842,13 @@ async fn run(
     host: &Host,
     app: &App,
     board: &Board,
-    mut ruleset: watch::Receiver<String>,
+    mut access: watch::Receiver<Access>,
 ) -> Result<i32> {
-    let rules = ruleset.borrow_and_update().clone();
+    if let Some(service) = app.spec.service {
+        let place = Place::new(host.layout(), service);
+        return run_on_mac(host, app, &place, board, access).await;
+    }
+    let rules = rules_of(&access.borrow_and_update())?;
     if host.is_running(app).await? {
         // The rules of a job never change, and setting them again would erase those of Docker.
         if !app.spec.job {
@@ -778,8 +877,8 @@ async fn run(
     loop {
         tokio::select! {
             code = &mut end => return code,
-            Ok(()) = ruleset.changed(), if !app.spec.job => {
-                let rules = ruleset.borrow_and_update().clone();
+            Ok(()) = access.changed(), if !app.spec.job => {
+                let rules = rules_of(&access.borrow_and_update())?;
                 host.apply_ruleset(app, &rules).await?;
             }
             _ = probes.tick(), if readiness.is_some() => {
@@ -811,6 +910,7 @@ async fn run(
 mod tests {
     use super::*;
     use crate::config::{EgressPolicy, Manifest};
+    use crate::engine::native::process::Service;
     use crate::engine::native::spec::compile;
 
     fn app(image: &str) -> App {
@@ -878,7 +978,7 @@ mod tests {
             (("two".to_string(), "api".to_string()), ip(3)),
             ((PLATFORM_NAMESPACE.to_string(), "db".to_string()), ip(4)),
         ]);
-        let policy = |namespace, app| policy(namespace, app, &environments, &addresses);
+        let policy = |namespace, app| policy(namespace, app, &environments, &addresses, ip(1));
         assert_eq!(
             policy(PLATFORM_NAMESPACE, "db").clients,
             BTreeMap::from([(5432, vec![ip(2)])])
@@ -898,6 +998,63 @@ mod tests {
         };
         assert_eq!(names("one"), ["api", "db"]);
         assert_eq!(names("two"), ["api"]);
+    }
+
+    #[test]
+    fn a_service_of_the_mac_opens_its_port_and_nothing_else() {
+        let environment = |services: &[(&str, u16)], apps: &[(&str, bool)]| EnvironmentSpec {
+            project: "demo".into(),
+            environment: "dev".into(),
+            egress: EgressPolicy::Deny,
+            services: services
+                .iter()
+                .map(|(name, port)| (name.to_string(), *port))
+                .collect(),
+            routes: BTreeMap::new(),
+            apps: apps
+                .iter()
+                .map(|(name, on_mac)| {
+                    let mut spec = app("x").spec;
+                    spec.service = on_mac.then_some(Service::Postgres);
+                    (name.to_string(), spec)
+                })
+                .collect(),
+            runners: BTreeMap::new(),
+            metrics: BTreeMap::new(),
+            scales: BTreeMap::new(),
+        };
+        let environments = BTreeMap::from([
+            (
+                "one".to_string(),
+                environment(&[("db", 5432)], &[("api", false)]),
+            ),
+            ("two".to_string(), environment(&[], &[("api", false)])),
+            (
+                PLATFORM_NAMESPACE.to_string(),
+                environment(&[], &[("db", true), ("id", false)]),
+            ),
+        ]);
+        let ip = |last| Ipv4Addr::new(10, 245, 0, last);
+        let platform = |app: &str| (PLATFORM_NAMESPACE.to_string(), app.to_string());
+        let addresses = BTreeMap::from([
+            (("one".to_string(), "api".to_string()), ip(2)),
+            (("two".to_string(), "api".to_string()), ip(3)),
+            (platform("db"), ip(1)),
+            (platform("id"), ip(4)),
+        ]);
+        let policy = |namespace, app| policy(namespace, app, &environments, &addresses, ip(1));
+        // Its environment, then those that declare it.
+        let server = policy(PLATFORM_NAMESPACE, "db");
+        assert_eq!(server.clients_of(5432), [ip(4), ip(2)]);
+        // A machine next to it gets this port of the Mac, not the whole Mac.
+        let neighbour = policy(PLATFORM_NAMESPACE, "id");
+        assert_eq!(neighbour.services, [SocketAddrV4::new(ip(1), 5432)]);
+        assert_eq!(neighbour.peers, [ip(4)]);
+        assert_eq!(
+            policy("one", "api").services,
+            [SocketAddrV4::new(ip(1), 5432)]
+        );
+        assert!(policy("two", "api").services.is_empty());
     }
 
     #[test]
@@ -928,7 +1085,7 @@ mod tests {
                 ip(4),
             ),
         ]);
-        let policy = |namespace, app| policy(namespace, app, &environments, &addresses);
+        let policy = |namespace, app| policy(namespace, app, &environments, &addresses, ip(1));
         assert_eq!(
             policy("demo-dev", "api").clients,
             BTreeMap::from([(9100, vec![ip(4)])])

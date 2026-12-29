@@ -89,6 +89,7 @@ pub fn service() -> AppSpec {
         job: false,
         root: true,
         targets: true,
+        service: None,
     }
 }
 
@@ -185,7 +186,7 @@ fn consumption(machines: &[Machine]) -> Value {
             machine.footprint().map(|bytes| bytes as f64)
         }),
         series("oasys_vm_configured_memory_bytes", false, &|machine| {
-            Some(machine.configured_memory as f64)
+            (machine.configured_memory > 0).then_some(machine.configured_memory as f64)
         }),
     ];
     json!({"resourceMetrics": [{
@@ -201,7 +202,7 @@ fn consumption(machines: &[Machine]) -> Value {
 
 async fn send(layout: &Layout) -> Result<()> {
     let vmd = VmdClient::connect(layout.vmd_socket()).await?;
-    let body = consumption(&machines(&vmd).await?).to_string();
+    let body = consumption(&machines(layout, &vmd).await?).to_string();
     let request = format!(
         "POST /api/v1/otlp/v1/metrics HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",

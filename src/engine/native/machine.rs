@@ -67,10 +67,10 @@ const GUEST_NFT: &str = "/run/oasys/tools/nft";
 const DISK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Owner of the shared address of an application: no machine has this slot.
 const SHARED_SLOT: u32 = 0;
-const STOP_GRACE: Duration = Duration::from_secs(10);
-const RETRY: Duration = Duration::from_secs(1);
+pub const STOP_GRACE: Duration = Duration::from_secs(10);
+pub const RETRY: Duration = Duration::from_secs(1);
 /// A longer log is set aside, and replaces the previous one set aside.
-const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 
 const fn subnet(second: u8) -> Ipv4Net {
     Ipv4Net::new_assert(Ipv4Addr::new(10, second, 0, 0), 16)
@@ -209,6 +209,10 @@ impl Host {
             preparing: Mutex::new(()),
             tools: OnceCell::new(),
         })
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
     }
 
     pub fn subnet(&self) -> Ipv4Net {

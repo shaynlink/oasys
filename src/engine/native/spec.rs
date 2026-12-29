@@ -1,6 +1,7 @@
 //! What an environment must run, compiled from its manifest: the only thing the supervisor reads.
 
 use super::metrics::MetricsSpec;
+use super::process::Service;
 use super::rollout::ScaleSpec;
 use super::runners::{self, RunnerSpec};
 use super::{postgres, valkey};
@@ -100,6 +101,9 @@ pub struct AppSpec {
     /// Gets the list of the applications to scrape. Only for the shared Prometheus.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub targets: bool,
+    /// Runs on the Mac, without a machine: neither `image` nor its size mean anything then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<Service>,
 }
 
 /// Directory of the machine holding the files of its specification.
@@ -348,6 +352,7 @@ fn compile_app(
         job: false,
         root: false,
         targets: false,
+        service: None,
     })
 }
 

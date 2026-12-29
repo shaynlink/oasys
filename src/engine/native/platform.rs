@@ -1,6 +1,7 @@
 //! The reserved environment of the services shared by every project, and how to talk to them.
 
 use super::exec::exec;
+use super::process::Place;
 use super::spec::{AppSpec, EnvironmentSpec};
 use super::store::{Layout, Phase, app_key};
 use super::{NativeEngine, Until, postgres, sso, valkey};
@@ -53,6 +54,13 @@ impl NativeEngine<'_> {
                 scales: BTreeMap::new(),
             });
         let services = services()?;
+        let on_mac = |spec: Option<&AppSpec>| spec.is_some_and(|spec| spec.service.is_some());
+        if let Some(server) = services.get(postgres::APP)
+            && on_mac(Some(server))
+            && !on_mac(platform.apps.get(postgres::APP))
+        {
+            self.leave_machine(&platform, server)?;
+        }
         let names = services.keys().cloned().collect();
         platform.apps.extend(services);
         platform.routes = sso::routes(&platform.apps);
@@ -60,9 +68,11 @@ impl NativeEngine<'_> {
     }
 }
 
-/// Runs the clients of a service inside its machine.
+/// Runs the clients of a service: inside its machine, or on the Mac when it runs there.
 pub struct Shell<'a> {
     layout: &'a Layout,
+    /// A server that no environment declares yet.
+    draft: Option<Place>,
     pub(super) runtime: Runtime,
 }
 
@@ -70,8 +80,29 @@ impl<'a> Shell<'a> {
     pub fn new(layout: &'a Layout) -> Result<Self> {
         Ok(Self {
             layout,
+            draft: None,
             runtime: Runtime::new().context("runtime Tokio")?,
         })
+    }
+
+    /// Talks to this server, whatever the environment says.
+    pub fn to(layout: &'a Layout, place: Place) -> Result<Self> {
+        Ok(Self {
+            draft: Some(place),
+            ..Self::new(layout)?
+        })
+    }
+
+    /// Where the service runs on the Mac, `None` when it has a machine.
+    pub fn place(&self, backend: Backend) -> Result<Option<Place>> {
+        if self.draft.is_some() {
+            return Ok(self.draft.clone());
+        }
+        let service = self
+            .layout
+            .environment(PLATFORM_NAMESPACE)?
+            .and_then(|platform| platform.apps.get(app(backend))?.service);
+        Ok(service.map(|service| Place::new(self.layout, service)))
     }
 
     pub fn is_ready(&self, backend: Backend) -> Result<bool> {
@@ -102,13 +133,19 @@ impl<'a> Shell<'a> {
         stdin: impl AsyncRead + Unpin,
         stdout: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(i32, String)> {
+        if let Some(place) = self.place(backend)? {
+            return place.exec(args, stdin, stdout).await;
+        }
         let vmd = VmdClient::connect(self.layout.vmd_socket()).await?;
         let machine = app_key(PLATFORM_NAMESPACE, app(backend));
-        let path = match backend {
-            Backend::Postgres => postgres::PATH,
-            Backend::Valkey => valkey::PATH,
+        let environment = match backend {
+            Backend::Postgres => vec![
+                postgres::MACHINE_PATH.into(),
+                postgres::MACHINE_TMPDIR.into(),
+            ],
+            Backend::Valkey => vec![valkey::PATH.into()],
         };
-        exec(&vmd, &machine, args, &[path.into()], stdin, stdout).await
+        exec(&vmd, &machine, args, &environment, stdin, stdout).await
     }
 }
 
