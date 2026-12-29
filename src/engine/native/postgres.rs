@@ -127,22 +127,9 @@ fn server(certificate: String, key: String, password: String) -> AppSpec {
         (PASSWORD.to_string(), password),
     ]);
     AppSpec {
-        image: String::new(),
-        command: Vec::new(),
-        env: BTreeMap::new(),
         secrets: BTreeMap::from([("server".to_string(), secret)]),
         env_from: vec!["server".into()],
-        cpus: 0,
-        memory_mib: 0,
-        readiness: None,
-        workspace: false,
-        files: BTreeMap::new(),
-        job: false,
-        root: false,
-        targets: false,
-        service: Some(Service::Postgres),
-        caches: Vec::new(),
-        data: None,
+        ..AppSpec::on_mac(Service::Postgres)
     }
 }
 

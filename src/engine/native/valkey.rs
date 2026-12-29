@@ -45,22 +45,9 @@ pub fn service(secrets: &PlatformSecrets) -> Result<AppSpec> {
         (ADMIN_PASSWORD.to_string(), secrets.valkey_admin.clone()),
     ]);
     Ok(AppSpec {
-        image: String::new(),
-        command: Vec::new(),
-        env: BTreeMap::new(),
         secrets: BTreeMap::from([("accounts".to_string(), accounts)]),
         env_from: vec!["accounts".into()],
-        cpus: 0,
-        memory_mib: 0,
-        readiness: None,
-        workspace: false,
-        files: BTreeMap::new(),
-        job: false,
-        root: false,
-        targets: false,
-        service: Some(Service::Valkey),
-        caches: Vec::new(),
-        data: None,
+        ..AppSpec::on_mac(Service::Valkey)
     })
 }
 

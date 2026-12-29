@@ -200,12 +200,16 @@ is retried after 1 to 30 seconds.
   GitHub confirms that it has no job. After a crash, GitHub refuses a new listener for a few
   minutes, and the engine tries again until then.
 - **Metrics.** The supervisor rewrites the list of applications to scrape in a file that the
-  shared Prometheus mounts and reads again by itself, so another project restarts nothing
-  ([`metrics.rs`](src/engine/native/metrics.rs)). The firewalls let it reach the declared ports,
-  and nothing else. The supervisor also sends it the consumption of the machines every 15
-  seconds, through oasys-vmd: the Mac opens no port for it.
-- **Missing.** Other shared services, dashboards and profiles are refused by name, never
-  ignored.
+  shared Prometheus reads again by itself, so another project restarts nothing
+  ([`metrics.rs`](src/engine/native/metrics.rs)). The sandbox of Prometheus cannot reach the
+  machines: it asks the supervisor, which reads the declared ports and paths, and nothing else,
+  through oasys-vmd ([`scrape.rs`](src/engine/native/scrape.rs)). The supervisor also sends it the
+  consumption of the machines every 15 seconds. Perses draws the figures, and its sandbox reaches
+  Prometheus alone ([`perses.rs`](src/engine/native/perses.rs)). Neither asks who is there: they
+  only listen on the loopback, and web pages of other origins cannot read them. Prometheus is
+  compiled with [one addition](services/prometheus/oasys.go), which lets it close its data when
+  Oasys has gone; Perses is the program its project publishes.
+- **Missing.** Other shared services and profiles are refused by name, never ignored.
 
 ## 3. Network and environment isolation
 

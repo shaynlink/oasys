@@ -1195,7 +1195,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 lines,
                 follow,
             })?,
-            NativeCommand::Metrics { port } => NativeEngine::new(&paths).metrics(port)?,
+            NativeCommand::Metrics => NativeEngine::new(&paths).metrics()?,
             NativeCommand::Down => NativeEngine::new(&paths).down()?,
             NativeCommand::Remove { namespace } => NativeEngine::new(&paths).remove(&namespace)?,
             NativeCommand::Postgres { action } => {

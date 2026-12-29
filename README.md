@@ -420,8 +420,10 @@ cargo install --path crates/oasys-csi --root ~/.oasys
 guest/kernel/build.sh
 guest/initfs/build.sh
 guest/build-images.sh
+services/perses/build.sh
 services/pocket-id/build.sh   # needs `brew install go pnpm`
 services/postgres/build.sh
+services/prometheus/build.sh  # needs `brew install go`
 services/valkey/build.sh
 export PATH="$HOME/.oasys/bin:$PATH"
 oasys cri up
@@ -445,7 +447,7 @@ the VM-less Darwin runtime with trusted code: it shares the host network.
 ### Native engine, without Kubernetes
 
 Each application of the manifest runs in a micro-VM managed by Oasys itself; the shared
-PostgreSQL, Valkey and Pocket ID run directly on the Mac. This is the default. It covers
+PostgreSQL, Valkey, Pocket ID, Prometheus and Perses run directly on the Mac. This is the default. It covers
 applications, routes, tunnels, metrics, Linux runners, PostgreSQL and Valkey for now: a
 manifest that enables another shared service is refused with the list of what is missing.
 
@@ -591,16 +593,21 @@ app "api" {
 }
 ```
 
-The first one starts a Prometheus shared by all projects, in a VM of up to 512 MiB, which keeps
-15 days of figures, or 4 GB. It also receives the CPU time, memory and energy of every VM, jobs of
-runners included, under `oasys_vm_*` names. It is only open to the Mac:
+The first one starts a Prometheus and a Perses shared by all projects, directly on the Mac.
+Prometheus keeps 15 days of figures, or 4 GB. It also receives the CPU time, memory and energy of
+every VM, jobs of runners included, and of the services of the Mac, under `oasys_vm_*` names. Both
+are only open to the Mac:
 
 ```bash
-oasys native metrics             # which applications answer, and links to the graphs
+oasys native metrics             # which applications answer, and the address of the dashboard
 ```
 
-Series have a `namespace` and an `app` label. There is no Grafana on this engine, and
-`profiles = true` is refused.
+Series have a `namespace` and an `app` label. The dashboard of the project `oasys` in Perses is
+written again at every start: create yours in another project, they are kept. Its pages stay blank
+in a browser that believes the Mac is offline. `profiles = true` is refused.
+
+A Prometheus that ran in a VM is replaced by an empty one; the disk of the old one stays in
+`~/.oasys/native`.
 
 `oasys dev` shows what the applications write, on both engines. After a failed build it
 waits for a change, or 30 seconds, before trying again.

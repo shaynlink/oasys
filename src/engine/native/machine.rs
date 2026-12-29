@@ -1,9 +1,8 @@
 //! One application is one micro-VM: its image, its disks and its only process.
 
-use super::metrics::TARGETS;
 use super::rollout::{application, machine_name};
 use super::spec::{AppSpec, FILES};
-use super::store::{Layout, TARGETS_FILE, VMD, app_key, create_dir, remove};
+use super::store::{Layout, VMD, app_key, create_dir, remove};
 use crate::cri_infra::{
     VmdBuilder, daemon_pid, find_binary, pull_or_cached, socket_ready, start_daemon,
 };
@@ -508,10 +507,6 @@ impl Host {
         }
         if !app.spec.files.is_empty() {
             mounts.push(mount(GUEST_FILES.into(), FILES, true));
-        }
-        if app.spec.targets {
-            let source = format!("{GUEST_NETWORK}/{TARGETS_FILE}");
-            mounts.push(mount(source, TARGETS, true));
         }
         for cache in &app.spec.caches {
             let source = format!("{GUEST_CACHE}/{}", cache.name);

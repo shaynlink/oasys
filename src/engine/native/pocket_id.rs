@@ -53,9 +53,6 @@ pub fn service(paths: &OasysPaths, secrets: &PlatformSecrets) -> Result<AppSpec>
         ),
     ];
     Ok(AppSpec {
-        image: String::new(),
-        command: Vec::new(),
-        env: BTreeMap::new(),
         secrets: BTreeMap::from([(
             "pocket-id".to_string(),
             variables
@@ -63,21 +60,12 @@ pub fn service(paths: &OasysPaths, secrets: &PlatformSecrets) -> Result<AppSpec>
                 .into(),
         )]),
         env_from: vec!["pocket-id".into()],
-        cpus: 0,
-        memory_mib: 0,
-        readiness: None,
-        workspace: false,
         files: FILES
             .map(String::from)
             .into_iter()
             .zip([certificate, key, authority])
             .collect(),
-        job: false,
-        root: false,
-        targets: false,
-        service: Some(Service::PocketId),
-        caches: Vec::new(),
-        data: None,
+        ..AppSpec::on_mac(Service::PocketId)
     })
 }
 

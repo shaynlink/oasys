@@ -3,7 +3,6 @@
 use super::runners::Record;
 use super::spec::EnvironmentSpec;
 use crate::cri_infra::CriLayout;
-use crate::platform::PLATFORM_NAMESPACE;
 use crate::state::OasysPaths;
 use anyhow::{Context, Result};
 use ipnet::Ipv4Net;
@@ -17,7 +16,6 @@ use std::time::{Duration, UNIX_EPOCH};
 
 pub const SUPERVISOR: &str = "oasys-native";
 pub const VMD: &str = "oasys-vmd";
-pub const TARGETS_FILE: &str = "targets.json";
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Sockets, PIDs and logs of the daemons follow the layout of `oasys cri`, in a directory of their
@@ -218,24 +216,15 @@ impl Layout {
         remove(fs::remove_file(self.runner_file(namespace, runner)))
     }
 
-    pub fn write_hosts(&self, namespace: &str, hosts: &str) -> Result<()> {
-        self.write_shared(namespace, "hosts", hosts)
-    }
-
-    /// Applications that the shared Prometheus scrapes.
-    pub fn write_targets(&self, targets: &str) -> Result<()> {
-        self.write_shared(PLATFORM_NAMESPACE, TARGETS_FILE, targets)
-    }
-
     /// Rewritten in place: the machines mount this very file.
-    fn write_shared(&self, namespace: &str, name: &str, contents: &str) -> Result<()> {
+    pub fn write_hosts(&self, namespace: &str, hosts: &str) -> Result<()> {
         let directory = self.network(namespace);
-        let path = directory.join(name);
-        if fs::read_to_string(&path).is_ok_and(|current| current == contents) {
+        let path = directory.join("hosts");
+        if fs::read_to_string(&path).is_ok_and(|current| current == hosts) {
             return Ok(());
         }
         create_dir(&directory)?;
-        fs::write(&path, contents).with_context(|| format!("écriture de {}", path.display()))
+        fs::write(&path, hosts).with_context(|| format!("écriture de {}", path.display()))
     }
 
     /// The machines of a job mount this file even when their environment is gone.

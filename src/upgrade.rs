@@ -34,7 +34,7 @@ const LILIA_REPOSITORY: &str = "https://github.com/shaynlink/lilia.git";
 /// Binaires Rust d'une version (oasys-vmd vient de Swift).
 const CARGO_BINARIES: [&str; 4] = ["oasys", "oasys-cri", "oasys-csi", "oasys-guest-agent"];
 /// Services du Mac, compilés par `services/<nom>/build.sh`.
-const SERVICES: [&str; 3] = ["pocket-id", "postgres", "valkey"];
+const SERVICES: [&str; 5] = ["perses", "pocket-id", "postgres", "prometheus", "valkey"];
 /// Versions conservées en plus de la courante et de la précédente.
 const KEPT_RELEASES: usize = 3;
 

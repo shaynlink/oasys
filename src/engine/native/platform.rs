@@ -72,8 +72,8 @@ impl NativeEngine<'_> {
             let moved = match service {
                 Service::Postgres => self.move_postgres(&platform, server)?,
                 Service::Valkey => self.move_valkey(&platform, server)?,
-                // Its data is in PostgreSQL.
-                Service::PocketId => false,
+                // Neither its data, in PostgreSQL, nor old figures have to move.
+                Service::Perses | Service::PocketId | Service::Prometheus => false,
             };
             if moved {
                 // At once: a problem with the next service does not bring this one back.

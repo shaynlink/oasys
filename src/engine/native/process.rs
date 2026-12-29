@@ -8,7 +8,7 @@ use super::exec::BUFFER;
 use super::machine::{MAX_LOG_BYTES, RETRY, STOP_GRACE};
 use super::spec::AppSpec;
 use super::store::{Layout, create_dir, remove};
-use super::{pocket_id, postgres, valkey};
+use super::{metrics, perses, pocket_id, postgres, valkey};
 use crate::platform_shared::{POSTGRES_PORT, VALKEY_PORT};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -49,8 +49,10 @@ const KEEPALIVE: [(libc::c_int, libc::c_int); 3] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Service {
+    Perses,
     PocketId,
     Postgres,
+    Prometheus,
     Valkey,
 }
 
@@ -64,21 +66,31 @@ pub struct Launch {
 
 impl Service {
     /// Those that use another one first: they stop in this order.
-    pub const ALL: [Self; 3] = [Self::PocketId, Self::Postgres, Self::Valkey];
+    pub const ALL: [Self; 5] = [
+        Self::Perses,
+        Self::PocketId,
+        Self::Postgres,
+        Self::Prometheus,
+        Self::Valkey,
+    ];
 
     /// Name of its application in the platform environment.
     pub fn app(self) -> &'static str {
         match self {
+            Self::Perses => perses::APP,
             Self::PocketId => pocket_id::APP,
             Self::Postgres => postgres::APP,
+            Self::Prometheus => metrics::APP,
             Self::Valkey => valkey::APP,
         }
     }
 
     fn name(self) -> &'static str {
         match self {
+            Self::Perses => "perses",
             Self::PocketId => "pocket-id",
             Self::Postgres => "postgres",
+            Self::Prometheus => "prometheus",
             Self::Valkey => "valkey",
         }
     }
@@ -86,25 +98,28 @@ impl Service {
     /// Port on the machines' network, for those the machines use.
     pub fn port(self) -> Option<u16> {
         match self {
-            Self::PocketId => None,
+            Self::Perses | Self::PocketId | Self::Prometheus => None,
             Self::Postgres => Some(POSTGRES_PORT),
             Self::Valkey => Some(VALKEY_PORT),
         }
     }
 
-    /// The service this one keeps its data in.
+    /// The service this one gets its data from.
     fn upstream(self) -> Option<Self> {
         match self {
+            Self::Perses => Some(Self::Prometheus),
             Self::PocketId => Some(Self::Postgres),
-            Self::Postgres | Self::Valkey => None,
+            Self::Postgres | Self::Prometheus | Self::Valkey => None,
         }
     }
 
     /// Writes what the service needs, its first data included.
     fn prepare(self, place: &Place, spec: &AppSpec, port: u16) -> Result<Launch> {
         match self {
+            Self::Perses => perses::prepare(place, port),
             Self::PocketId => pocket_id::prepare(place, spec, port),
             Self::Postgres => postgres::prepare(place, spec, port),
+            Self::Prometheus => metrics::prepare(place, port),
             Self::Valkey => valkey::prepare(place, spec, port),
         }
     }
@@ -112,8 +127,10 @@ impl Service {
     /// A command that succeeds once the service can be used.
     fn probe(self) -> &'static [&'static str] {
         match self {
+            Self::Perses => perses::PROBE,
             Self::PocketId => pocket_id::PROBE,
             Self::Postgres => postgres::PROBE,
+            Self::Prometheus => metrics::PROBE,
             Self::Valkey => valkey::PROBE,
         }
     }
@@ -121,6 +138,10 @@ impl Service {
     /// What its clients find in their environment.
     fn client_environment(self, place: &Place, port: u16) -> Vec<(&'static str, OsString)> {
         match self {
+            Self::Perses | Self::Prometheus => vec![
+                ("PATH", "/usr/bin:/bin".into()),
+                ("OASYS_PORT", port.to_string().into()),
+            ],
             Self::PocketId => pocket_id::client_environment(place, port),
             Self::Postgres => postgres::client_environment(place, port),
             Self::Valkey => valkey::client_environment(place, port),
@@ -130,7 +151,7 @@ impl Service {
     fn stop_signal(self) -> libc::c_int {
         match self {
             Self::Postgres => libc::SIGINT,
-            Self::PocketId | Self::Valkey => libc::SIGTERM,
+            Self::Perses | Self::PocketId | Self::Prometheus | Self::Valkey => libc::SIGTERM,
         }
     }
 }
@@ -158,6 +179,14 @@ pub fn write_private(path: &Path, contents: &str) -> Result<()> {
         .with_context(|| format!("écriture de {}", path.display()))?;
     file.write_all(contents.as_bytes())?;
     Ok(())
+}
+
+fn read_port(path: &Path) -> Result<u16> {
+    fs::read_to_string(path)
+        .with_context(|| format!("lecture de {}", path.display()))?
+        .trim()
+        .parse()
+        .with_context(|| format!("port illisible dans {}", path.display()))
 }
 
 impl Place {
@@ -197,14 +226,14 @@ impl Place {
         self.run.join("port")
     }
 
+    /// Port where the supervisor hands the metrics of the applications to Prometheus.
+    pub fn sources_file(&self) -> PathBuf {
+        self.run.join("sources-port")
+    }
+
     /// Port on the loopback, the same as long as nothing else takes it.
     pub fn port(&self) -> Result<u16> {
-        let path = self.port_file();
-        fs::read_to_string(&path)
-            .with_context(|| format!("lecture de {}", path.display()))?
-            .trim()
-            .parse()
-            .with_context(|| format!("port illisible dans {}", path.display()))
+        read_port(&self.port_file())
     }
 
     fn beside(&self, service: Service) -> Self {
@@ -217,8 +246,11 @@ impl Place {
         }
     }
 
-    /// Port of the service this one uses, if any.
+    /// The port this one may connect to, if any.
     pub fn upstream_port(&self) -> Result<Option<u16>> {
+        if self.service == Service::Prometheus {
+            return read_port(&self.sources_file()).map(Some);
+        }
         self.service
             .upstream()
             .map(|service| self.beside(service).port())
@@ -636,7 +668,7 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 /// A service that was started. It goes on when this is dropped.
 pub struct Process {
     child: Child,
-    /// Port of the service it uses, given once at the start.
+    /// The port it may connect to, given once at the start.
     pub upstream: Option<u16>,
 }
 

@@ -98,9 +98,6 @@ pub struct AppSpec {
     /// Only for a shared service.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub root: bool,
-    /// Gets the list of the applications to scrape. Only for the shared Prometheus.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub targets: bool,
     /// Runs on the Mac, without a machine: neither `image` nor its size mean anything then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<Service>,
@@ -120,6 +117,27 @@ pub enum Readiness {
 }
 
 impl AppSpec {
+    /// A service of the Mac, without its secrets and files.
+    pub fn on_mac(service: Service) -> Self {
+        Self {
+            image: String::new(),
+            command: Vec::new(),
+            env: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            env_from: Vec::new(),
+            cpus: 0,
+            memory_mib: 0,
+            readiness: None,
+            workspace: false,
+            caches: Vec::new(),
+            data: None,
+            files: BTreeMap::new(),
+            job: false,
+            root: false,
+            service: Some(service),
+        }
+    }
+
     /// Changes whenever the application has to restart to follow its specification.
     pub fn fingerprint(&self) -> String {
         let json = serde_json::to_vec(self).expect("a specification always serializes to JSON");
@@ -358,7 +376,6 @@ fn compile_app(
         files: BTreeMap::new(),
         job: false,
         root: false,
-        targets: false,
         service: None,
     })
 }

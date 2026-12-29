@@ -11,6 +11,7 @@ mod machine;
 mod metrics;
 mod network;
 mod observe;
+mod perses;
 mod platform;
 mod pocket_id;
 mod portal;
@@ -20,6 +21,7 @@ mod process;
 mod rollout;
 mod routes;
 mod runners;
+mod scrape;
 mod spec;
 mod sso;
 mod store;
@@ -528,7 +530,7 @@ impl Engine for NativeEngine<'_> {
             services.extend([postgres::APP, pocket_id::APP]);
         }
         if !wanted.metrics.is_empty() {
-            services.insert(metrics::APP);
+            services.extend([metrics::APP, perses::APP]);
         }
         let platform = self.layout.environment(PLATFORM_NAMESPACE)?;
         let platform = platform.as_ref();
@@ -608,6 +610,15 @@ impl Engine for NativeEngine<'_> {
                     services.insert(metrics::APP.to_string(), metrics::service());
                 }
                 Ok(services)
+            })?;
+        }
+        if !wanted.metrics.is_empty() {
+            // Apart: it needs to know where Prometheus is.
+            self.start_services(|| {
+                Ok(BTreeMap::from([(
+                    perses::APP.to_string(),
+                    perses::service(),
+                )]))
             })?;
         }
         if let (Some(credentials), Some(secrets)) = (&credentials, &secrets) {
