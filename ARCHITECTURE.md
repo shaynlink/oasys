@@ -178,16 +178,20 @@ is retried after 1 to 30 seconds.
 - **Logs.** oasys-vmd writes what each application prints to a file of the Mac, set aside
   at 10 MiB with one predecessor kept. `oasys native logs` merges and filters these files,
   without a log server; `native remove` deletes those of its environment.
-- **Sign-in.** A route with `sso = true` is only served to signed-in people
-  ([`sso.rs`](src/engine/native/sso.rs)). Pocket ID, Dex and oauth2-proxy are shared
-  services with the same configuration as on Kubernetes, but their own hosts,
-  `passkey.oasys` and `sso.oasys`: those of a cluster on the same Mac, which `kubectl`
-  depends on, stay its own. Dex only sends people back to the protected hosts of the
-  recorded environments, so a new one restarts it. Without oauth2-proxy the gateway
-  refuses protected routes. The gateway also gives each Pocket ID account its verified
-  `@mail.oasys` address within five seconds, the task of a CronJob on Kubernetes.
-  `native down` stops the data servers last: a Pocket ID that cannot sign off refuses to
-  start again for about a minute, which still happens after a crash.
+- **Sign-in.** A route with `sso = true` is only served to signed-in people. Pocket ID holds the
+  accounts and passkeys ([`sso.rs`](src/engine/native/sso.rs)); it is a service of the Mac, whose
+  sandbox also lets it reach PostgreSQL. The gateway holds the sessions, in place of the Dex and
+  oauth2-proxy of Kubernetes ([`portal.rs`](src/engine/native/portal.rs)): a protected site sends
+  the browser to `sso.oasys`, which asks Pocket ID or reads the device certificate, then sends it
+  back with a code that only this browser can use, once, on this site. Sessions are in
+  `~/.oasys/native/sessions.json`, with fingerprints in place of the cookies. They close within
+  five seconds of the account being disabled or the device revoked, but stay open while Pocket ID
+  is down. The application never sees these cookies. `passkey.oasys` and `sso.oasys` differ from
+  the hosts of a cluster on the same Mac, which `kubectl` depends on. The gateway also gives each
+  Pocket ID account its verified `@mail.oasys` address, the task of a CronJob on Kubernetes.
+  Pocket ID is compiled with [two changes](services/pocket-id/oasys.patch): it forgets the
+  registration of the process before it, which would otherwise block it for 90 seconds after a
+  crash, and goes on without the supervisor, which reads its output. It stops before PostgreSQL, and starts again if PostgreSQL changes port.
 - **Runners.** The supervisor listens to GitHub's scale sets itself, in place of ARC
   ([`github.rs`](src/engine/native/github.rs), [`runners.rs`](src/engine/native/runners.rs)):
   the connection goes out, so no port is open. Each job gets a machine of its own, where the

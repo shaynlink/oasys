@@ -9,6 +9,7 @@ use crate::internal_db::{InternalDb, SPACE_PLATFORM_META};
 use crate::kube_client::OasysKubeClient;
 use crate::pki::init_root_ca;
 use crate::platform::{PLATFORM_NAMESPACE, PlatformComponent, UiRoute};
+use crate::pocket_id::{DEX_CLIENT, GATEWAY_CLIENT};
 use crate::render::indent_block;
 use crate::services::random_secret;
 use crate::state::OasysPaths;
@@ -397,15 +398,13 @@ pub fn ensure_platform_secrets(paths: &OasysPaths) -> Result<PlatformSecrets> {
             .context("Hachage bcrypt du mot de passe admin Dex impossible")?;
         changed = true;
     }
-    if !secrets
-        .oidc_clients
-        .contains_key(crate::pocket_id::DEX_CLIENT_SECRET_KEY)
-    {
-        secrets.oidc_clients.insert(
-            crate::pocket_id::DEX_CLIENT_SECRET_KEY.to_string(),
-            random_secret(32),
-        );
-        changed = true;
+    for client in [DEX_CLIENT, GATEWAY_CLIENT] {
+        if !secrets.oidc_clients.contains_key(client.secret) {
+            secrets
+                .oidc_clients
+                .insert(client.secret.to_string(), random_secret(32));
+            changed = true;
+        }
     }
     for key in [
         &mut secrets.pocket_id_encryption_key,

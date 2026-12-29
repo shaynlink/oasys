@@ -126,6 +126,13 @@ impl AppSpec {
         hex::encode(Sha256::digest(json))
     }
 
+    /// A variable that a service of the Mac cannot do without.
+    pub fn variable(&self, name: &str) -> anyhow::Result<String> {
+        self.variables()
+            .find_map(|(key, value)| (key == name).then_some(value))
+            .with_context(|| format!("variable {name} absente"))
+    }
+
     /// Variables added to those of the image, by increasing priority.
     pub fn variables(&self) -> impl Iterator<Item = (String, String)> {
         self.env_from

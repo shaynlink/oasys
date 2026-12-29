@@ -420,6 +420,7 @@ cargo install --path crates/oasys-csi --root ~/.oasys
 guest/kernel/build.sh
 guest/initfs/build.sh
 guest/build-images.sh
+services/pocket-id/build.sh   # needs `brew install go pnpm`
 services/postgres/build.sh
 services/valkey/build.sh
 export PATH="$HOME/.oasys/bin:$PATH"
@@ -444,9 +445,9 @@ the VM-less Darwin runtime with trusted code: it shares the host network.
 ### Native engine, without Kubernetes
 
 Each application of the manifest runs in a micro-VM managed by Oasys itself; the shared
-PostgreSQL and Valkey run directly on the Mac. This is the default. It covers applications, routes, tunnels, metrics, Linux runners, PostgreSQL and
-Valkey for now: a manifest that enables another shared service is refused with the list of
-what is missing.
+PostgreSQL, Valkey and Pocket ID run directly on the Mac. This is the default. It covers
+applications, routes, tunnels, metrics, Linux runners, PostgreSQL and Valkey for now: a
+manifest that enables another shared service is refused with the list of what is missing.
 
 ```hcl
 project "shop" {
@@ -537,11 +538,15 @@ app "admin" {
 }
 ```
 
-The first `apply` that needs it starts Pocket ID, Dex and oauth2-proxy, in three more
-VMs that use about 1 GB together. Create the first account on
-`https://passkey.oasys/setup`, with a passkey; one sign-in then opens every protected
-site. `oasys device enroll` works too. The application receives `X-Forwarded-User` and
-`X-Forwarded-Email`, which a visitor cannot forge through the gateway. A port opened by
+The first `apply` that needs it starts Pocket ID, a process of the Mac that `oasys upgrade`
+compiles (`brew install go pnpm` first) and that keeps its accounts in the shared PostgreSQL.
+Create the first account on `https://passkey.oasys/setup`, with a passkey; one sign-in then
+opens every protected site for seven days. `oasys device enroll` works too. Open
+`/oauth2/sign_out` on any of these sites to sign out of all of them. The application receives
+`X-Forwarded-User` (the identifier of the account in Pocket ID), `X-Forwarded-Email` and
+`X-Forwarded-Preferred-Username`, which a visitor cannot forge through the gateway. If your
+sign-in still runs in VMs, with Dex and oauth2-proxy, the next `apply` of a protected project
+replaces them: accounts and passkeys stay, and everyone signs in again once. A port opened by
 `network.local` bypasses the sign-in. Accounts are separate from those of a cluster, and
 Oasys does not back them up. The Kubernetes engine refuses `sso = true`.
 

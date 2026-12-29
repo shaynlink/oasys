@@ -8,11 +8,11 @@ use super::exec::BUFFER;
 use super::machine::{MAX_LOG_BYTES, RETRY, STOP_GRACE};
 use super::spec::AppSpec;
 use super::store::{Layout, create_dir, remove};
-use super::{postgres, valkey};
+use super::{pocket_id, postgres, valkey};
 use crate::platform_shared::{POSTGRES_PORT, VALKEY_PORT};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
@@ -49,6 +49,7 @@ const KEEPALIVE: [(libc::c_int, libc::c_int); 3] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Service {
+    PocketId,
     Postgres,
     Valkey,
 }
@@ -57,14 +58,18 @@ pub enum Service {
 pub struct Launch {
     pub program: PathBuf,
     pub args: Vec<OsString>,
+    /// Never a secret: other programs can read it.
+    pub env: Vec<(&'static str, OsString)>,
 }
 
 impl Service {
-    pub const ALL: [Self; 2] = [Self::Postgres, Self::Valkey];
+    /// Those that use another one first: they stop in this order.
+    pub const ALL: [Self; 3] = [Self::PocketId, Self::Postgres, Self::Valkey];
 
     /// Name of its application in the platform environment.
     pub fn app(self) -> &'static str {
         match self {
+            Self::PocketId => pocket_id::APP,
             Self::Postgres => postgres::APP,
             Self::Valkey => valkey::APP,
         }
@@ -72,22 +77,33 @@ impl Service {
 
     fn name(self) -> &'static str {
         match self {
+            Self::PocketId => "pocket-id",
             Self::Postgres => "postgres",
             Self::Valkey => "valkey",
         }
     }
 
-    /// Port on the machines' network.
-    pub fn port(self) -> u16 {
+    /// Port on the machines' network, for those the machines use.
+    pub fn port(self) -> Option<u16> {
         match self {
-            Self::Postgres => POSTGRES_PORT,
-            Self::Valkey => VALKEY_PORT,
+            Self::PocketId => None,
+            Self::Postgres => Some(POSTGRES_PORT),
+            Self::Valkey => Some(VALKEY_PORT),
+        }
+    }
+
+    /// The service this one keeps its data in.
+    fn upstream(self) -> Option<Self> {
+        match self {
+            Self::PocketId => Some(Self::Postgres),
+            Self::Postgres | Self::Valkey => None,
         }
     }
 
     /// Writes what the service needs, its first data included.
     fn prepare(self, place: &Place, spec: &AppSpec, port: u16) -> Result<Launch> {
         match self {
+            Self::PocketId => pocket_id::prepare(place, spec, port),
             Self::Postgres => postgres::prepare(place, spec, port),
             Self::Valkey => valkey::prepare(place, spec, port),
         }
@@ -96,6 +112,7 @@ impl Service {
     /// A command that succeeds once the service can be used.
     fn probe(self) -> &'static [&'static str] {
         match self {
+            Self::PocketId => pocket_id::PROBE,
             Self::Postgres => postgres::PROBE,
             Self::Valkey => valkey::PROBE,
         }
@@ -104,6 +121,7 @@ impl Service {
     /// What its clients find in their environment.
     fn client_environment(self, place: &Place, port: u16) -> Vec<(&'static str, OsString)> {
         match self {
+            Self::PocketId => pocket_id::client_environment(place, port),
             Self::Postgres => postgres::client_environment(place, port),
             Self::Valkey => valkey::client_environment(place, port),
         }
@@ -112,7 +130,7 @@ impl Service {
     fn stop_signal(self) -> libc::c_int {
         match self {
             Self::Postgres => libc::SIGINT,
-            Self::Valkey => libc::SIGTERM,
+            Self::PocketId | Self::Valkey => libc::SIGTERM,
         }
     }
 }
@@ -187,6 +205,24 @@ impl Place {
             .trim()
             .parse()
             .with_context(|| format!("port illisible dans {}", path.display()))
+    }
+
+    fn beside(&self, service: Service) -> Self {
+        let name = service.name();
+        Self {
+            service,
+            program: self.program.with_file_name(name),
+            data: self.data.with_file_name(name),
+            run: self.run.with_file_name(name),
+        }
+    }
+
+    /// Port of the service this one uses, if any.
+    pub fn upstream_port(&self) -> Result<Option<u16>> {
+        self.service
+            .upstream()
+            .map(|service| self.beside(service).port())
+            .transpose()
     }
 
     fn choose_port(&self) -> Result<u16> {
@@ -302,7 +338,16 @@ impl Place {
     /// Starts the service, after the one a previous supervisor may have left.
     pub async fn start(&self, spec: &AppSpec, log: &Path) -> Result<Process> {
         self.ensure_installed()?;
+        if self.running().is_some() {
+            // Those that use this one want to tell it goodbye.
+            for service in Service::ALL {
+                if service.upstream() == Some(self.service) {
+                    self.beside(service).stop().await?;
+                }
+            }
+        }
         self.stop().await?;
+        let upstream = self.upstream_port()?;
         let (place, spec) = (self.clone(), spec.clone());
         let launch = tokio::task::spawn_blocking(move || {
             for directory in [&place.data, &place.run] {
@@ -316,7 +361,10 @@ impl Place {
             place.service.prepare(&place, &spec, port)
         })
         .await??;
-        let mut child = self.sandboxed(&launch)?.spawn().context("lancement")?;
+        let mut child = self
+            .sandboxed(&launch, upstream)?
+            .spawn()
+            .context("lancement")?;
         let pid = child.id().context("processus déjà terminé")? as libc::pid_t;
         let started = start_time(pid).context("processus déjà terminé")?;
         fs::write(self.pid_file(), format!("{pid} {started}"))?;
@@ -330,11 +378,11 @@ impl Place {
         if let Some(stderr) = child.stderr.take() {
             tokio::spawn(log.follow("stderr", tokio::io::BufReader::new(stderr)));
         }
-        Ok(Process { child })
+        Ok(Process { child, upstream })
     }
 
     /// Left alone when the supervisor goes away, like the machines.
-    fn sandboxed(&self, launch: &Launch) -> Result<Command> {
+    fn sandboxed(&self, launch: &Launch, upstream: Option<u16>) -> Result<Command> {
         let mut command = Command::new("/usr/bin/sandbox-exec");
         for (name, path) in [
             ("PROGRAM", &self.program),
@@ -349,13 +397,18 @@ impl Place {
             parameter.push(path);
             command.arg("-D").arg(parameter);
         }
+        let mut profile = PROFILE.to_string();
+        if let Some(port) = upstream {
+            profile += &format!("(allow network-outbound (remote ip \"localhost:{port}\"))\n");
+        }
         command
-            .args([OsStr::new("-p"), OsStr::new(PROFILE)])
+            .args(["-p", &profile])
             .arg(&launch.program)
             .args(&launch.args)
             .env_clear()
             .env("LC_ALL", "C")
             .env("PATH", "/usr/bin:/bin")
+            .envs(launch.env.iter().map(|(name, value)| (name, value)))
             .current_dir(&self.data)
             .process_group(0)
             .stdin(Stdio::null())
@@ -434,7 +487,11 @@ impl Place {
         gateway: Ipv4Addr,
         allowed: impl Fn(Ipv4Addr) -> bool,
     ) -> std::convert::Infallible {
-        let address = SocketAddrV4::new(gateway, self.service.port());
+        let port = match self.service.port() {
+            Some(port) => port,
+            None => std::future::pending().await,
+        };
+        let address = SocketAddrV4::new(gateway, port);
         let mut reported = None;
         let listener = loop {
             match tokio::net::TcpListener::bind(address).await {
@@ -579,6 +636,8 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 /// A service that was started. It goes on when this is dropped.
 pub struct Process {
     child: Child,
+    /// Port of the service it uses, given once at the start.
+    pub upstream: Option<u16>,
 }
 
 impl Process {

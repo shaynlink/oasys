@@ -61,6 +61,7 @@ impl NativeEngine<'_> {
             let Some(server) = services.get(service.app()).filter(on_mac) else {
                 continue;
             };
+            Place::new(&self.layout, service).ensure_installed()?;
             if platform
                 .apps
                 .get(service.app())
@@ -71,6 +72,8 @@ impl NativeEngine<'_> {
             let moved = match service {
                 Service::Postgres => self.move_postgres(&platform, server)?,
                 Service::Valkey => self.move_valkey(&platform, server)?,
+                // Its data is in PostgreSQL.
+                Service::PocketId => false,
             };
             if moved {
                 // At once: a problem with the next service does not bring this one back.
@@ -81,6 +84,11 @@ impl NativeEngine<'_> {
         }
         let names = services.keys().cloned().collect();
         platform.apps.extend(services);
+        if sso::in_gateway(&platform.apps) {
+            platform
+                .apps
+                .retain(|name, _| ![sso::DEX, sso::PROXY].contains(&name.as_str()));
+        }
         platform.routes = sso::routes(&platform.apps);
         self.converge(PLATFORM_NAMESPACE, &platform, &names, Until::Ready)
     }

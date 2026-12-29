@@ -1,0 +1,71 @@
+--- a/backend/cmd/main.go
++++ b/backend/cmd/main.go
+@@ -3,6 +3,8 @@
+ import (
+ 	"fmt"
+ 	"os"
++	"os/signal"
++	"syscall"
+ 	_ "time/tzdata"
+ 
+ 	"github.com/pocket-id/pocket-id/backend/internal/cmds"
+@@ -14,6 +16,9 @@
+ // @description.markdown
+ 
+ func main() {
++	// Oasys reads the output, and may restart while Pocket ID goes on
++	signal.Ignore(syscall.SIGPIPE)
++
+ 	if err := common.ValidateEnvConfig(&common.EnvConfig); err != nil {
+ 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+ 		os.Exit(1)
+--- a/backend/internal/bootstrap/actors_bootstrap.go
++++ b/backend/internal/bootstrap/actors_bootstrap.go
+@@ -16,6 +16,7 @@
+ 	francishost "github.com/italypaleale/francis/host"
+ 	"github.com/italypaleale/francis/host/local"
+ 	"github.com/italypaleale/francis/host/remote"
++	"github.com/jackc/pgx/v5/pgconn"
+ 	"github.com/jackc/pgx/v5/pgxpool"
+ 
+ 	"github.com/pocket-id/pocket-id/backend/internal/analytics"
+@@ -124,12 +125,39 @@
+ 	}
+ 	opts = append(opts, providerOpt)
+ 
++	err = o.forgetPreviousHost()
++	if err != nil {
++		return nil, err
++	}
++
+ 	h, err := local.NewHost(opts...)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to create actor host: %w", err)
+ 	}
+ 
+ 	return h, nil
++}
++
++// forgetPreviousHost removes the registration of the process that ran before this one
++// Oasys never runs two of them, and one that was killed would otherwise block the next until its health check expires
++func (o *NewActorsOpts) forgetPreviousHost() error {
++	if o.Postgres == nil || o.EnvConfig.HAEnabled {
++		return nil
++	}
++
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	_, err := o.Postgres.Exec(ctx, "DELETE FROM francis_hosts")
++
++	// The first start has yet to create the table
++	var pgErr *pgconn.PgError
++	if errors.As(err, &pgErr) && pgErr.Code == "42P01" {
++		return nil
++	}
++	if err != nil {
++		return fmt.Errorf("failed to forget the previous actor host: %w", err)
++	}
++	return nil
+ }
+ 
+ // newRemoteHost creates the actor host that connects to a standalone Francis runtime

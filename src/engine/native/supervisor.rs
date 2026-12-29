@@ -406,7 +406,11 @@ impl Supervisor {
                     };
                     let machine = Wanted {
                         access: match spec.service {
-                            Some(service) => Access::Clients(policy.clients_of(service.port())),
+                            Some(service) => Access::Clients(
+                                service
+                                    .port()
+                                    .map_or_else(Vec::new, |port| policy.clients_of(port)),
+                            ),
                             None => Access::Ruleset(ruleset(&policy, host.gateway())),
                         },
                         runner: None,
@@ -660,10 +664,13 @@ fn policy(
         balanced: BTreeMap::new(),
     };
     // The Mac is not a peer: only the ports of its services are open.
-    let services = environment.apps.values().filter_map(|app| app.service);
+    let services = environment
+        .apps
+        .values()
+        .filter_map(|app| app.service?.port());
     policy
         .services
-        .extend(services.map(|service| SocketAddrV4::new(gateway, service.port())));
+        .extend(services.map(|port| SocketAddrV4::new(gateway, port)));
     if namespace == PLATFORM_NAMESPACE {
         for (client, environment) in environments {
             if let Some(port) = environment.services.get(machine) {
@@ -782,7 +789,11 @@ async fn stop_surely(host: &Host, app: &App) {
     let Some(service) = app.spec.service else {
         return host.stop_surely(&app.key()).await;
     };
-    while let Err(error) = Place::new(host.layout(), service).stop().await {
+    stop_on_mac(&Place::new(host.layout(), service), app).await;
+}
+
+async fn stop_on_mac(place: &Place, app: &App) {
+    while let Err(error) = place.stop().await {
         eprintln!("{} : arrêt impossible, nouvel essai : {error:#}", app.key());
         tokio::time::sleep(RETRY).await;
     }
@@ -801,6 +812,7 @@ async fn run_on_mac(
     let mut process = place.start(&app.spec, &log).await?;
     let allowed =
         |client| matches!(&*access.borrow(), Access::Clients(clients) if clients.contains(&client));
+    let upstream = process.upstream;
     let watch = async {
         let mut probes = tokio::time::interval(Duration::from_secs(COMMAND_PERIOD));
         probes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -817,6 +829,10 @@ async fn run_on_mac(
                     if missed >= MISSED_CHECKS || !board.is_ready(app) {
                         board.set(app, Phase::Running, format!("{error:#}"));
                         probes.reset_after(TICK);
+                    }
+                    // Another start leads to the new port.
+                    if place.upstream_port().is_ok_and(|port| port != upstream) {
+                        stop_on_mac(place, app).await;
                     }
                 }
             }

@@ -211,6 +211,7 @@ pub fn prepare(place: &Place, spec: &AppSpec, port: u16) -> Result<Launch> {
             .into_iter()
             .chain(settings)
             .collect(),
+        env: Vec::new(),
     })
 }
 

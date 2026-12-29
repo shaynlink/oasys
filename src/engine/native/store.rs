@@ -117,6 +117,11 @@ impl Layout {
         self.daemons.dir("files").join(namespace).join(app)
     }
 
+    /// People signed in through the gateway.
+    pub fn sessions(&self) -> PathBuf {
+        self.daemons.dir("sessions.json")
+    }
+
     fn environment_file(&self, namespace: &str) -> PathBuf {
         self.daemons
             .dir("environments")

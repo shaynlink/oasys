@@ -64,12 +64,6 @@ pub fn service(secrets: &PlatformSecrets) -> Result<AppSpec> {
     })
 }
 
-fn variable(spec: &AppSpec, name: &str) -> Result<String> {
-    spec.variables()
-        .find_map(|(key, value)| (key == name).then_some(value))
-        .with_context(|| format!("Valkey sans {name}"))
-}
-
 /// Name of the account a line of an ACL file is about.
 fn account(line: &str) -> Option<&str> {
     line.strip_prefix("user ")?.split_whitespace().next()
@@ -118,8 +112,8 @@ fn quoted(path: &Path) -> Result<String> {
 /// Writes the configuration of the server and the accounts of the platform.
 pub fn prepare(place: &Place, spec: &AppSpec, port: u16) -> Result<Launch> {
     create_dir(&place.data)?;
-    seed_accounts(&place.data, &variable(spec, PLATFORM_ACCOUNTS)?)?;
-    write_private(&place.run.join("admin"), &variable(spec, ADMIN_PASSWORD)?)?;
+    seed_accounts(&place.data, &spec.variable(PLATFORM_ACCOUNTS)?)?;
+    write_private(&place.run.join("admin"), &spec.variable(ADMIN_PASSWORD)?)?;
     let config = place.run.join("valkey.conf");
     let contents = format!(
         "bind 127.0.0.1\nport {port}\ndir {}\naclfile {}\n{VALKEY_SETTINGS}\n",
@@ -130,6 +124,7 @@ pub fn prepare(place: &Place, spec: &AppSpec, port: u16) -> Result<Launch> {
     Ok(Launch {
         program: place.program.join("bin/valkey-server"),
         args: vec![config.into_os_string()],
+        env: Vec::new(),
     })
 }
 
@@ -148,7 +143,7 @@ impl NativeEngine<'_> {
     /// Moves the server from its machine to the Mac.
     pub(super) fn move_valkey(&self, platform: &EnvironmentSpec, server: &AppSpec) -> Result<bool> {
         let shell = Shell::new(&self.layout)?;
-        let password = variable(server, ADMIN_PASSWORD)?;
+        let password = server.variable(ADMIN_PASSWORD)?;
         self.leave_machine(
             platform,
             Service::Valkey,

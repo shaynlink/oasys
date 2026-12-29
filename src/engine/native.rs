@@ -12,6 +12,8 @@ mod metrics;
 mod network;
 mod observe;
 mod platform;
+mod pocket_id;
+mod portal;
 mod ports;
 mod postgres;
 mod process;
@@ -25,9 +27,10 @@ mod supervisor;
 mod valkey;
 
 pub use logs::LogQuery;
+pub use portal::{Access, Person, Portal, hide_cookies};
 pub use postgres::Postgres;
-pub use routes::{NativeRoutes, NativeTable};
-pub use sso::{AccountDirectory, verify_accounts};
+pub use routes::{Judge, NativeRoutes, NativeTable};
+pub use sso::{AccountDirectory, PORTAL_HOST, verify_accounts};
 pub use supervisor::serve;
 
 use super::{Action, Engine, ObserveRequest, Observers, PortForwards, ProjectPlan};
@@ -522,13 +525,7 @@ impl Engine for NativeEngine<'_> {
             .map(String::as_str)
             .collect::<BTreeSet<_>>();
         if sso::is_used(&wanted) {
-            services.extend([
-                postgres::APP,
-                valkey::APP,
-                sso::POCKET_ID,
-                sso::DEX,
-                sso::PROXY,
-            ]);
+            services.extend([postgres::APP, pocket_id::APP]);
         }
         if !wanted.metrics.is_empty() {
             services.insert(metrics::APP);
@@ -596,15 +593,14 @@ impl Engine for NativeEngine<'_> {
             None
         };
         if secrets.is_some() || !wanted.metrics.is_empty() {
-            let uses = |service: &str| sso || wanted.services.contains_key(service);
             self.start_services(|| {
                 let mut services = BTreeMap::new();
                 if let Some(secrets) = &secrets {
-                    if uses(postgres::APP) {
+                    if sso || wanted.services.contains_key(postgres::APP) {
                         let server = postgres::service(self.paths, &secrets.postgres_admin)?;
                         services.insert(postgres::APP.to_string(), server);
                     }
-                    if uses(valkey::APP) {
+                    if wanted.services.contains_key(valkey::APP) {
                         services.insert(valkey::APP.to_string(), valkey::service(secrets)?);
                     }
                 }
