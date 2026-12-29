@@ -69,3 +69,61 @@
  }
  
  // newRemoteHost creates the actor host that connects to a standalone Francis runtime
+--- a/frontend/src/lib/components/signup/signup-form.svelte
++++ b/frontend/src/lib/components/signup/signup-form.svelte
+@@ -3,12 +3,10 @@
+ 	import FormInput from '#lib/components/form/form-input.svelte';
+ 	import { Button } from '@pocket-id/ui/button';
+ 	import { m } from '#lib/paraglide/messages.js';
+-	import appConfigStore from '#lib/stores/application-configuration-store.ts';
+ 	import type { UserSignUp } from '#lib/types/user.type.ts';
+ 	import { preventDefault } from '#lib/utils/event-util.ts';
+ 	import { createForm } from '#lib/utils/form-util.ts';
+ 	import { emptyToUndefined, usernameSchema } from '#lib/utils/zod-util.ts';
+-	import { get } from 'svelte/store';
+ 	import { z } from 'zod/v4';
+ 
+ 	let {
+@@ -22,15 +20,14 @@
+ 	const initialData: UserSignUp = {
+ 		firstName: '',
+ 		lastName: '',
+-		email: '',
+ 		username: ''
+ 	};
+ 
++	// Oasys gives each account its address
+ 	const formSchema = z.object({
+ 		firstName: z.string().max(50),
+ 		lastName: emptyToUndefined(z.string().max(50).optional()),
+-		username: usernameSchema,
+-		email: get(appConfigStore).requireUserEmail ? z.email() : emptyToUndefined(z.email().optional())
++		username: usernameSchema
+ 	});
+ 	type FormSchema = typeof formSchema;
+ 
+@@ -71,13 +68,5 @@
+ 		inputClass="h-(--h-xl)"
+ 		bind:input={$inputs.username}
+ 	/>
+-	<FormInput
+-		label={m.email_address()}
+-		optional={!$appConfigStore.requireUserEmail}
+-		type="email"
+-		autocomplete="email"
+-		inputClass="h-(--h-xl)"
+-		bind:input={$inputs.email}
+-	/>
+ 	<Button type="submit" class={authPrimaryClass + ' mt-2'} {isLoading}>{submitLabel}</Button>
+ </form>
+--- a/frontend/src/lib/types/user.type.ts
++++ b/frontend/src/lib/types/user.type.ts
+@@ -41,7 +41,7 @@ export type AccountUpdate = Omit<UserCreate, 'isAdmin' | 'disabled' | 'emailVeri
+ 
+ export type UserSignUp = Omit<
+ 	UserCreate,
+-	'isAdmin' | 'disabled' | 'displayName' | 'emailVerified'
++	'email' | 'isAdmin' | 'disabled' | 'displayName' | 'emailVerified'
+ > & {
+ 	token?: string;
+ };
