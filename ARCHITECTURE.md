@@ -156,6 +156,23 @@ is retried after 1 to 30 seconds.
   tell it from any other. A service that still has a machine is moved by `apply`: its data is
   copied to a new directory, opened there by a new server, then takes its place at once. Until
   then a failure leaves the machine in charge.
+- **Applications on the Mac.** `runtime = "mac"` runs the `dev` block of an application as processes
+  of the Mac ([`mac.rs`](src/engine/native/mac.rs)). Its manifest still describes a machine: the
+  supervisor translates the directories, ports and addresses found in its commands and variables
+  ([`wording.rs`](src/engine/native/wording.rs)), a rewriting of text that leaves alone what only
+  looks alike. In secrets, only addresses change. Each start takes free ports of the loopback,
+  published in the status, from which relays and firewalls follow them. The application keeps an
+  address on the machines' network that no machine has: the ruleset of each client leads it to a
+  port of the Mac, where the supervisor lets in the machines of the environment. The other way, the
+  supervisor opens a port of the loopback for each application mentioned; PostgreSQL and Valkey are
+  reached directly. The [sandbox](src/engine/native/app.sb) is looser than the one of the services,
+  since compilers and package managers run in it: it opens macOS, except the files of the person,
+  the writing outside its directories, the keychain, and the network, port by port. It cannot tell
+  who connects to an application that listens on every address: the supervisor listens on each of
+  them but the loopback, which wins over the application, and hangs up
+  ([`shield.rs`](src/engine/native/shield.rs)). All the processes form one session, stopped and
+  measured as a whole: a group would lose those that pnpm starts, which get one of their own. Its
+  files are in `~/.oasys/native/mac`.
 - **PostgreSQL.** One server for every project, compiled from the official
   sources with OpenSSL linked in ([`build.sh`](services/postgres/build.sh)). It keeps its
   Kubernetes name, so `DATABASE_URL` is the same on both engines. TLS is mandatory, the superuser

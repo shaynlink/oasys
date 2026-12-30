@@ -1,4 +1,4 @@
-use crate::config::{DevConfig, Manifest, RunnerConfig, WorkloadConfig};
+use crate::config::{DevConfig, Manifest, RunnerConfig, Runtime, WorkloadConfig};
 use crate::internal_db::{InternalDb, SPACE_ENVIRONMENTS};
 use crate::network::render_network_manifests;
 use crate::pki::{current_domain_cert, ensure_domain_cert};
@@ -867,7 +867,13 @@ const BUILD_RETRY_SECONDS: u32 = 30;
 
 /// Script that installs, builds, migrates and runs an application from `/workspace`, again each
 /// time its sources change.
-pub(crate) fn dev_entrypoint(dev: &DevConfig) -> String {
+pub(crate) fn dev_entrypoint(dev: &DevConfig, runtime: Runtime) -> String {
+    // `stat` rather than `find -printf`, which BusyBox (Alpine) does not have. macOS has its own
+    // options, whichever `stat` comes first in the path.
+    let (stat, hash) = match runtime {
+        Runtime::Linux => ("stat -c '%n %s %y'", "sha256sum"),
+        Runtime::Mac => ("/usr/bin/stat -f '%N %z %Fm'", "/usr/bin/shasum -a 256"),
+    };
     let watch_paths = if dev.watch.is_empty() {
         vec![".".to_string()]
     } else {
@@ -897,8 +903,7 @@ pub(crate) fn dev_entrypoint(dev: &DevConfig) -> String {
         shell_command(&dev.migrate)
     };
     lines.extend([
-        // `stat` rather than `find -printf`, which BusyBox (Alpine) does not have.
-        format!("fingerprint() {{ find {find_paths} -type f -exec stat -c '%n %s %y' {{}} + 2>/dev/null | sort | sha256sum; }}"),
+        format!("fingerprint() {{ find {find_paths} -type f -exec {stat} {{}} + 2>/dev/null | sort | {hash}; }}"),
         "child=".to_string(),
         "stop_child() { if [ -n \"$child\" ]; then kill -TERM \"$child\" 2>/dev/null || true; wait \"$child\" 2>/dev/null || true; child=; fi; }".to_string(),
         "trap 'stop_child; exit 0' TERM INT".to_string(),
@@ -933,7 +938,7 @@ fn render_dev_supervisor_configmap(ns: &str, workload: &WorkloadConfig, dev: &De
     format!(
         "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: oasys-dev-{}\n  namespace: {ns}\ndata:\n  entrypoint.sh: |\n{}\n",
         workload.name,
-        indent_block(&dev_entrypoint(dev), 4)
+        indent_block(&dev_entrypoint(dev, Runtime::Linux), 4)
     )
 }
 
@@ -1138,7 +1143,7 @@ app "api" {{
         let command = |script: &str| vec!["sh".to_string(), "-c".into(), script.into()];
         let dev = DevConfig {
             sync: ".".into(),
-            watch: Vec::new(),
+            watch: vec!["source".into()],
             ignore: Vec::new(),
             install: Vec::new(),
             build: command("echo built >> builds; exit 1"),
@@ -1146,13 +1151,8 @@ app "api" {{
             caches: Vec::new(),
             run: command("sleep 60"),
         };
-        let script = dev_entrypoint(&dev)
+        let script = dev_entrypoint(&dev, Runtime::Mac)
             .replace("cd /workspace/", &format!("cd {}/", dir.path().display()))
-            // The guests' `stat` is not the one of macOS.
-            .replace(
-                "fingerprint() {",
-                "fingerprint() { cat source; }; unused() {",
-            )
             .replace("sleep 1\n", "sleep 0.05\n");
         let builds = || {
             std::fs::read_to_string(dir.path().join("builds"))

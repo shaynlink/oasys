@@ -122,6 +122,7 @@ impl RunnerSpec {
             job: true,
             root: false,
             service: None,
+            mac: None,
         }
     }
 }

@@ -7,6 +7,7 @@
 mod exec;
 mod github;
 mod logs;
+mod mac;
 mod machine;
 mod metrics;
 mod network;
@@ -22,11 +23,13 @@ mod rollout;
 mod routes;
 mod runners;
 mod scrape;
+mod shield;
 mod spec;
 mod sso;
 mod store;
 mod supervisor;
 mod valkey;
+mod wording;
 
 pub use logs::LogQuery;
 pub use portal::{Access, Person, Portal, hide_cookies};
@@ -381,6 +384,13 @@ impl<'a> NativeEngine<'a> {
         }
         // After the machines, which write to them until they stop.
         let runtime = tokio::runtime::Runtime::new().context("runtime Tokio")?;
+        for (namespace, app) in mac::recorded(&self.layout)? {
+            let home = mac::Home::new(&self.layout, &namespace, &app);
+            if home.process().running().is_some() {
+                println!("{namespace}/{app} arrêtée");
+            }
+            runtime.block_on(home.stop())?;
+        }
         for service in Service::ALL {
             let place = Place::new(&self.layout, service);
             if place.running().is_some() {
@@ -422,7 +432,7 @@ impl<'a> NativeEngine<'a> {
             std::thread::sleep(POLL);
         }
         // Caches too: those of an application pruned while no supervisor ran are still there.
-        for name in ["workspaces", "network", "caches"] {
+        for name in ["workspaces", "network", "caches", "mac"] {
             let directory = self.layout.daemons.dir(name).join(namespace);
             remove(std::fs::remove_dir_all(directory))?;
         }
@@ -477,7 +487,7 @@ impl<'a> NativeEngine<'a> {
                 "{}/{}  {}  {}  redémarrages : {}",
                 app.namespace,
                 app.app,
-                app.address,
+                location(app),
                 describe(app),
                 app.restarts
             );
@@ -511,6 +521,16 @@ fn databases(
                 || in_machine(platform, app)
         })
         .collect()
+}
+
+/// Address of a machine, or ports of an application that runs on the Mac.
+fn location(app: &AppStatus) -> String {
+    if app.ports.is_empty() {
+        return app.address.clone();
+    }
+    let ports = app.ports.iter();
+    let ports = ports.map(|(port, local)| format!("127.0.0.1:{local} (port {port})"));
+    ports.collect::<Vec<_>>().join(", ")
 }
 
 fn describe(app: &AppStatus) -> String {
