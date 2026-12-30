@@ -9,7 +9,7 @@ use std::convert::Infallible;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::Sender;
 
-const BUFFER: usize = 64 * 1024;
+pub const BUFFER: usize = 64 * 1024;
 
 /// Runs a command as root until it ends, and returns its exit code and standard error. Both streams
 /// flow as they come: a dump never has to fit in memory.

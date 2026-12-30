@@ -1,7 +1,10 @@
 use crate::config::validate_dns_name;
+use crate::device::DeviceIdentity;
 use crate::dns::{DnsStore, serve_dns};
-use crate::engine::native::{AccountDirectory, NativeRoutes, NativeTable, verify_accounts};
-use crate::gateway_http::{AuthMode, ConnInfo, DeviceIdentity, Proxy, Route, RouteTable};
+use crate::engine::native::{
+    AccountDirectory, Judge, NativeRoutes, NativeTable, PORTAL_HOST, Portal, verify_accounts,
+};
+use crate::gateway_http::{AuthMode, ConnInfo, Proxy, Route, RouteTable};
 use crate::pki::{ensure_domain_cert, init_root_ca};
 use crate::state::OasysPaths;
 use anyhow::{Context, Result};
@@ -127,10 +130,12 @@ impl Publisher {
                     .into_iter()
                     .map(|(addr, route)| {
                         let spec = route.spec;
-                        let auth = if spec.sso {
-                            AuthMode::Sso(judge)
-                        } else {
-                            AuthMode::Open
+                        let auth = match judge {
+                            Some(Judge::Gateway) if spec.sso => AuthMode::Portal,
+                            Some(Judge::Gateway) if route.host == PORTAL_HOST => AuthMode::SignIn,
+                            Some(Judge::Proxy(judge)) if spec.sso => AuthMode::Sso(Some(judge)),
+                            None if spec.sso => AuthMode::Sso(None),
+                            _ => AuthMode::Open,
                         };
                         let target = Route {
                             addr,
@@ -347,7 +352,12 @@ fn device_identity(der: &[u8]) -> Option<DeviceIdentity> {
             })
         })
         .unwrap_or_else(|| name.clone());
-    Some(DeviceIdentity { email, name })
+    let serial = crate::device::normal_serial(&hex::encode(cert.raw_serial()));
+    Some(DeviceIdentity {
+        email,
+        name,
+        serial,
+    })
 }
 
 async fn serve_http_conn<I>(io: I, proxy: Proxy, conn: ConnInfo)
@@ -714,7 +724,12 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
         let native_publisher = Arc::clone(&publisher);
         let mut native = NativeRoutes::new(paths);
         let (directory, accounts) = watch::channel(None);
-        tokio::spawn(verify_accounts(paths.clone(), accounts));
+        let portal = Arc::new(Portal::new(paths));
+        tokio::spawn(verify_accounts(
+            paths.clone(),
+            accounts,
+            Arc::clone(&portal),
+        ));
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(NATIVE_SYNC);
             loop {
@@ -747,6 +762,7 @@ pub fn serve_gateway(paths: &OasysPaths, opts: &GatewayOptions) -> Result<()> {
             opts.https_port,
             root_ca.as_deref(),
             device_headers,
+            portal,
         );
 
         let https_addr = format!("{}:{}", opts.bind, opts.https_port);

@@ -15,6 +15,7 @@ use rcgen::{
     RevokedCertParams, SanType, SerialNumber,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,6 +34,15 @@ pub struct DeviceRecord {
     pub not_after: i64,
     #[serde(default)]
     pub revoked_at: Option<i64>,
+}
+
+/// Identité portée par un certificat d'appareil vérifié.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceIdentity {
+    pub email: String,
+    pub name: String,
+    /// Numéro de série, comme l'écrit `normal_serial`.
+    pub serial: String,
 }
 
 /// Fichiers produits par `oasys device enroll`.
@@ -331,6 +341,21 @@ fn export_p12(cert: &Path, key: &Path, out: &Path, name: &str, password: &str) -
         fs::set_permissions(out, fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
+}
+
+/// Numéro de série en hexadécimal, sans les zéros de tête que le certificat ne garde pas.
+pub fn normal_serial(serial: &str) -> String {
+    serial.trim_start_matches('0').to_ascii_lowercase()
+}
+
+/// Numéros de série des certificats encore acceptés.
+pub fn active_serials(paths: &OasysPaths) -> Result<HashSet<String>> {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    Ok(load_registry(paths)?
+        .into_iter()
+        .filter(|record| record.revoked_at.is_none() && record.not_after > now)
+        .map(|record| normal_serial(&record.serial))
+        .collect())
 }
 
 /// Révoque les certificats actifs de l'appareil `name`.

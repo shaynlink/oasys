@@ -1,14 +1,17 @@
 //! Logs and periodic snapshots of the native engine, for `oasys watch`.
 
-use super::store::{AppStatus, Layout, Phase, SUPERVISOR, Status, VMD};
+use super::process::{self, Place, Service};
+use super::store::{AppStatus, Layout, Phase, SUPERVISOR, Status, VMD, app_key};
 use crate::cri_infra::daemon_pid;
 use crate::engine::{ApiState, ObserveRequest, Observers, PodHealth, PodState, PodUsage, Snapshot};
+use crate::platform::PLATFORM_NAMESPACE;
 use crate::watch_logs::LogFollower;
 use anyhow::{Context, Result};
 use oasys_vmd_client::VmdClient;
 use oasys_vmd_client::proto::VmStats;
 use std::collections::HashMap;
 use std::time::Duration;
+use time::OffsetDateTime;
 use tokio::sync::mpsc::Sender;
 
 pub fn observe(layout: &Layout, request: ObserveRequest, observers: Observers) -> Result<()> {
@@ -92,10 +95,11 @@ fn pod_state(app: &AppStatus) -> PodState {
     }
 }
 
-/// What a machine has used so far.
+/// What a machine, or a service of the Mac, has used so far.
 pub struct Machine {
     /// `app_key` of its application.
     pub key: String,
+    /// Zero for a service of the Mac, which has no size of its own.
     pub configured_memory: u64,
     pub stats: VmStats,
 }
@@ -108,8 +112,8 @@ impl Machine {
     }
 }
 
-pub async fn machines(vmd: &VmdClient) -> Result<Vec<Machine>> {
-    let mut machines = Vec::new();
+pub async fn machines(layout: &Layout, vmd: &VmdClient) -> Result<Vec<Machine>> {
+    let mut machines = services(layout);
     for vm in vmd.list_vms(HashMap::new()).await? {
         let Some(spec) = vm.spec else { continue };
         // Being created or deleted: nothing to measure.
@@ -125,10 +129,28 @@ pub async fn machines(vmd: &VmdClient) -> Result<Vec<Machine>> {
     Ok(machines)
 }
 
+fn services(layout: &Layout) -> Vec<Machine> {
+    let services = Service::ALL.into_iter().filter_map(|service| {
+        let used = process::usage(Place::new(layout, service).running()?)?;
+        Some(Machine {
+            key: app_key(PLATFORM_NAMESPACE, service.app()),
+            configured_memory: 0,
+            stats: VmStats {
+                timestamp_ns: i64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos())
+                    .ok()?,
+                cpu_ns: used.cpu_ns,
+                host_footprint_bytes: used.footprint_bytes,
+                ..Default::default()
+            },
+        })
+    });
+    services.collect()
+}
+
 async fn usage(layout: &Layout, counters: &mut HashMap<String, Counters>) -> Result<Vec<PodUsage>> {
     let vmd = VmdClient::connect(layout.vmd_socket()).await?;
     let mut usage = Vec::new();
-    for machine in machines(&vmd).await? {
+    for machine in machines(layout, &vmd).await? {
         let stats = &machine.stats;
         let now = Counters {
             timestamp_ns: stats.timestamp_ns,

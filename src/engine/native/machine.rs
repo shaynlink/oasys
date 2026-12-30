@@ -1,9 +1,8 @@
 //! One application is one micro-VM: its image, its disks and its only process.
 
-use super::metrics::TARGETS;
 use super::rollout::{application, machine_name};
 use super::spec::{AppSpec, FILES};
-use super::store::{Layout, TARGETS_FILE, VMD, app_key, create_dir, remove};
+use super::store::{Layout, VMD, app_key, create_dir, remove};
 use crate::cri_infra::{
     VmdBuilder, daemon_pid, find_binary, pull_or_cached, socket_ready, start_daemon,
 };
@@ -67,10 +66,10 @@ const GUEST_NFT: &str = "/run/oasys/tools/nft";
 const DISK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Owner of the shared address of an application: no machine has this slot.
 const SHARED_SLOT: u32 = 0;
-const STOP_GRACE: Duration = Duration::from_secs(10);
-const RETRY: Duration = Duration::from_secs(1);
+pub const STOP_GRACE: Duration = Duration::from_secs(10);
+pub const RETRY: Duration = Duration::from_secs(1);
 /// A longer log is set aside, and replaces the previous one set aside.
-const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 
 const fn subnet(second: u8) -> Ipv4Net {
     Ipv4Net::new_assert(Ipv4Addr::new(10, second, 0, 0), 16)
@@ -209,6 +208,10 @@ impl Host {
             preparing: Mutex::new(()),
             tools: OnceCell::new(),
         })
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
     }
 
     pub fn subnet(&self) -> Ipv4Net {
@@ -504,10 +507,6 @@ impl Host {
         }
         if !app.spec.files.is_empty() {
             mounts.push(mount(GUEST_FILES.into(), FILES, true));
-        }
-        if app.spec.targets {
-            let source = format!("{GUEST_NETWORK}/{TARGETS_FILE}");
-            mounts.push(mount(source, TARGETS, true));
         }
         for cache in &app.spec.caches {
             let source = format!("{GUEST_CACHE}/{}", cache.name);

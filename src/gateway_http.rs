@@ -4,6 +4,8 @@
 //!   (certificat d'appareil) et oauth2-proxy (forward-auth) les posent.
 //! - Route `oasys.dev/auth: sso` : chaque requête est soumise à `/oauth2/auth` d'oauth2-proxy ;
 //!   un navigateur non connecté est renvoyé vers sa page de connexion.
+//! - Route native `sso = true` : le gateway tient lui-même les sessions (`Portal`) et sert
+//!   `sso.oasys`.
 //! - Route `oasys.dev/device-identity: "true"` : le certificat d'appareil vérifié pendant la
 //!   poignée de main TLS est transmis au connecteur `authproxy` de Dex, sous des noms d'en-têtes
 //!   secrets (`device::DeviceHeaders`) qu'un pod joignant Dex directement ne connaît pas.
@@ -12,7 +14,8 @@
 //!   contre la Root CA Oasys.
 //! - Le port HTTP ne fait que rediriger vers HTTPS.
 
-use crate::device::DeviceHeaders;
+use crate::device::{DeviceHeaders, DeviceIdentity};
+use crate::engine::native::{Access, Person, Portal, hide_cookies};
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Uri};
@@ -41,6 +44,10 @@ pub enum AuthMode {
     /// Session oauth2-proxy exigée (forward-auth), jugée à cette adresse. Sans adresse, rien ne
     /// passe : une application protégée n'est jamais servie sans SSO.
     Sso(Option<SocketAddr>),
+    /// Session exigée, tenue par le gateway lui-même.
+    Portal,
+    /// Site de connexion du gateway : rien n'est relayé.
+    SignIn,
 }
 
 /// Une route active : adresse locale du port-forward et règles d'accès.
@@ -53,13 +60,6 @@ pub struct Route {
     pub tls_upstream: bool,
     /// Plusieurs machines répondent, une par connexion : aucune connexion n'est gardée.
     pub balanced: bool,
-}
-
-/// Identité portée par un certificat d'appareil vérifié.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceIdentity {
-    pub email: String,
-    pub name: String,
 }
 
 /// Ce que le gateway sait de la connexion d'où vient la requête.
@@ -125,6 +125,7 @@ pub struct Proxy {
     upstream_tls: Option<TlsConnector>,
     /// Noms secrets des en-têtes d'identité d'appareil (connecteur `authproxy` de Dex).
     device_headers: Option<DeviceHeaders>,
+    portal: Arc<Portal>,
     https_port: u16,
 }
 
@@ -283,6 +284,25 @@ fn set(headers: &mut HeaderMap, name: &'static str, value: &str) {
     }
 }
 
+/// En-têtes d'identité d'une personne connectée, les mêmes qu'avec oauth2-proxy.
+fn name_person(headers: &mut HeaderMap, person: &Person) {
+    for (names, value) in [
+        (["x-auth-request-user", "x-forwarded-user"], &person.id),
+        (["x-auth-request-email", "x-forwarded-email"], &person.email),
+        (
+            [
+                "x-auth-request-preferred-username",
+                "x-forwarded-preferred-username",
+            ],
+            &person.username,
+        ),
+    ] {
+        for name in names {
+            set(headers, name, value);
+        }
+    }
+}
+
 /// Résultat du forward-auth.
 enum SsoDecision {
     /// Session valide : en-têtes d'identité pour l'application, cookies rafraîchis.
@@ -300,6 +320,7 @@ impl Proxy {
         https_port: u16,
         root_ca_pem: Option<&str>,
         device_headers: Option<DeviceHeaders>,
+        portal: Arc<Portal>,
     ) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
@@ -315,6 +336,7 @@ impl Proxy {
             one_shot,
             upstream_tls,
             device_headers,
+            portal,
             https_port,
         }
     }
@@ -407,6 +429,24 @@ impl Proxy {
 
         let mut req = req;
         strip_identity(req.headers_mut());
+
+        match route.auth {
+            AuthMode::SignIn => {
+                let response = self.portal.answer(&req, conn.device.as_ref()).await;
+                return response.map(full);
+            }
+            AuthMode::Portal => {
+                let authority = format!("{host}{}", public_port_suffix(port));
+                match self.portal.admit(&req, &host, &authority) {
+                    Access::Allowed(person) => {
+                        hide_cookies(req.headers_mut());
+                        name_person(req.headers_mut(), &person);
+                    }
+                    Access::Answered(response) => return response.map(full),
+                }
+            }
+            AuthMode::Open | AuthMode::Sso(_) => {}
+        }
 
         // Session oauth2-proxy propre à chaque hôte : un cookie sur `.<tld>` est refusé par les
         // navigateurs (TLD non public), donc `/oauth2/*` est servi sur l'hôte protégé lui-même.

@@ -120,8 +120,7 @@ is retried after 1 to 30 seconds.
   `api.<namespace>` and `api.<namespace>.svc.cluster.local` resolve as they do on
   Kubernetes. A name leads to the machine itself, unless several may answer for it.
 - **Copies of a database.** `clone_from` names another environment of the project. `apply` fills
-  a database under a temporary name with `pg_dump` and `pg_restore`, inside the server's machine,
-  then renames it: the target exists complete or not at all, and the source is never locked. A
+  a database under a temporary name with `pg_dump` and `pg_restore`, then renames it: the target exists complete or not at all, and the source is never locked. A
   `CREATE DATABASE … TEMPLATE` would be faster but refuses a source with open connections.
 - **Replicas and updates.** [`rollout.rs`](src/engine/native/rollout.rs) compares the
   machines of an application with the wanted version, and says which ones to start and stop
@@ -147,21 +146,31 @@ is retried after 1 to 30 seconds.
   supervisor alone. Development caches are sparse disks that outlive the machine
   and go away with the application.
 - **Shared services.** They are the applications of the reserved `oasys-platform`
-  environment, which no manifest can name.
-- **PostgreSQL.** One server for every project, from the official image. It keeps its
+  environment, which no manifest can name. Those with a `service` in their specification run
+  on the Mac, without a machine ([`process.rs`](src/engine/native/process.rs)): the supervisor
+  starts the program in a [sandbox](src/engine/native/sandbox.sb) that leaves it its own files
+  and the loopback. It then opens the usual port on the Mac's address of the machines' network,
+  and relays the connections of the machines allowed to use the service, as their firewall would
+  have. That address only exists while a machine runs, and the relay waits for it. The process
+  outlives the supervisor, whose successor replaces it; a process identifier and its start time
+  tell it from any other. A service that still has a machine is moved by `apply`: its data is
+  copied to a new directory, opened there by a new server, then takes its place at once. Until
+  then a failure leaves the machine in charge.
+- **PostgreSQL.** One server for every project, compiled from the official
+  sources with OpenSSL linked in ([`build.sh`](services/postgres/build.sh)). It keeps its
   Kubernetes name, so `DATABASE_URL` is the same on both engines. TLS is mandatory, the superuser
-  only connects from inside the machine, and the same idempotent script as on
-  Kubernetes creates one role and one database per environment
-  ([`provision.rs`](src/provision.rs)). Its disk, `~/.oasys/native/data`, outlives the
-  machine: oasys-vmd gives it a journal, checks it before mounting it and unmounts it
-  before stopping. Without that journal the server does not start.
-- **Backups.** `pg_dump` and `pg_restore` run inside the machine and stream through
-  oasys-vmd. A restore fills a second database, locks the project out, saves the
-  current database, then swaps both names in one transaction. A failure before the
-  swap leaves the project's database as it was.
-- **Valkey.** Same image, configuration and accounts as on Kubernetes. The accounts live
-  next to the data; the file is replaced in one step, then flushed, so that a power cut
-  during a start loses none.
+  only connects through a socket that the owner of the Mac's session alone can open, and the
+  same idempotent script as on Kubernetes creates one role and one database per environment
+  ([`provision.rs`](src/provision.rs)). Its data is in `~/.oasys/native/data/postgres`. Leaving
+  a machine locks the projects out while every database is dumped, then restored.
+- **Backups.** `pg_dump` and `pg_restore` run next to the server, on the Mac. A restore fills a
+  second database, locks the project out, saves the current database, then swaps both names in
+  one transaction. A failure before the swap leaves the project's database as it was.
+- **Valkey.** Compiled from the official sources ([`build.sh`](services/valkey/build.sh)), with
+  the settings and accounts it has on Kubernetes. The accounts live next to the data, in
+  `~/.oasys/native/data/valkey`; the file is replaced in one step, then flushed, so that a power
+  cut during a start loses none. Leaving a machine pauses the writes of the projects, takes a
+  snapshot, and checks that the new server reads as many keys.
 - **Routes.** The specification lists the hosts of the environment. `oasys gateway serve`
   reads it every two seconds, apart from the cluster's Ingress, and opens one loopback
   relay per application port. The relay goes through oasys-vmd: the gateway needs no
@@ -169,16 +178,20 @@ is retried after 1 to 30 seconds.
 - **Logs.** oasys-vmd writes what each application prints to a file of the Mac, set aside
   at 10 MiB with one predecessor kept. `oasys native logs` merges and filters these files,
   without a log server; `native remove` deletes those of its environment.
-- **Sign-in.** A route with `sso = true` is only served to signed-in people
-  ([`sso.rs`](src/engine/native/sso.rs)). Pocket ID, Dex and oauth2-proxy are shared
-  services with the same configuration as on Kubernetes, but their own hosts,
-  `passkey.oasys` and `sso.oasys`: those of a cluster on the same Mac, which `kubectl`
-  depends on, stay its own. Dex only sends people back to the protected hosts of the
-  recorded environments, so a new one restarts it. Without oauth2-proxy the gateway
-  refuses protected routes. The gateway also gives each Pocket ID account its verified
-  `@mail.oasys` address within five seconds, the task of a CronJob on Kubernetes.
-  `native down` stops the data servers last: a Pocket ID that cannot sign off refuses to
-  start again for about a minute, which still happens after a crash.
+- **Sign-in.** A route with `sso = true` is only served to signed-in people. Pocket ID holds the
+  accounts and passkeys ([`sso.rs`](src/engine/native/sso.rs)); it is a service of the Mac, whose
+  sandbox also lets it reach PostgreSQL. The gateway holds the sessions, in place of the Dex and
+  oauth2-proxy of Kubernetes ([`portal.rs`](src/engine/native/portal.rs)): a protected site sends
+  the browser to `sso.oasys`, which asks Pocket ID or reads the device certificate, then sends it
+  back with a code that only this browser can use, once, on this site. Sessions are in
+  `~/.oasys/native/sessions.json`, with fingerprints in place of the cookies. They close within
+  five seconds of the account being disabled or the device revoked, but stay open while Pocket ID
+  is down. The application never sees these cookies. `passkey.oasys` and `sso.oasys` differ from
+  the hosts of a cluster on the same Mac, which `kubectl` depends on. The gateway also gives each
+  Pocket ID account its verified `@mail.oasys` address, the task of a CronJob on Kubernetes.
+  Pocket ID is compiled with [two changes](services/pocket-id/oasys.patch): it forgets the
+  registration of the process before it, which would otherwise block it for 90 seconds after a
+  crash, and goes on without the supervisor, which reads its output. It stops before PostgreSQL, and starts again if PostgreSQL changes port.
 - **Runners.** The supervisor listens to GitHub's scale sets itself, in place of ARC
   ([`github.rs`](src/engine/native/github.rs), [`runners.rs`](src/engine/native/runners.rs)):
   the connection goes out, so no port is open. Each job gets a machine of its own, where the
@@ -187,12 +200,16 @@ is retried after 1 to 30 seconds.
   GitHub confirms that it has no job. After a crash, GitHub refuses a new listener for a few
   minutes, and the engine tries again until then.
 - **Metrics.** The supervisor rewrites the list of applications to scrape in a file that the
-  shared Prometheus mounts and reads again by itself, so another project restarts nothing
-  ([`metrics.rs`](src/engine/native/metrics.rs)). The firewalls let it reach the declared ports,
-  and nothing else. The supervisor also sends it the consumption of the machines every 15
-  seconds, through oasys-vmd: the Mac opens no port for it.
-- **Missing.** Other shared services, dashboards and profiles are refused by name, never
-  ignored.
+  shared Prometheus reads again by itself, so another project restarts nothing
+  ([`metrics.rs`](src/engine/native/metrics.rs)). The sandbox of Prometheus cannot reach the
+  machines: it asks the supervisor, which reads the declared ports and paths, and nothing else,
+  through oasys-vmd ([`scrape.rs`](src/engine/native/scrape.rs)). The supervisor also sends it the
+  consumption of the machines every 15 seconds. Perses draws the figures, and its sandbox reaches
+  Prometheus alone ([`perses.rs`](src/engine/native/perses.rs)). Neither asks who is there: they
+  only listen on the loopback, and web pages of other origins cannot read them. Prometheus is
+  compiled with [one addition](services/prometheus/oasys.go), which lets it close its data when
+  Oasys has gone; Perses is the program its project publishes.
+- **Missing.** Other shared services and profiles are refused by name, never ignored.
 
 ## 3. Network and environment isolation
 

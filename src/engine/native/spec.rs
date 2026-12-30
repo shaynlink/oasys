@@ -1,6 +1,7 @@
 //! What an environment must run, compiled from its manifest: the only thing the supervisor reads.
 
 use super::metrics::MetricsSpec;
+use super::process::Service;
 use super::rollout::ScaleSpec;
 use super::runners::{self, RunnerSpec};
 use super::{postgres, valkey};
@@ -97,9 +98,9 @@ pub struct AppSpec {
     /// Only for a shared service.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub root: bool,
-    /// Gets the list of the applications to scrape. Only for the shared Prometheus.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub targets: bool,
+    /// Runs on the Mac, without a machine: neither `image` nor its size mean anything then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<Service>,
 }
 
 /// Directory of the machine holding the files of its specification.
@@ -116,10 +117,38 @@ pub enum Readiness {
 }
 
 impl AppSpec {
+    /// A service of the Mac, without its secrets and files.
+    pub fn on_mac(service: Service) -> Self {
+        Self {
+            image: String::new(),
+            command: Vec::new(),
+            env: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            env_from: Vec::new(),
+            cpus: 0,
+            memory_mib: 0,
+            readiness: None,
+            workspace: false,
+            caches: Vec::new(),
+            data: None,
+            files: BTreeMap::new(),
+            job: false,
+            root: false,
+            service: Some(service),
+        }
+    }
+
     /// Changes whenever the application has to restart to follow its specification.
     pub fn fingerprint(&self) -> String {
         let json = serde_json::to_vec(self).expect("a specification always serializes to JSON");
         hex::encode(Sha256::digest(json))
+    }
+
+    /// A variable that a service of the Mac cannot do without.
+    pub fn variable(&self, name: &str) -> anyhow::Result<String> {
+        self.variables()
+            .find_map(|(key, value)| (key == name).then_some(value))
+            .with_context(|| format!("variable {name} absente"))
     }
 
     /// Variables added to those of the image, by increasing priority.
@@ -347,7 +376,7 @@ fn compile_app(
         files: BTreeMap::new(),
         job: false,
         root: false,
-        targets: false,
+        service: None,
     })
 }
 

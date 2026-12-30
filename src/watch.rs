@@ -219,6 +219,7 @@ fn usage_summary(usage: Option<&[PodUsage]>) -> String {
 fn consumer_line(pod: &PodUsage) -> String {
     let cpu = pod.cpu.map_or("–".into(), |cpu| format!("{cpu:.2} cœurs"));
     let memory = match pod.memory {
+        Some(used) if pod.configured_memory == 0 => mib(used),
         Some(used) => format!("{} / {}", mib(used), mib(pod.configured_memory)),
         None => format!("{} attribués", mib(pod.configured_memory)),
     };

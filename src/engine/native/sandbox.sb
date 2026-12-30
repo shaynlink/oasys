@@ -1,0 +1,31 @@
+(version 1)
+(deny default)
+
+; The program itself, and what macOS needs to start any program.
+(allow process-fork)
+(allow process-exec file-map-executable (subpath (param "PROGRAM")))
+(allow file-map-executable (subpath "/usr/lib") (subpath "/System"))
+(allow file-read*
+    (literal "/")
+    (subpath (param "PROGRAM"))
+    (subpath "/usr/lib")
+    (subpath "/usr/share")
+    (subpath "/System")
+    (subpath "/private/var/db/timezone")
+    (literal "/dev/random")
+    (literal "/dev/urandom"))
+(allow file-read-metadata)
+(allow sysctl-read)
+
+; Its own files.
+(allow file-read* file-write* (subpath (param "DATA")) (subpath (param "RUN")))
+(allow file-read* file-write-data file-ioctl (literal "/dev/null"))
+
+; Its own processes, and the memory they share.
+(allow signal (target same-sandbox))
+(allow ipc-posix-shm* ipc-posix-sem* ipc-sysv*)
+
+; The Mac alone reaches it, and it reaches nothing.
+(allow network-bind network-inbound
+    (local ip "localhost:*")
+    (local unix-socket (subpath (param "RUN"))))

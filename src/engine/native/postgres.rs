@@ -1,13 +1,14 @@
-//! The PostgreSQL shared by every environment: one server from the official image, in a machine of
-//! its own, with one role and one database per environment.
+//! The PostgreSQL shared by every environment: one server, a process of the Mac built from the
+//! official sources, with one role and one database per environment.
 //!
 //! It is an ordinary application of the reserved `oasys-platform` environment, to which a manifest
 //! has no access. It answers under the name it has on Kubernetes, so `DATABASE_URL` is the same on
 //! both engines.
 
 use super::platform::Shell;
-use super::spec::{AppSpec, Readiness};
-use super::store::{Layout, app_key};
+use super::process::{Launch, Place, Service, write_private};
+use super::spec::{AppSpec, EnvironmentSpec};
+use super::store::{Layout, app_key, create_dir, remove};
 use super::{NativeEngine, ports};
 use crate::kube_client::OasysKubeClient;
 use crate::kube_target::project_context;
@@ -22,55 +23,69 @@ use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::ffi::OsString;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use time::OffsetDateTime;
 
 /// Name of the application, which makes `POSTGRES_HOST` resolve.
 pub const APP: &str = POSTGRES_CLUSTER;
-/// Same version as on Kubernetes. A data directory belongs to one major version: going to another
-/// takes a backup and a restore.
-const IMAGE: &str = "docker.io/library/postgres:17.6-bookworm";
-const DATA: &str = "/var/lib/postgresql/data";
-/// `PATH` of the image, whose clients are not in the usual directories.
-pub const PATH: &str = "PATH=/usr/lib/postgresql/17/bin:/usr/local/bin:/usr/bin:/bin";
+/// `PATH` of the image that ran the server before, whose clients are not in the usual directories.
+pub const MACHINE_PATH: &str = "PATH=/usr/lib/postgresql/17/bin:/usr/local/bin:/usr/bin:/bin";
+/// Directory with room for a dump in that machine: on its data disk.
+pub const MACHINE_TMPDIR: &str = "TMPDIR=/var/lib/postgresql/data";
 /// Database that exists before any other, from which the others are managed.
 const MAINTENANCE_DATABASE: &str = "postgres";
-const MEMORY_MIB: u64 = 768;
-const CPUS: u32 = 2;
-
-/// The certificate must belong to the server's user. Local connections come from this machine
-/// alone, through its socket; any other needs TLS and a password, and never is the superuser.
-const START: &str = r#"set -eu
-dir=/etc/oasys-postgres
-mkdir -p "$dir"
-printf '%s\n' "$TLS_CERT" > "$dir/server.crt"
-( umask 077; printf '%s\n' "$TLS_KEY" > "$dir/server.key" )
-printf '%s\n' \
-  'local all all trust' \
-  'hostssl all postgres all reject' \
-  'hostssl all all all scram-sha-256' > "$dir/pg_hba.conf"
-chown -R postgres:postgres "$dir"
-unset TLS_CERT TLS_KEY
-exec docker-entrypoint.sh postgres \
-  -c hba_file="$dir/pg_hba.conf" \
-  -c ssl=on -c ssl_cert_file="$dir/server.crt" -c ssl_key_file="$dir/server.key" \
-  -c shared_buffers=64MB -c work_mem=4MB -c max_connections=120
-"#;
-
+/// Through TCP, as the applications.
+pub const PROBE: &[&str] = &["pg_isready", "--quiet", "--host=127.0.0.1"];
+/// Local connections come from the owner of the Mac's session alone, through a socket nobody else
+/// can open; any other needs TLS and a password, and never is the superuser.
+const ACCESS: &str = "local all all trust
+hostssl all postgres all reject
+hostssl all all all scram-sha-256
+";
+/// How the data is written, for good. `C.UTF-8` comes with PostgreSQL: unlike the locales of macOS,
+/// no update changes the order of an index.
+const INITDB: [&str; 9] = [
+    "--username=postgres",
+    "--auth-local=trust",
+    "--auth-host=reject",
+    "--encoding=UTF8",
+    "--locale=C",
+    "--locale-provider=builtin",
+    "--builtin-locale=C.UTF-8",
+    "--data-checksums",
+    "--no-instructions",
+];
+const SETTINGS: [&str; 10] = [
+    "listen_addresses=127.0.0.1",
+    "unix_socket_permissions=0700",
+    "ssl=on",
+    "shared_buffers=64MB",
+    "work_mem=4MB",
+    "max_connections=120",
+    "timezone=UTC",
+    "log_timezone=UTC",
+    // The log already has the date.
+    "log_line_prefix=[%p] ",
+    "lc_messages=C",
+];
+const CERTIFICATE: &str = "TLS_CERT";
+const KEY: &str = "TLS_KEY";
+const PASSWORD: &str = "POSTGRES_PASSWORD";
 /// Fills `$1`, owned by `$2`, with a copy of the database `$3`, or with the dump read on stdin when
 /// `$3` is empty. The project's role creates everything
 /// but the extensions, which only the superuser may install, in a schema that may come from the
-/// dump. The dump goes through a file, on the data disk, because its contents are read twice.
+/// dump. The dump goes through a file because its contents are read twice.
 const RESTORE: &str = r#"set -eu
 database=$1
 owner=$2
 source=$3
-work=$(mktemp -d /var/lib/postgresql/data/oasys-restore.XXXXXX)
+work=$(mktemp -d "$TMPDIR/oasys-restore.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 if [ -n "$source" ]; then
-  pg_dump --username=postgres --format=custom --compress=lz4 --dbname="$source" --file="$work/dump"
+  pg_dump --username=postgres --format=custom --compress=gzip:1 --dbname="$source" --file="$work/dump"
 else
   cat > "$work/dump"
 fi
@@ -107,34 +122,95 @@ pub fn service(paths: &OasysPaths, password: &str) -> Result<AppSpec> {
 /// The server, with the certificate it presents and the password of its superuser.
 fn server(certificate: String, key: String, password: String) -> AppSpec {
     let secret = BTreeMap::from([
-        ("TLS_CERT".to_string(), certificate),
-        ("TLS_KEY".to_string(), key),
-        ("POSTGRES_PASSWORD".to_string(), password),
+        (CERTIFICATE.to_string(), certificate),
+        (KEY.to_string(), key),
+        (PASSWORD.to_string(), password),
     ]);
     AppSpec {
-        image: IMAGE.into(),
-        command: vec!["/bin/sh".into(), "-c".into(), START.into()],
-        // Not the root of the disk, which holds `lost+found`: `initdb` wants an empty directory.
-        env: BTreeMap::from([("PGDATA".to_string(), format!("{DATA}/pgdata"))]),
         secrets: BTreeMap::from([("server".to_string(), secret)]),
         env_from: vec!["server".into()],
-        cpus: CPUS,
-        memory_mib: MEMORY_MIB,
-        // Through TCP: while it initialises its data, the image runs a server on its socket only.
-        readiness: Some(Readiness::Command {
-            args: ["pg_isready", "--quiet", "--host=127.0.0.1"]
-                .map(String::from)
-                .to_vec(),
-            env: vec![PATH.into()],
-        }),
-        workspace: false,
-        files: BTreeMap::new(),
-        job: false,
-        root: false,
-        targets: false,
-        caches: Vec::new(),
-        data: Some(DATA.into()),
+        ..AppSpec::on_mac(Service::Postgres)
     }
+}
+
+/// Creates the data directory. It appears complete or not at all.
+fn initialise(place: &Place, password: &str) -> Result<()> {
+    let draft = place.data.with_extension("init");
+    remove(fs::remove_dir_all(&draft))?;
+    let password_file = place.run.join("password");
+    write_private(&password_file, password)?;
+    let output = Command::new(place.program.join("bin/initdb"))
+        .args(INITDB)
+        .arg("--pgdata")
+        .arg(&draft)
+        .arg("--pwfile")
+        .arg(&password_file)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env("PATH", "/usr/bin:/bin")
+        .output();
+    remove(fs::remove_file(&password_file))?;
+    let output = output.context("lancement de initdb")?;
+    if !output.status.success() {
+        bail!(
+            "initdb a échoué : {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    fs::rename(&draft, &place.data)?;
+    Ok(())
+}
+
+/// Writes the configuration of the server, and its data the first time.
+pub fn prepare(place: &Place, spec: &AppSpec, port: u16) -> Result<Launch> {
+    let variables = spec.variables().collect::<BTreeMap<_, _>>();
+    let variable = |name: &str| {
+        variables
+            .get(name)
+            .with_context(|| format!("PostgreSQL sans {name}"))
+    };
+    if !place.data.exists() {
+        initialise(place, variable(PASSWORD)?)?;
+    }
+    let file = |name: &str| place.run.join(name);
+    write_private(&file("server.crt"), variable(CERTIFICATE)?)?;
+    write_private(&file("server.key"), variable(KEY)?)?;
+    write_private(&file("pg_hba.conf"), ACCESS)?;
+    let setting = |name: &str, path: PathBuf| {
+        let mut setting = OsString::from(format!("{name}="));
+        setting.push(path);
+        setting
+    };
+    let settings = SETTINGS
+        .map(OsString::from)
+        .into_iter()
+        .chain([
+            format!("port={port}").into(),
+            setting("unix_socket_directories", place.run.clone()),
+            setting("ssl_cert_file", file("server.crt")),
+            setting("ssl_key_file", file("server.key")),
+            setting("hba_file", file("pg_hba.conf")),
+        ])
+        .flat_map(|setting| ["-c".into(), setting]);
+    Ok(Launch {
+        program: place.program.join("bin/postgres"),
+        args: ["-D".into(), place.data.clone().into_os_string()]
+            .into_iter()
+            .chain(settings)
+            .collect(),
+        env: Vec::new(),
+    })
+}
+
+pub fn client_environment(place: &Place, port: u16) -> Vec<(&'static str, OsString)> {
+    let mut path = place.program.join("bin").into_os_string();
+    path.push(":/usr/bin:/bin");
+    vec![
+        ("PATH", path),
+        ("PGHOST", place.run.clone().into_os_string()),
+        ("PGPORT", port.to_string().into()),
+        ("TMPDIR", place.run.clone().into_os_string()),
+    ]
 }
 
 /// What a database is filled with.
@@ -246,7 +322,7 @@ impl<'a> Postgres<'a> {
             return Ok(());
         }
         self.engine
-            .start_services(|| Ok(BTreeMap::from([(APP.to_string(), server)])))
+            .start_services(|_| Ok(BTreeMap::from([(APP.to_string(), server)])))
     }
 
     fn binding(&self, namespace: &str) -> Result<PostgresBinding> {
@@ -510,16 +586,151 @@ impl<'a> Postgres<'a> {
     pub fn forward(&self, namespace: &str, port: u16) -> Result<()> {
         let binding = self.binding(namespace)?;
         self.ready()?;
-        let machine = app_key(PLATFORM_NAMESPACE, APP);
-        let _relay = ports::relay_all(
-            self.layout,
-            vec![(ports::listen(port)?, machine, POSTGRES_PORT)],
-        )?;
+        let listener = ports::listen(port)?;
         println!("{}", binding.url("127.0.0.1", port));
         println!("ouvert sur ce Mac uniquement ; Ctrl-C ferme la connexion");
-        self.shell.runtime.block_on(tokio::signal::ctrl_c())?;
+        let Some(place) = self.shell.place(Backend::Postgres)? else {
+            let machine = app_key(PLATFORM_NAMESPACE, APP);
+            let _relay = ports::relay_all(self.layout, vec![(listener, machine, POSTGRES_PORT)])?;
+            return Ok(self.shell.runtime.block_on(tokio::signal::ctrl_c())?);
+        };
+        self.shell.runtime.block_on(async {
+            let listener = tokio::net::TcpListener::from_std(listener)?;
+            tokio::select! {
+                never = place.relay(listener, |client| client.is_loopback()) => match never {},
+                closed = tokio::signal::ctrl_c() => Ok(closed?),
+            }
+        })
+    }
+}
+
+/// A database to move, and its owner.
+struct Moved {
+    database: String,
+    owner: String,
+    dump: PathBuf,
+}
+
+impl NativeEngine<'_> {
+    /// Moves the server from its machine to the Mac.
+    pub(super) fn move_postgres(
+        &self,
+        platform: &EnvironmentSpec,
+        server: &AppSpec,
+    ) -> Result<bool> {
+        let postgres = Postgres::new(self)?;
+        let _lock = postgres.lock()?;
+        self.leave_machine(
+            platform,
+            Service::Postgres,
+            |draft| postgres.move_to(draft, server),
+            || postgres.shell.sql(&every_role("LOGIN")).map(drop),
+        )
+    }
+}
+
+impl Postgres<'_> {
+    /// Copies every role and database of the server to a new one, and returns where they are saved.
+    fn move_to(&self, draft: &Place, server: &AppSpec) -> Result<String> {
+        let saved = self
+            .paths
+            .root
+            .join("backups/native")
+            .join(PLATFORM_NAMESPACE)
+            .join(timestamp(OffsetDateTime::now_utc()));
+        self.shell
+            .sql(&close())
+            .context("fermeture des connexions")?;
+        let roles = self.shell.sql(ROLES).context("lecture des rôles")?;
+        create_dir(&saved)?;
+        write_private(&saved.join("roles.sql"), &roles)?;
+        let databases = self
+            .shell
+            .sql(DATABASES)?
+            .lines()
+            .filter_map(|row| row.split_once('\t'))
+            .map(|(database, owner)| Moved {
+                database: database.into(),
+                owner: owner.into(),
+                dump: saved.join(format!("{database}.dump")),
+            })
+            .collect::<Vec<_>>();
+        for moved in &databases {
+            self.dump(&moved.database, &moved.dump)
+                .with_context(|| format!("copie de {}", moved.database))?;
+        }
+
+        let log = self.layout.app_log(PLATFORM_NAMESPACE, APP);
+        let shell = Shell::to(self.layout, draft.clone())?;
+        let _process = shell.runtime.block_on(async {
+            let process = draft.start(server, &log).await?;
+            draft.wait_until_ready().await?;
+            anyhow::Ok(process)
+        })?;
+        shell.sql(&roles).context("création des rôles")?;
+        for moved in &databases {
+            shell
+                .fill(moved)
+                .with_context(|| format!("restauration de {}", moved.database))?;
+        }
+        Ok(format!("bases copiées ; sauvegarde : {}", saved.display()))
+    }
+}
+
+impl Shell<'_> {
+    fn fill(&self, moved: &Moved) -> Result<()> {
+        let Moved {
+            database, owner, ..
+        } = moved;
+        self.sql(&format!(
+            "CREATE DATABASE {database} OWNER {owner};
+REVOKE ALL ON DATABASE {database} FROM PUBLIC;
+"
+        ))?;
+        let args = [
+            "pg_restore",
+            "--username=postgres",
+            "--exit-on-error",
+            "--dbname",
+            database,
+        ]
+        .map(String::from);
+        let dump = tokio::fs::File::from_std(File::open(&moved.dump)?);
+        let mut output = tokio::io::sink();
+        let (code, stderr) = self.exec(Backend::Postgres, &args, dump, &mut output)?;
+        if code != 0 {
+            bail!("pg_restore a échoué (code {code}) : {}", stderr.trim());
+        }
         Ok(())
     }
+}
+
+/// Roles of the projects, with their passwords as the server keeps them.
+const ROLES: &str = "SELECT format('CREATE ROLE %I LOGIN PASSWORD %L CONNECTION LIMIT %s;', rolname, rolpassword, rolconnlimit)
+FROM pg_authid WHERE rolname <> 'postgres' AND rolname NOT LIKE 'pg\\_%' ORDER BY rolname;
+";
+
+/// Those of the projects, without what an interrupted copy may have left.
+const DATABASES: &str = "SELECT quote_ident(datname), quote_ident(pg_get_userbyid(datdba)) FROM pg_database
+WHERE NOT datistemplate AND datname NOT IN ('postgres') AND datname NOT LIKE 'oasys\\_%' ORDER BY datname;
+";
+
+/// Lets no project write any more: what is copied next is everything.
+fn close() -> String {
+    format!(
+        "{}SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+WHERE backend_type = 'client backend' AND pid <> pg_backend_pid();
+",
+        every_role("NOLOGIN")
+    )
+}
+
+fn every_role(option: &str) -> String {
+    format!(
+        "SELECT format('ALTER ROLE %I {option};', rolname) FROM pg_roles
+WHERE rolname <> 'postgres' AND rolname NOT LIKE 'pg\\_%' \\gexec
+"
+    )
 }
 
 /// Closes the connections of a project, whose applications would reconnect at once if they could.
@@ -574,37 +785,49 @@ fn replaced(suffix: &str) -> String {
     format!("oasys_replaced_{suffix}")
 }
 
-/// Sorts like the dates it stands for.
-fn timestamp(at: OffsetDateTime) -> String {
+/// Sorts like the dates it stands for. Down to the millisecond: two backups may follow at once.
+pub fn timestamp(at: OffsetDateTime) -> String {
     format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        "{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
         at.year(),
         u8::from(at.month()),
         at.day(),
         at.hour(),
         at.minute(),
-        at.second()
+        at.second(),
+        at.millisecond()
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
 
     #[test]
     fn the_server_keeps_its_secrets_out_of_its_command() {
-        let spec = server("CERT".into(), "KEY".into(), "hidden".into());
-        assert!(!spec.command.concat().contains("hidden"));
-        assert!(spec.variables().any(|(name, _)| name == "TLS_KEY"));
-        assert!(spec.data.is_some());
+        let home = tempfile::tempdir().unwrap();
+        let layout = Layout::new(&OasysPaths {
+            root: home.path().into(),
+        });
+        let place = Place::new(&layout, Service::Postgres);
+        create_dir(&place.run).unwrap();
+        create_dir(&place.data).unwrap();
+        let spec = server("CERT".into(), "hidden".into(), "hidden".into());
+        let launch = prepare(&place, &spec, 5000).unwrap();
+        let args = launch.args.join(&OsString::from(" "));
+        let args = args.to_str().unwrap();
+        assert!(args.contains("port=5000") && !args.contains("hidden"));
+        let mode = fs::metadata(place.run.join("server.key")).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
     fn only_tls_connections_come_from_outside() {
-        assert!(START.contains("hostssl all all all scram-sha-256"));
-        assert!(!START.contains("'host all"));
-        let reject = START.find("hostssl all postgres all reject").unwrap();
-        assert!(reject < START.find("hostssl all all all").unwrap());
+        let rules = ACCESS.lines().collect::<Vec<_>>();
+        assert!(rules.iter().all(|rule| !rule.starts_with("host ")));
+        assert_eq!(rules[1], "hostssl all postgres all reject");
+        assert!(SETTINGS.contains(&"listen_addresses=127.0.0.1"));
     }
 
     #[test]
@@ -638,7 +861,7 @@ mod tests {
     #[test]
     fn backups_sort_by_date() {
         let at = |seconds| timestamp(OffsetDateTime::from_unix_timestamp(seconds).unwrap());
-        assert_eq!(at(0), "19700101-000000");
+        assert_eq!(at(0), "19700101-000000-000");
         assert!(at(1_000_000_000) < at(1_700_000_000));
     }
 }

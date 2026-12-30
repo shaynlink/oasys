@@ -30,6 +30,30 @@ pub const POCKET_ID_DATABASE: &str = "pocketid";
 pub const DEX_CLIENT_ID: &str = "dex";
 /// Clé du secret de ce client dans `PlatformSecrets::oidc_clients`.
 pub const DEX_CLIENT_SECRET_KEY: &str = "pocket-id/dex";
+
+/// Un client OIDC de Pocket ID, sous un identifiant choisi par Oasys, donc stable.
+pub struct Client {
+    pub id: &'static str,
+    name: &'static str,
+    /// Clé de son secret dans `PlatformSecrets::oidc_clients`.
+    pub secret: &'static str,
+    pkce: bool,
+}
+
+/// Dex, sur le cluster.
+pub const DEX_CLIENT: Client = Client {
+    id: DEX_CLIENT_ID,
+    name: "Oasys (Dex)",
+    secret: DEX_CLIENT_SECRET_KEY,
+    pkce: false,
+};
+/// Le gateway, pour le moteur natif.
+pub const GATEWAY_CLIENT: Client = Client {
+    id: "oasys",
+    name: "Oasys",
+    secret: "pocket-id/gateway",
+    pkce: true,
+};
 /// Identifiant du connecteur Dex (apparaît dans les `sub` émis par Dex).
 pub const DEX_CONNECTOR_ID: &str = "passkey";
 
@@ -524,6 +548,8 @@ pub struct Account {
     pub email: String,
     #[serde(default)]
     pub email_verified: bool,
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 fn null_is_empty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -570,17 +596,28 @@ pub fn make_email_optional(
     Ok(())
 }
 
-/// Inscrit Dex comme client OIDC de Pocket ID (idempotent) : identifiant `dex`, callback de Dex,
-/// secret généré par Oasys. `send` transmet une requête à Pocket ID ; `dex` est l'issuer de Dex.
+/// Inscrit Dex comme client OIDC de Pocket ID ; `dex` est son issuer.
 pub fn ensure_dex_client(
     send: impl Fn(Request<Vec<u8>>) -> Result<(StatusCode, String)>,
     secrets: &PlatformSecrets,
     dex: &str,
 ) -> Result<()> {
+    ensure_client(send, secrets, &DEX_CLIENT, &dex_callback(dex))
+}
+
+/// Inscrit un client OIDC dans Pocket ID (idempotent), avec son adresse de retour et le secret
+/// généré par Oasys. `send` transmet une requête à Pocket ID.
+pub fn ensure_client(
+    send: impl Fn(Request<Vec<u8>>) -> Result<(StatusCode, String)>,
+    secrets: &PlatformSecrets,
+    client: &Client,
+    callback: &str,
+) -> Result<()> {
     let call = |method: Method, path: &str, body: Option<&Value>| {
         send(api_request(&secrets.pocket_id_api_key, method, path, body)?)
     };
-    let path = format!("/api/admin/clients/{DEX_CLIENT_ID}");
+    let id = client.id;
+    let path = format!("/api/admin/clients/{id}");
 
     // Pocket ID vient d'être (re)déployé : attendre qu'il réponde.
     let deadline = Instant::now() + Duration::from_secs(180);
@@ -601,33 +638,33 @@ pub fn ensure_dex_client(
     };
 
     let client_body = json!({
-        "id": DEX_CLIENT_ID,
-        "name": "Oasys (Dex)",
-        "callbackURLs": [dex_callback(dex)],
+        "id": id,
+        "name": client.name,
+        "callbackURLs": [callback],
         "isPublic": false,
-        "pkceEnabled": false,
+        "pkceEnabled": client.pkce,
         "skipConsent": true
     });
     match status {
         StatusCode::OK => {
             let (status, body) = call(Method::PUT, &path, Some(&client_body))?;
             if !status.is_success() {
-                bail!("Mise à jour du client Dex dans Pocket ID impossible : {status} {body}");
+                bail!("Mise à jour du client {id} dans Pocket ID impossible : {status} {body}");
             }
         }
         StatusCode::NOT_FOUND => {
             let (status, body) = call(Method::POST, "/api/admin/clients", Some(&client_body))?;
             if !status.is_success() {
-                bail!("Création du client Dex dans Pocket ID impossible : {status} {body}");
+                bail!("Création du client {id} dans Pocket ID impossible : {status} {body}");
             }
-            println!("    Pocket ID : client OIDC « {DEX_CLIENT_ID} » créé");
+            println!("    Pocket ID : client OIDC « {id} » créé");
         }
-        other => bail!("Pocket ID : lecture du client Dex impossible ({other})"),
+        other => bail!("Pocket ID : lecture du client {id} impossible ({other})"),
     }
 
     let (status, body) = call(Method::GET, &format!("{path}/secrets"), None)?;
     if !status.is_success() {
-        bail!("Pocket ID : lecture des secrets du client Dex impossible : {status} {body}");
+        bail!("Pocket ID : lecture des secrets du client {id} impossible : {status} {body}");
     }
     let listed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     let has_secret = listed
@@ -635,11 +672,11 @@ pub fn ensure_dex_client(
         .or_else(|| listed.get("data").and_then(Value::as_array))
         .is_some_and(|secrets| !secrets.is_empty());
     if !has_secret {
-        let secret = json!({"secret": secrets.oidc_client_secret(DEX_CLIENT_SECRET_KEY)?});
+        let secret = json!({"secret": secrets.oidc_client_secret(client.secret)?});
         let (status, body) = call(Method::POST, &format!("{path}/secrets"), Some(&secret))?;
         if !status.is_success() {
             bail!(
-                "Pocket ID : enregistrement du secret du client Dex impossible : {status} {body}"
+                "Pocket ID : enregistrement du secret du client {id} impossible : {status} {body}"
             );
         }
     }
@@ -695,6 +732,7 @@ mod tests {
             username: username.into(),
             email: email.into(),
             email_verified: false,
+            disabled: false,
         }
     }
 

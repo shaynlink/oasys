@@ -420,6 +420,11 @@ cargo install --path crates/oasys-csi --root ~/.oasys
 guest/kernel/build.sh
 guest/initfs/build.sh
 guest/build-images.sh
+services/perses/build.sh
+services/pocket-id/build.sh   # needs `brew install go pnpm`
+services/postgres/build.sh
+services/prometheus/build.sh  # needs `brew install go`
+services/valkey/build.sh
 export PATH="$HOME/.oasys/bin:$PATH"
 oasys cri up
 export KUBECONFIG=~/.oasys/cri/kubeconfig
@@ -441,10 +446,10 @@ the VM-less Darwin runtime with trusted code: it shares the host network.
 
 ### Native engine, without Kubernetes
 
-Each application of the manifest runs in a micro-VM managed by Oasys itself. This is the
-default. It covers applications, routes, tunnels, metrics, Linux runners, PostgreSQL and
-Valkey for now: a manifest that enables another shared service is refused with the list of
-what is missing.
+Each application of the manifest runs in a micro-VM managed by Oasys itself; the shared
+PostgreSQL, Valkey, Pocket ID, Prometheus and Perses run directly on the Mac. This is the default. It covers
+applications, routes, tunnels, metrics, Linux runners, PostgreSQL and Valkey for now: a
+manifest that enables another shared service is refused with the list of what is missing.
 
 ```hcl
 project "shop" {
@@ -485,7 +490,7 @@ database along.
 oasys native status              # state, address and restarts of each application
 oasys native logs                # what every application wrote, in one timeline
 oasys native logs shop-dev/api --since 10m --grep error -f
-oasys native down                # stop every VM until `up`, or the next sign-in
+oasys native down                # stop every VM and service until `up`, or the next sign-in
 oasys native up                  # start them again
 oasys native remove shop-dev     # stop one environment and delete its caches and logs
 ```
@@ -493,6 +498,14 @@ oasys native remove shop-dev     # stop one environment and delete its caches an
 A `postgres` block starts a PostgreSQL 17 server shared by all projects, with a role
 and a database for each environment, and gives `DATABASE_URL` to the applications.
 Databases are never deleted by `apply` or `native remove`.
+
+The server is a process of the Mac, without a VM, that `oasys upgrade` compiles from the
+official sources into `~/.oasys/services/postgres`. If yours still runs in a VM, the next
+`apply` of a project using it moves every database: their applications wait a few seconds,
+and a failure leaves the VM in charge. The dumps are kept in
+`~/.oasys/backups/native/oasys-platform/`, and the former disk stays where it is.
+Databases now sort text by Unicode code point (`C.UTF-8`), so `Zoé` comes before `abc`;
+ask for another order with `COLLATE`.
 
 ```bash
 oasys native postgres list                      # databases and their size
@@ -503,12 +516,15 @@ oasys native postgres forward shop-dev          # prints a URL for psql or a GUI
 oasys native postgres drop shop-dev             # after `native remove`, with a last backup
 ```
 
-A backup is a `pg_dump` file and is not encrypted. Extensions are those of the official
-image (`pgcrypto`, `citext`, `pg_trgm`…): `pgvector`, present on Kubernetes, is not.
+A backup is a `pg_dump` file and is not encrypted. Extensions are those that come
+with PostgreSQL (`pgcrypto`, `citext`, `pg_trgm`…): `pgvector`, present on Kubernetes, is not.
 
 A `valkey` block starts a Valkey server shared the same way, and gives `REDIS_URL` and
 `REDIS_KEY_PREFIX`. An environment reaches the keys under its prefix and no others.
-They survive restarts, but Oasys does not back them up.
+They survive restarts, but Oasys does not back them up. This server is a process of the Mac
+too, and `apply` moves the keys of one that still runs in a VM the same way. `oasys plan`
+announces such a move, and any project with a database or a sign-in brings along the servers
+still in a VM, even those no project uses any more.
 
 `route`, `routes` and `router` hosts are served by `oasys gateway serve`, next to those
 of a cluster if there is one. The gateway finds them within two seconds of `apply`. A
@@ -526,15 +542,19 @@ app "admin" {
 }
 ```
 
-The first `apply` that needs it starts Pocket ID, Dex and oauth2-proxy, in three more
-VMs that use about 1 GB together. Create the first account on
-`https://passkey.oasys/signup/setup`, with a passkey; one sign-in then opens every
-protected site. Leave the email empty: Oasys gives each account its own
-`<username>@mail.oasys` address, and puts it back if someone changes it. `oasys device
-enroll` works too. The application receives `X-Forwarded-User` and `X-Forwarded-Email`,
-which a visitor cannot forge through the gateway. A port opened by `network.local`
-bypasses the sign-in. Accounts are separate from those of a cluster, and Oasys does not
-back them up. The Kubernetes engine refuses `sso = true`.
+The first `apply` that needs it starts Pocket ID, a process of the Mac that `oasys upgrade`
+compiles (`brew install go pnpm` first) and that keeps its accounts in the shared PostgreSQL.
+Create the first account on `https://passkey.oasys/signup/setup`, with a passkey; one sign-in
+then opens every protected site for seven days. The form asks for no email: Oasys gives each account
+its own `<username>@mail.oasys` address, and puts it back if someone changes it. `oasys device
+enroll` works too. Open
+`/oauth2/sign_out` on any of these sites to sign out of all of them. The application receives
+`X-Forwarded-User` (the identifier of the account in Pocket ID), `X-Forwarded-Email` and
+`X-Forwarded-Preferred-Username`, which a visitor cannot forge through the gateway. If your
+sign-in still runs in VMs, with Dex and oauth2-proxy, the next `apply` of a protected project
+replaces them: accounts and passkeys stay, and everyone signs in again once. A port opened by
+`network.local` bypasses the sign-in. Accounts are separate from those of a cluster, and
+Oasys does not back them up. The Kubernetes engine refuses `sso = true`.
 
 A `runner` takes the jobs of GitHub Actions that ask for `runs-on: <name>`:
 
@@ -577,16 +597,21 @@ app "api" {
 }
 ```
 
-The first one starts a Prometheus shared by all projects, in a VM of up to 512 MiB, which keeps
-15 days of figures, or 4 GB. It also receives the CPU time, memory and energy of every VM, jobs of
-runners included, under `oasys_vm_*` names. It is only open to the Mac:
+The first one starts a Prometheus and a Perses shared by all projects, directly on the Mac.
+Prometheus keeps 15 days of figures, or 4 GB. It also receives the CPU time, memory and energy of
+every VM, jobs of runners included, and of the services of the Mac, under `oasys_vm_*` names. Both
+are only open to the Mac:
 
 ```bash
-oasys native metrics             # which applications answer, and links to the graphs
+oasys native metrics             # which applications answer, and the address of the dashboard
 ```
 
-Series have a `namespace` and an `app` label. There is no Grafana on this engine, and
-`profiles = true` is refused.
+Series have a `namespace` and an `app` label. The dashboard of the project `oasys` in Perses is
+written again at every start: create yours in another project, they are kept. Its pages stay blank
+in a browser that believes the Mac is offline. `profiles = true` is refused.
+
+A Prometheus that ran in a VM is replaced by an empty one; the disk of the old one stays in
+`~/.oasys/native`.
 
 `oasys dev` shows what the applications write, on both engines. After a failed build it
 waits for a change, or 30 seconds, before trying again.

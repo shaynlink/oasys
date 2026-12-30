@@ -1,6 +1,8 @@
 //! Routes of the native environments, as `oasys gateway serve` follows them.
 
+use super::pocket_id;
 use super::ports::{Destination, accept, listen};
+use super::process::Place;
 use super::spec::RouteSpec;
 use super::sso::{self, AccountDirectory};
 use super::store::{Layout, app_key};
@@ -8,7 +10,7 @@ use crate::platform::PLATFORM_NAMESPACE;
 use crate::state::OasysPaths;
 use anyhow::Result;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use tokio::task::JoinHandle;
 
 /// A host name and the application it leads to.
@@ -22,12 +24,21 @@ pub struct NativeRoute {
     pub balanced: bool,
 }
 
+/// Who says whether people are signed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Judge {
+    /// The gateway itself.
+    Gateway,
+    /// oauth2-proxy, until an `apply` replaces the sign-in of an earlier Oasys.
+    Proxy(SocketAddr),
+}
+
 /// What the gateway has to know of this engine.
 pub struct NativeTable {
     /// Every route, with the address that answers for it.
     pub routes: Vec<(SocketAddr, NativeRoute)>,
-    /// oauth2-proxy, which says who is signed in.
-    pub judge: Option<SocketAddr>,
+    /// Who says whether people are signed in.
+    pub judge: Option<Judge>,
     pub accounts: Option<AccountDirectory>,
 }
 
@@ -85,17 +96,34 @@ impl NativeRoutes {
         let platform = self.layout.environment(PLATFORM_NAMESPACE)?;
         for route in self.list()? {
             let spec = &route.spec;
-            let address = self.relay(&mut relays, &route.namespace, &spec.app, spec.port)?;
-            if spec.app == sso::POCKET_ID
+            let service = platform
+                .as_ref()
+                .filter(|_| route.namespace == PLATFORM_NAMESPACE)
+                .and_then(|platform| platform.apps.get(&spec.app)?.service);
+            let address = match service {
+                // Port 0 answers nobody: the service has never started yet.
+                Some(service) => SocketAddr::from((
+                    Ipv4Addr::LOCALHOST,
+                    Place::new(&self.layout, service).port().unwrap_or(0),
+                )),
+                None => self.relay(&mut relays, &route.namespace, &spec.app, spec.port)?,
+            };
+            if spec.app == pocket_id::APP
                 && let Some(platform) = &platform
             {
-                table.accounts = AccountDirectory::new(platform, address);
+                table.accounts = AccountDirectory::new(platform, address)
+                    .filter(|directory| directory.address.port() != 0);
             }
             table.routes.push((address, route));
         }
-        if platform.is_some_and(|platform| platform.apps.contains_key(sso::PROXY)) {
-            let judge = self.relay(&mut relays, PLATFORM_NAMESPACE, sso::PROXY, sso::PROXY_PORT)?;
-            table.judge = Some(judge);
+        if let Some(platform) = platform {
+            if sso::in_gateway(&platform.apps) {
+                table.judge = Some(Judge::Gateway);
+            } else if platform.apps.contains_key(sso::PROXY) {
+                let proxy =
+                    self.relay(&mut relays, PLATFORM_NAMESPACE, sso::PROXY, sso::PROXY_PORT)?;
+                table.judge = Some(Judge::Proxy(proxy));
+            }
         }
         self.relays = relays;
         Ok(table)
