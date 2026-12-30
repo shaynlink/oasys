@@ -2,14 +2,16 @@
 //! on its socket with their status. Environments are files; whatever writes them has nothing to say
 //! to this process, which catches up by itself.
 
+use super::mac::{self, MacSpec};
 use super::machine::{App, Host, ensure_vmd};
 use super::metrics::{self, report, targets, write_targets};
 use super::network::{Policy, hosts, ruleset};
-use super::ports::probe;
-use super::process::Place;
+use super::ports::{http_status_on_mac, probe, probe_http};
+use super::process::{Place, exit_code, listen, relay};
 use super::rollout::{Slot, application, machine_name};
 use super::runners::{End, Order, Pool, Record, declared};
 use super::scrape::Sources;
+use super::shield::Shield;
 use super::spec::{EnvironmentSpec, Readiness};
 use super::store::{AppStatus, Layout, Phase, Status, app_key, current_build};
 use crate::config::EgressPolicy;
@@ -25,7 +27,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 const TICK: Duration = Duration::from_millis(500);
 /// After a failure that prevents everything, such as a network macOS has not released yet.
@@ -76,11 +78,63 @@ impl Board {
             detail,
             restarts,
             address: app.address.to_string(),
+            ports: same_version.map_or_else(BTreeMap::new, |p| p.ports.clone()),
         };
         if previous != Some(&next) {
             eprintln!("{key} : {:?} {}", next.phase, next.detail);
             status.apps.insert(key, next);
         }
+    }
+}
+
+impl Board {
+    /// Where an application that runs on the Mac listens, once it has started.
+    fn open(&self, app: &App, ports: &BTreeMap<u16, u16>) {
+        if let Some(status) = self.lock().apps.get_mut(&app.key()) {
+            status.ports.clone_from(ports);
+        }
+    }
+
+    /// Whether the application is ready, after a check. `missed` counts those that failed in a row.
+    fn judge(&self, app: &App, check: Result<()>, missed: &mut u32) -> bool {
+        match check {
+            Ok(()) => {
+                *missed = 0;
+                self.set(app, Phase::Ready, "");
+            }
+            Err(error) => {
+                *missed += 1;
+                if *missed >= MISSED_CHECKS || !self.is_ready(app) {
+                    self.set(app, Phase::Running, format!("{error:#}"));
+                }
+            }
+        }
+        self.is_ready(app)
+    }
+
+    /// Where machines find the applications of an environment that run on the Mac.
+    fn relayed(
+        &self,
+        namespace: &str,
+        environment: &EnvironmentSpec,
+        addresses: &Addresses,
+        gateway: Ipv4Addr,
+    ) -> BTreeMap<SocketAddrV4, SocketAddrV4> {
+        let status = self.lock();
+        let mut relayed = BTreeMap::new();
+        for app in environment.apps.keys() {
+            let Some(status) = status.apps.get(&app_key(namespace, app)) else {
+                continue;
+            };
+            let address = addresses[&(namespace.to_string(), app.clone())];
+            relayed.extend(status.ports.iter().map(|(port, local)| {
+                (
+                    SocketAddrV4::new(address, *port),
+                    SocketAddrV4::new(gateway, *local),
+                )
+            }));
+        }
+        relayed
     }
 }
 
@@ -103,11 +157,11 @@ struct Supervised {
 enum Access {
     /// Firewall of its machine.
     Ruleset(String),
-    /// Machines let in to a service of the Mac.
+    /// Machines let in to a program of the Mac.
     Clients(Vec<Ipv4Addr>),
 }
 
-/// A machine that should run, or a service of the Mac.
+/// A machine that should run, or a program of the Mac.
 struct Wanted {
     app: App,
     access: Access,
@@ -383,6 +437,9 @@ impl Supervisor {
                 let machines = self.endpoints(namespace, app, environment, &addresses);
                 balanced.insert(address, machines);
             }
+            let relayed = self
+                .board
+                .relayed(namespace, environment, &addresses, host.gateway());
             let hosts = hosts(visible(namespace, environment, &addresses, &shared), public);
             self.layout.write_hosts(namespace, &hosts)?;
             for (name, spec) in &environment.apps {
@@ -405,6 +462,7 @@ impl Supervisor {
                         host.gateway(),
                     );
                     policy.balanced.clone_from(&balanced);
+                    policy.relayed.clone_from(&relayed);
                     let app = App {
                         namespace: namespace.clone(),
                         fingerprint: fingerprint.clone(),
@@ -419,6 +477,7 @@ impl Supervisor {
                                     .port()
                                     .map_or_else(Vec::new, |port| policy.clients_of(port)),
                             ),
+                            None if spec.mac.is_some() => Access::Clients(policy.peers),
                             None => Access::Ruleset(ruleset(&policy, host.gateway())),
                         },
                         runner: None,
@@ -659,6 +718,7 @@ fn policy(
             .collect(),
         clients: BTreeMap::new(),
         balanced: BTreeMap::new(),
+        relayed: BTreeMap::new(),
     };
     // The Mac is not a peer: only the ports of its services are open.
     let services = environment
@@ -679,18 +739,31 @@ fn policy(
     policy
 }
 
-/// Machines of applications removed, or moved to the Mac, while no supervisor was running.
+/// Machines of applications removed, or moved to the Mac, while no supervisor was running. The
+/// reverse too.
 async fn remove_orphans(host: &Host, wanted: &BTreeMap<String, Wanted>) -> Result<()> {
     for key in host.machines().await? {
         if wanted
             .get(&key)
-            .is_some_and(|wanted| wanted.app.spec.service.is_none())
+            .is_some_and(|wanted| wanted.app.spec.has_machine())
         {
             continue;
         }
         host.stop_surely(&key).await;
         if let Some((namespace, name)) = key.split_once('.') {
             host.forget(namespace, name)?;
+        }
+    }
+    for (namespace, name) in mac::recorded(host.layout())? {
+        let wanted = wanted.get(&app_key(&namespace, &name));
+        if wanted.is_some_and(|wanted| wanted.app.spec.mac.is_some()) {
+            continue;
+        }
+        mac::Home::new(host.layout(), &namespace, &name)
+            .stop()
+            .await?;
+        if wanted.is_none() {
+            host.forget(&namespace, &name)?;
         }
     }
     Ok(())
@@ -772,17 +845,90 @@ async fn supervise(
 }
 
 async fn stop_surely(host: &Host, app: &App) {
-    let Some(service) = app.spec.service else {
-        return host.stop_surely(&app.key()).await;
-    };
-    stop_on_mac(&Place::new(host.layout(), service), app).await;
+    if app.spec.mac.is_some() {
+        let home = mac::Home::new(host.layout(), &app.namespace, &app.name);
+        stop_on_mac(app, || home.stop()).await;
+    } else if let Some(service) = app.spec.service {
+        let place = Place::new(host.layout(), service);
+        stop_on_mac(app, || place.stop()).await;
+    } else {
+        host.stop_surely(&app.key()).await;
+    }
 }
 
-async fn stop_on_mac(place: &Place, app: &App) {
-    while let Err(error) = place.stop().await {
+async fn stop_on_mac<S: Future<Output = Result<()>>>(app: &App, stop: impl Fn() -> S) {
+    while let Err(error) = stop().await {
         eprintln!("{} : arrêt impossible, nouvel essai : {error:#}", app.key());
         tokio::time::sleep(RETRY).await;
     }
+}
+
+/// Runs an application on the Mac once, until it ends by itself, and returns its exit code.
+async fn run_app_on_mac(
+    host: &Host,
+    app: &App,
+    mac: &MacSpec,
+    board: &Board,
+    access: watch::Receiver<Access>,
+) -> Result<i32> {
+    board.set(app, Phase::Starting, "processus en démarrage");
+    let layout = host.layout();
+    let mut relays = JoinSet::new();
+    let reaches = mac::open(layout, mac, &mut relays).await?;
+    let log = layout.app_log(&app.namespace, &app.name);
+    let home = mac::Home::new(layout, &app.namespace, &app.name);
+    let ports = mac::free_ports(mac)?;
+    let mut shield = Shield::raise(ports.values().copied(), host.gateway())?;
+    let mut child = home.start(app, mac, &ports, &reaches, &log).await?;
+    board.open(app, &ports);
+    for local in ports.values().copied() {
+        let (name, access) = (app.key(), access.clone());
+        let address = SocketAddrV4::new(host.gateway(), local);
+        relays.spawn(async move {
+            let listener = listen(&name, address).await;
+            match relay(&name, listener, || Ok(local), lets_in(access)).await {}
+        });
+    }
+    let readiness = match &app.spec.readiness {
+        Some(Readiness::Http(request)) => Some(request),
+        Some(Readiness::Command { .. }) => bail!("cette sonde demande une VM"),
+        None => None,
+    };
+    match readiness {
+        Some(_) => board.set(app, Phase::Running, "pas encore prête"),
+        None => board.set(app, Phase::Ready, ""),
+    }
+    let period = readiness.map_or(1, |request| request.period_seconds.into());
+    let mut checks = tokio::time::interval(Duration::from_secs(period));
+    checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut addresses = tokio::time::interval(TICK);
+    addresses.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut missed = 0;
+    loop {
+        tokio::select! {
+            status = child.wait() => return Ok(exit_code(status?)),
+            _ = addresses.tick() => shield.follow()?,
+            _ = checks.tick() => {
+                if mac::has_moved(layout, &reaches) {
+                    bail!("un service partagé a changé de port");
+                }
+                if let Some(request) = readiness {
+                    let check = probe_http(request, |port, request| {
+                        let local = ports.get(&port).copied();
+                        async move {
+                            http_status_on_mac(local.context("port non déclaré")?, request).await
+                        }
+                    });
+                    board.judge(app, check.await, &mut missed);
+                }
+            }
+        }
+    }
+}
+
+/// Whether an address may use a program of the Mac.
+fn lets_in(access: watch::Receiver<Access>) -> impl Fn(Ipv4Addr) -> bool {
+    move |client| matches!(&*access.borrow(), Access::Clients(clients) if clients.contains(&client))
 }
 
 /// Runs a service of the Mac once, until it ends by itself, and returns its exit code.
@@ -796,8 +942,6 @@ async fn run_on_mac(
     board.set(app, Phase::Starting, "processus en démarrage");
     let log = host.layout().app_log(&app.namespace, &app.name);
     let mut process = place.start(&app.spec, &log).await?;
-    let allowed =
-        |client| matches!(&*access.borrow(), Access::Clients(clients) if clients.contains(&client));
     let upstream = process.upstream;
     let watch = async {
         let mut probes = tokio::time::interval(Duration::from_secs(COMMAND_PERIOD));
@@ -805,28 +949,18 @@ async fn run_on_mac(
         let mut missed = 0;
         loop {
             probes.tick().await;
-            match place.probe().await {
-                Ok(()) => {
-                    missed = 0;
-                    board.set(app, Phase::Ready, "");
-                }
-                Err(error) => {
-                    missed += 1;
-                    if missed >= MISSED_CHECKS || !board.is_ready(app) {
-                        board.set(app, Phase::Running, format!("{error:#}"));
-                        probes.reset_after(TICK);
-                    }
-                }
+            if !board.judge(app, place.probe().await, &mut missed) {
+                probes.reset_after(TICK);
             }
             // Another start leads to the new port.
             if place.upstream_port().is_ok_and(|port| port != upstream) {
-                stop_on_mac(place, app).await;
+                stop_on_mac(app, || place.stop()).await;
             }
         }
     };
     tokio::select! {
         code = process.wait() => code,
-        never = place.serve(host.gateway(), allowed) => match never {},
+        never = place.serve(host.gateway(), lets_in(access)) => match never {},
         () = watch => bail!("surveillance interrompue"),
     }
 }
@@ -849,6 +983,9 @@ async fn run(
     if let Some(service) = app.spec.service {
         let place = Place::new(host.layout(), service);
         return run_on_mac(host, app, &place, board, access).await;
+    }
+    if let Some(mac) = &app.spec.mac {
+        return run_app_on_mac(host, app, mac, board, access).await;
     }
     let rules = rules_of(&access.borrow_and_update())?;
     if host.is_running(app).await? {
@@ -885,18 +1022,8 @@ async fn run(
             }
             _ = probes.tick(), if readiness.is_some() => {
                 if let Some(readiness) = readiness {
-                    match probe(&host.vmd, &app.key(), readiness).await {
-                        Ok(()) => {
-                            missed = 0;
-                            board.set(app, Phase::Ready, "");
-                        }
-                        Err(error) => {
-                            missed += 1;
-                            if missed >= MISSED_CHECKS || !board.is_ready(app) {
-                                board.set(app, Phase::Running, format!("{error:#}"));
-                            }
-                        }
-                    }
+                    let check = probe(&host.vmd, &app.key(), readiness).await;
+                    board.judge(app, check, &mut missed);
                 }
             }
             _ = log_checks.tick() => {

@@ -7,8 +7,17 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-/// `/etc/hosts` of every machine of an environment: applications answer to the names Kubernetes
-/// would give them. Each one comes as its namespace, its name and its address. `public` are the
+/// The names Kubernetes would give an application.
+pub fn names(namespace: &str, app: &str) -> [String; 4] {
+    [
+        app.to_string(),
+        format!("{app}.{namespace}"),
+        format!("{app}.{namespace}.svc"),
+        format!("{app}.{namespace}.svc.cluster.local"),
+    ]
+}
+
+/// `/etc/hosts` of every machine of an environment. Each one comes as its namespace, its name and its address. `public` are the
 /// hosts that applications serve themselves, certificate included.
 pub fn hosts<'a>(
     apps: impl IntoIterator<Item = (&'a str, &'a str, Ipv4Addr)>,
@@ -16,10 +25,7 @@ pub fn hosts<'a>(
 ) -> String {
     let mut out = String::from("127.0.0.1 localhost\n::1 localhost\n");
     for (namespace, app, address) in apps {
-        let _ = writeln!(
-            out,
-            "{address} {app} {app}.{namespace} {app}.{namespace}.svc {app}.{namespace}.svc.cluster.local"
-        );
+        let _ = writeln!(out, "{address} {}", names(namespace, app).join(" "));
     }
     for (host, address) in public {
         let _ = writeln!(out, "{address} {host}");
@@ -40,6 +46,9 @@ pub struct Policy {
     /// Addresses standing for several machines, each connection going to one of them at random.
     /// None is ever without a machine.
     pub balanced: BTreeMap<Ipv4Addr, Vec<Ipv4Addr>>,
+    /// Ports of the applications that run on the Mac, each with the one that leads there. No machine
+    /// has their addresses.
+    pub relayed: BTreeMap<SocketAddrV4, SocketAddrV4>,
 }
 
 impl Policy {
@@ -50,12 +59,18 @@ impl Policy {
     }
 }
 
-/// Table that spreads connections, on the side of the client: nothing stands between machines.
-fn balancing(balanced: &BTreeMap<Ipv4Addr, Vec<Ipv4Addr>>) -> String {
-    if balanced.is_empty() {
-        return String::new();
-    }
-    let rules = balanced
+/// Table that leads connections where the application is, on the side of the client: it spreads them
+/// over the machines that share an address, and nothing stands in between.
+fn leading(policy: &Policy) -> String {
+    let relayed = policy.relayed.iter().map(|(address, relay)| {
+        format!(
+            "    ip daddr {} tcp dport {} dnat to {relay}\n",
+            address.ip(),
+            address.port()
+        )
+    });
+    let rules = policy
+        .balanced
         .iter()
         .map(|(address, machines)| {
             let map = (0..)
@@ -68,7 +83,11 @@ fn balancing(balanced: &BTreeMap<Ipv4Addr, Vec<Ipv4Addr>>) -> String {
                 machines.len()
             )
         })
+        .chain(relayed)
         .collect::<String>();
+    if rules.is_empty() {
+        return rules;
+    }
     format!(
         "table ip oasys-balance {{\n  chain output {{\n    type nat hook output priority -100; policy accept;\n{rules}  }}\n}}\n\n"
     )
@@ -99,9 +118,11 @@ pub fn ruleset(policy: &Policy, gateway: Ipv4Addr) -> String {
             } else {
                 String::new()
             };
+            // Once translated: the firewall comes after.
             let services = policy
                 .services
                 .iter()
+                .chain(policy.relayed.values())
                 .map(|service| {
                     format!(
                         "    ip daddr {} tcp dport {} accept\n",
@@ -118,7 +139,7 @@ pub fn ruleset(policy: &Policy, gateway: Ipv4Addr) -> String {
     };
     format!(
         "flush ruleset\n\ntable inet oasys-native {{\n  chain input {{\n    type filter hook input priority 0; policy drop;\n    ct state established,related accept\n    iifname \"lo\" accept\n    ip saddr {{ {gateway}, {peers} }} accept\n{clients}  }}\n  chain output {{\n    type filter hook output priority 0; policy accept;\n{out}  }}\n}}\n\n{}{}",
-        balancing(&policy.balanced),
+        leading(policy),
         render_loopback_table(gateway)
     )
 }
@@ -213,5 +234,20 @@ mod tests {
         // An empty set would be a syntax error, and leave the machine without a firewall.
         server.clients.insert(5432, Vec::new());
         assert!(!ruleset(&server, GATEWAY).contains("dport 5432"));
+    }
+
+    #[test]
+    fn an_application_of_the_mac_is_found_at_its_own_address() {
+        let relay = SocketAddrV4::new(GATEWAY, 50080);
+        let policy = Policy {
+            peers: vec![API, WEB],
+            egress: EgressPolicy::Deny,
+            relayed: BTreeMap::from([(SocketAddrV4::new(API, 8080), relay)]),
+            ..Default::default()
+        };
+        let rules = ruleset(&policy, GATEWAY);
+        assert!(rules.contains("ip daddr 10.245.0.2 tcp dport 8080 dnat to 10.245.0.1:50080\n"));
+        // The firewall sees the translated address.
+        assert!(rules.contains("ip daddr 10.245.0.1 tcp dport 50080 accept\n"));
     }
 }

@@ -1,5 +1,6 @@
 //! Logs and periodic snapshots of the native engine, for `oasys watch`.
 
+use super::mac;
 use super::process::{self, Place, Service};
 use super::store::{AppStatus, Layout, Phase, SUPERVISOR, Status, VMD, app_key};
 use crate::cri_infra::daemon_pid;
@@ -95,11 +96,11 @@ fn pod_state(app: &AppStatus) -> PodState {
     }
 }
 
-/// What a machine, or a service of the Mac, has used so far.
+/// What a machine, or a program of the Mac, has used so far.
 pub struct Machine {
     /// `app_key` of its application.
     pub key: String,
-    /// Zero for a service of the Mac, which has no size of its own.
+    /// Zero for a program of the Mac, which has no size of its own.
     pub configured_memory: u64,
     pub stats: VmStats,
 }
@@ -113,7 +114,7 @@ impl Machine {
 }
 
 pub async fn machines(layout: &Layout, vmd: &VmdClient) -> Result<Vec<Machine>> {
-    let mut machines = services(layout);
+    let mut machines = programs(layout)?;
     for vm in vmd.list_vms(HashMap::new()).await? {
         let Some(spec) = vm.spec else { continue };
         // Being created or deleted: nothing to measure.
@@ -129,11 +130,17 @@ pub async fn machines(layout: &Layout, vmd: &VmdClient) -> Result<Vec<Machine>> 
     Ok(machines)
 }
 
-fn services(layout: &Layout) -> Vec<Machine> {
+/// Those that run on the Mac.
+fn programs(layout: &Layout) -> Result<Vec<Machine>> {
     let services = Service::ALL.into_iter().filter_map(|service| {
-        let used = process::usage(Place::new(layout, service).running()?)?;
+        let pid = Place::new(layout, service).running()?;
+        Some((app_key(PLATFORM_NAMESPACE, service.app()), pid))
+    });
+    let programs = services.chain(mac::running(layout)?);
+    let measured = programs.filter_map(|(key, pid)| {
+        let used = process::usage(pid)?;
         Some(Machine {
-            key: app_key(PLATFORM_NAMESPACE, service.app()),
+            key,
             configured_memory: 0,
             stats: VmStats {
                 timestamp_ns: i64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos())
@@ -144,7 +151,7 @@ fn services(layout: &Layout) -> Vec<Machine> {
             },
         })
     });
-    services.collect()
+    Ok(measured.collect())
 }
 
 async fn usage(layout: &Layout, counters: &mut HashMap<String, Counters>) -> Result<Vec<PodUsage>> {

@@ -482,6 +482,40 @@ The machines are named `api`, `api.2`, and so on; `oasys native logs shop-dev/ap
 merges their logs, `shop-dev/api.2` shows one. If a new version never gets ready, the
 update stops there and the machines left keep serving the previous one.
 
+An application under development can also run directly on the Mac, without a VM:
+
+```hcl
+app "api" {
+  runtime = "mac"                # "linux", the default, runs the image in a VM
+  image   = "rust:1.98-slim"     # only used by "linux"
+  port    = 8080
+  env     = { PORT = "8080", CARGO_TARGET_DIR = "/cache/target", WEB = "http://web:5173" }
+
+  dev {
+    sync   = "."
+    caches = [{ name = "build", mount_path = "/cache" }]
+    build  = ["cargo", "build"]
+    run    = ["/cache/target/debug/api"]
+  }
+}
+```
+
+It needs a `dev` block: Oasys runs its commands with the programs installed on your Mac (Rust,
+Node.js…), whose versions may differ from those of the image. The rest of the manifest stays the
+same. In the commands and variables, Oasys replaces `/workspace` and the caches with directories of
+the Mac, the ports of the application with free ones, and the addresses of the other applications,
+PostgreSQL and Valkey with those that lead there. An application must therefore take its ports from
+the manifest: one that is only written in its code is refused. `oasys native status` shows the
+ports in use, and routes, `network.local` and the other applications keep working, whichever side
+each one is on.
+
+Nobody else on your network reaches the application, even if it listens on `0.0.0.0`: Oasys holds
+its ports on the other addresses of the Mac, and hangs up. A sandbox lets it write only to its own
+directories, hides your home directory from it, and opens nothing of the loopback but the ports
+above. It is still weaker than a VM: use `runtime = "mac"` for code you trust. The size in
+`resources` does not apply, other programs of your session can read its variables, and with `egress
+= "allow-all"` it reaches your local network.
+
 A project that already ran on Kubernetes stays there, and `apply` says so, until its
 manifest names an engine. [Moving a project](#moving-a-project-from-kubernetes) takes its
 database along.

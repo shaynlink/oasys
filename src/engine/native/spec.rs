@@ -1,13 +1,14 @@
 //! What an environment must run, compiled from its manifest: the only thing the supervisor reads.
 
+use super::mac::{self, MacSpec, Surroundings};
 use super::metrics::MetricsSpec;
 use super::process::Service;
 use super::rollout::ScaleSpec;
 use super::runners::{self, RunnerSpec};
 use super::{postgres, valkey};
 use crate::config::{
-    DevCacheConfig, EgressPolicy, Manifest, NetworkMode, WorkloadConfig, WorkloadReadinessConfig,
-    validate_identifier,
+    DevCacheConfig, EgressPolicy, Manifest, NetworkMode, Runtime, WorkloadConfig,
+    WorkloadReadinessConfig, validate_identifier,
 };
 use crate::engine::{Action, ProjectPlan};
 use crate::platform::PLATFORM_NAMESPACE;
@@ -101,6 +102,9 @@ pub struct AppSpec {
     /// Runs on the Mac, without a machine: neither `image` nor its size mean anything then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<Service>,
+    /// An application of a project that runs on the Mac too, from its sources. Same remark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<MacSpec>,
 }
 
 /// Directory of the machine holding the files of its specification.
@@ -135,7 +139,12 @@ impl AppSpec {
             job: false,
             root: false,
             service: Some(service),
+            mac: None,
         }
+    }
+
+    pub fn has_machine(&self) -> bool {
+        self.service.is_none() && self.mac.is_none()
     }
 
     /// Changes whenever the application has to restart to follow its specification.
@@ -153,12 +162,17 @@ impl AppSpec {
 
     /// Variables added to those of the image, by increasing priority.
     pub fn variables(&self) -> impl Iterator<Item = (String, String)> {
+        self.secret_variables()
+            .chain(&self.env)
+            .map(|(key, value)| (key.clone(), value.clone()))
+    }
+
+    /// Those that come from its secrets, by increasing priority.
+    pub fn secret_variables(&self) -> impl Iterator<Item = (&String, &String)> {
         self.env_from
             .iter()
             .filter_map(|name| self.secrets.get(name))
-            .chain([&self.env])
             .flatten()
-            .map(|(key, value)| (key.clone(), value.clone()))
     }
 }
 
@@ -278,19 +292,42 @@ pub fn compile(
     let services = &manifest.services;
     let postgres = services.postgres.as_ref().is_some_and(|s| s.enabled);
     let valkey = services.redis.as_ref().is_some_and(|s| s.enabled);
+    let services = [
+        (postgres, postgres::APP, POSTGRES_PORT),
+        (valkey, valkey::APP, VALKEY_PORT),
+    ]
+    .into_iter()
+    .filter(|(enabled, ..)| *enabled)
+    .map(|(_, app, port)| (app.to_string(), port))
+    .collect();
+    let around = Surroundings {
+        namespace: manifest.namespace(),
+        apps: &manifest.workloads,
+        services: &services,
+        egress,
+    };
+    let apps = manifest
+        .workloads
+        .iter()
+        .map(|app| {
+            let compiled = compile_app(app, &secrets).and_then(|spec| match app.runtime {
+                Runtime::Linux => Ok(spec),
+                Runtime::Mac => mac::compile(spec, app, &around),
+            });
+            Ok((
+                app.name.clone(),
+                compiled.with_context(|| format!("app {}", app.name))?,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    mac::refuse_shared_caches(&apps)?;
     Ok(EnvironmentSpec {
         project: manifest.project.clone(),
         environment: manifest.environment.clone(),
         egress,
         runners,
-        services: [
-            (postgres, postgres::APP, POSTGRES_PORT),
-            (valkey, valkey::APP, VALKEY_PORT),
-        ]
-        .into_iter()
-        .filter(|(enabled, ..)| *enabled)
-        .map(|(_, app, port)| (app.to_string(), port))
-        .collect(),
+        services,
+        apps,
         routes: routes(manifest),
         metrics: manifest
             .workloads
@@ -310,15 +347,6 @@ pub fn compile(
                 Ok((app.name.clone(), scale))
             })
             .filter(|scale| !matches!(scale, Ok((_, scale)) if *scale == ScaleSpec::default()))
-            .collect::<Result<_>>()?,
-        apps: manifest
-            .workloads
-            .iter()
-            .map(|app| {
-                let spec =
-                    compile_app(app, &secrets).with_context(|| format!("app {}", app.name))?;
-                Ok((app.name.clone(), spec))
-            })
             .collect::<Result<_>>()?,
     })
 }
@@ -345,7 +373,11 @@ fn compile_app(
     Ok(AppSpec {
         image: app.image.clone(),
         command: app.dev.as_ref().map_or_else(Vec::new, |dev| {
-            vec!["/bin/sh".into(), "-c".into(), dev_entrypoint(dev)]
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                dev_entrypoint(dev, app.runtime),
+            ]
         }),
         env: app.env.clone(),
         secrets: env_from
@@ -377,6 +409,7 @@ fn compile_app(
         job: false,
         root: false,
         service: None,
+        mac: None,
     })
 }
 

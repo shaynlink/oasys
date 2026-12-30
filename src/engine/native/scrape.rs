@@ -2,6 +2,7 @@
 //! supervisor stands between them, and lets it read the declared metrics and nothing else.
 
 use super::metrics::Target;
+use super::ports::{self, Destination};
 use super::process::{Place, Service};
 use super::store::{Layout, app_key, create_dir};
 use anyhow::{Context, Result, anyhow, bail};
@@ -116,8 +117,21 @@ async fn accept(listener: TcpListener, sources: Sources, layout: Layout) {
 /// Fails only while nothing has been answered.
 async fn answer(stream: &mut TcpStream, sources: &Sources, layout: &Layout) -> Result<()> {
     let (source, request) = sources.translate(&head(stream).await?)?;
+    let machine = match Destination::new(layout, &source.machine, source.port)
+        .next()
+        .await
+    {
+        ports::Target::Machine(machine) => machine,
+        ports::Target::Mac(port) => {
+            let mut server = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+            server.write_all(request.as_bytes()).await?;
+            // Too late for a refusal: Prometheus sees that the answer is cut.
+            let _ = tokio::io::copy(&mut server, stream).await;
+            return Ok(());
+        }
+    };
     let vmd = VmdClient::connect(layout.vmd_socket()).await?;
-    let forward = vmd.port_forward(&source.machine, source.port.into());
+    let forward = vmd.port_forward(&machine, source.port.into());
     let PortForwardStream { input, mut output } = forward.await?;
     let kind = Some(Kind::Data(request.into_bytes()));
     input.send(PortForwardChunk { kind }).await?;

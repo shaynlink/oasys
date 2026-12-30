@@ -106,6 +106,17 @@ pub enum EngineKind {
     Native,
 }
 
+/// Where an application runs.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Runtime {
+    /// The image, in a Linux container or machine.
+    #[default]
+    Linux,
+    /// The sources, as processes of macOS with the programs installed there.
+    Mac,
+}
+
 /// Intégration continue : runners GitHub Actions auto-scalés par ARC.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct CiConfig {
@@ -368,6 +379,9 @@ pub struct WorkloadConfig {
     /// Requires a sign-in on every route of the application. Native engine only.
     #[serde(default)]
     pub sso: bool,
+    /// Where the application runs. Native engine only for the Mac.
+    #[serde(default)]
+    pub runtime: Runtime,
     /// Named Oasys application Secrets injected into this workload.
     #[serde(default)]
     pub env_from: Vec<String>,
@@ -645,6 +659,7 @@ impl Manifest {
                 replicas: app.replicas,
                 routes: app.routes.into_iter().chain(app.route).collect(),
                 sso: app.sso,
+                runtime: app.runtime,
                 env_from: app.env_from,
                 env: app.env,
                 resources: app.resources,
@@ -732,6 +747,11 @@ impl Manifest {
     /// Kubernetes would leave the protected routes open and the database empty: refused rather than
     /// ignored.
     pub fn refuse_native_only(&self) -> Result<(), ConfigError> {
+        if self.workloads.iter().any(|w| w.runtime == Runtime::Mac) {
+            return Err(ConfigError::InvalidHcl(
+                "runtime = \"mac\" demande le moteur natif (engine = \"native\")".into(),
+            ));
+        }
         if self.workloads.iter().any(|w| w.sso) || self.routers.iter().any(|r| r.sso) {
             return Err(ConfigError::InvalidHcl(
                 "sso = true demande le moteur natif (engine = \"native\")".into(),
@@ -1199,6 +1219,8 @@ struct HclApp {
     routes: Vec<String>,
     #[serde(default)]
     sso: bool,
+    #[serde(default)]
+    runtime: Runtime,
     #[serde(default)]
     env_from: Vec<String>,
     #[serde(default)]

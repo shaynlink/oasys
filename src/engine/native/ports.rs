@@ -1,9 +1,10 @@
-//! Connections from the Mac to an application, relayed by oasys-vmd: it alone needs the macOS
-//! permission to reach the machines' network.
+//! Connections from the Mac to an application. Those to a machine are relayed by oasys-vmd: it alone
+//! needs the macOS permission to reach their network.
 
 use super::exec::exec;
+use super::process::splice;
 use super::spec::Readiness;
-use super::store::{Layout, Phase, Status, app_key};
+use super::store::{AppStatus, Layout, Phase, Status, app_key};
 use crate::config::{Manifest, WorkloadReadinessConfig};
 use crate::engine::PortForwards;
 use anyhow::{Context, Result, anyhow, bail};
@@ -70,14 +71,23 @@ pub fn relay_all(
     })
 }
 
-/// A port of an application, whichever machines run it.
+/// What answers for an application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// Key of a machine.
+    Machine(String),
+    /// Port of the loopback where a process of the Mac listens.
+    Mac(u16),
+}
+
+/// A port of an application, wherever it runs.
 pub struct Destination {
     layout: Layout,
     /// `app_key` of the application.
     app: String,
     port: u16,
-    /// Machines found last, for the moments when no supervisor answers.
-    machines: Vec<String>,
+    /// Those found last, for the moments when no supervisor answers.
+    targets: Vec<Target>,
     turn: usize,
 }
 
@@ -87,39 +97,45 @@ impl Destination {
             layout: layout.clone(),
             app: app.into(),
             port,
-            machines: vec![app.into()],
+            targets: vec![Target::Machine(app.into())],
             turn: 0,
         }
     }
 
-    /// Machine for the next connection: each one in turn.
-    async fn next(&mut self) -> String {
+    /// Target of the next connection: each one in turn.
+    pub async fn next(&mut self) -> Target {
         let layout = self.layout.clone();
         if let Ok(Ok(Some(status))) = tokio::task::spawn_blocking(move || layout.status()).await {
-            let machines = serving(&status, &self.app);
-            if !machines.is_empty() {
-                self.machines = machines;
+            let targets = serving(&status, &self.app, self.port);
+            if !targets.is_empty() {
+                self.targets = targets;
             }
         }
         self.turn = self.turn.wrapping_add(1);
-        self.machines[self.turn % self.machines.len()].clone()
+        self.targets[self.turn % self.targets.len()].clone()
     }
 }
 
-/// Machines of an application that are ready or, failing that, all of them.
-fn serving(status: &Status, app: &str) -> Vec<String> {
-    let machines = || {
+/// What answers for an application among what is ready or, failing that, all of it.
+fn serving(status: &Status, app: &str, port: u16) -> Vec<Target> {
+    let all = || {
         status.apps.iter().filter(|(key, _)| {
             key.strip_prefix(app)
                 .is_some_and(|slot| slot.is_empty() || slot.starts_with('.'))
         })
     };
-    let ready = machines()
-        .filter(|(_, machine)| machine.phase == Phase::Ready)
-        .map(|(key, _)| key.clone())
+    let target = |(key, status): (&String, &AppStatus)| {
+        if status.ports.is_empty() {
+            return Some(Target::Machine(key.clone()));
+        }
+        status.ports.get(&port).copied().map(Target::Mac)
+    };
+    let ready = all()
+        .filter(|(_, status)| status.phase == Phase::Ready)
+        .filter_map(target)
         .collect::<Vec<_>>();
     if ready.is_empty() {
-        machines().map(|(key, _)| key.clone()).collect()
+        all().filter_map(target).collect()
     } else {
         ready
     }
@@ -136,15 +152,21 @@ pub async fn accept(listener: tokio::net::TcpListener, mut destination: Destinat
                 continue;
             }
         };
-        let machine = destination.next().await;
+        let target = destination.next().await;
         let vmd = destination.layout.vmd_socket();
+        let app = destination.app.clone();
         tokio::spawn(async move {
             let relayed = async {
-                let vmd = VmdClient::connect(vmd).await?;
-                relay(vmd.port_forward(&machine, port.into()).await?, stream).await
+                match target {
+                    Target::Machine(machine) => {
+                        let vmd = VmdClient::connect(vmd).await?;
+                        relay(vmd.port_forward(&machine, port.into()).await?, stream).await
+                    }
+                    Target::Mac(local) => splice(stream, local).await,
+                }
             };
             if let Err(error) = relayed.await {
-                eprintln!("{machine}:{port} : {error:#}");
+                eprintln!("{app}:{port} : {error:#}");
             }
         });
     }
@@ -195,7 +217,12 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Checks that the application can be used.
 pub async fn probe(vmd: &VmdClient, machine: &str, readiness: &Readiness) -> Result<()> {
     match readiness {
-        Readiness::Http(request) => probe_http(vmd, machine, request).await,
+        Readiness::Http(request) => {
+            probe_http(request, |port, request| {
+                http_status_of(vmd, machine, port, request)
+            })
+            .await
+        }
         Readiness::Command { args, env } => {
             let mut output = tokio::io::sink();
             let run = exec(vmd, machine, args, env, tokio::io::empty(), &mut output);
@@ -210,11 +237,11 @@ pub async fn probe(vmd: &VmdClient, machine: &str, readiness: &Readiness) -> Res
     }
 }
 
-/// The answer must be a success or a redirection.
-async fn probe_http(
-    vmd: &VmdClient,
-    machine: &str,
+/// The answer must be a success or a redirection. `send` gives the status that a port answers to a
+/// request.
+pub async fn probe_http<S: Future<Output = Result<u16>>>(
     readiness: &WorkloadReadinessConfig,
+    send: impl FnOnce(u16, String) -> S,
 ) -> Result<()> {
     let port = readiness.port.context("sonde sans port")?;
     let check = async {
@@ -222,7 +249,7 @@ async fn probe_http(
             "GET {} HTTP/1.1\r\nHost: localhost:{port}\r\nUser-Agent: oasys\r\nConnection: close\r\n\r\n",
             readiness.path
         );
-        match http_status_of(vmd, machine, port, request).await? {
+        match send(port, request).await? {
             200..=399 => Ok(()),
             status => bail!("{} répond {status}", readiness.path),
         }
@@ -233,12 +260,7 @@ async fn probe_http(
 }
 
 /// Sends a complete HTTP request to an application, and reads no further than the status.
-pub async fn http_status_of(
-    vmd: &VmdClient,
-    machine: &str,
-    port: u16,
-    request: String,
-) -> Result<u16> {
+async fn http_status_of(vmd: &VmdClient, machine: &str, port: u16, request: String) -> Result<u16> {
     let PortForwardStream { input, mut output } = vmd.port_forward(machine, port.into()).await?;
     for part in request.as_bytes().chunks(BUFFER) {
         let kind = Some(Kind::Data(part.to_vec()));
@@ -260,6 +282,18 @@ pub async fn http_status_of(
     http_status(&response).with_context(|| format!("le port {port} ne répond pas en HTTP"))
 }
 
+/// Same for an application that listens on the loopback.
+pub async fn http_status_on_mac(port: u16, request: String) -> Result<u16> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+    stream.write_all(request.as_bytes()).await?;
+    let mut response = Vec::new();
+    while !response.contains(&b'\n')
+        && response.len() <= MAX_STATUS_LINE
+        && stream.read_buf(&mut response).await? > 0
+    {}
+    http_status(&response).with_context(|| format!("le port {port} ne répond pas en HTTP"))
+}
+
 fn http_status(response: &[u8]) -> Option<u16> {
     let line = response.split(|byte| *byte == b'\n').next()?;
     let mut words = std::str::from_utf8(line).ok()?.split_whitespace();
@@ -270,7 +304,7 @@ fn http_status(response: &[u8]) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::native::store::AppStatus;
+    use std::collections::BTreeMap;
 
     #[test]
     fn readiness_reads_the_status_line() {
@@ -295,24 +329,35 @@ mod tests {
                         detail: String::new(),
                         restarts: 0,
                         address: String::new(),
+                        ports: BTreeMap::new(),
                     };
                     (key.to_string(), status)
                 })
                 .collect(),
             ..Default::default()
         };
+        let machine = |key: &str| Target::Machine(key.into());
         let running = status(&[
             ("demo-dev.api", Phase::Stopping),
             ("demo-dev.api.2", Phase::Ready),
             ("demo-dev.api-admin", Phase::Ready),
         ]);
-        assert_eq!(serving(&running, "demo-dev.api"), ["demo-dev.api.2"]);
-        let starting = status(&[
+        assert_eq!(
+            serving(&running, "demo-dev.api", 80),
+            [machine("demo-dev.api.2")]
+        );
+        let mut starting = status(&[
             ("demo-dev.api", Phase::Running),
             ("demo-dev.api.2", Phase::Starting),
         ]);
-        assert_eq!(serving(&starting, "demo-dev.api").len(), 2);
-        assert!(serving(&starting, "demo-dev.web").is_empty());
+        assert_eq!(serving(&starting, "demo-dev.api", 80).len(), 2);
+        assert!(serving(&starting, "demo-dev.web", 80).is_empty());
+
+        // On the Mac, each declared port has its own, and the others lead nowhere.
+        starting.apps.remove("demo-dev.api.2");
+        starting.apps.get_mut("demo-dev.api").unwrap().ports = BTreeMap::from([(80, 50080)]);
+        assert_eq!(serving(&starting, "demo-dev.api", 80), [Target::Mac(50080)]);
+        assert!(serving(&starting, "demo-dev.api", 81).is_empty());
     }
 
     #[test]

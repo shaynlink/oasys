@@ -1,0 +1,32 @@
+(version 1)
+; An application under development runs compilers and package managers of the Mac: everything it
+; needs from macOS is open. What belongs to the person, and to the other applications, is not.
+(allow default)
+
+; It writes nothing but its own files.
+(deny file-write*)
+(allow file-write* (subpath (param "OWN")))
+; Every pnpm of the session takes its turn here, wherever its packages are.
+(allow file-write* (regex #"^/private/tmp/pnpm-store-operation-locks-[0-9]+(/|$)"))
+(allow file-write-data file-ioctl
+    (literal "/dev/null")
+    (literal "/dev/zero")
+    (literal "/dev/dtracehelper")
+    (regex #"^/dev/(tty|ptmx|fd/)"))
+
+; It sees no other file of the people who use this Mac, nor other disks.
+(deny file-read-data (subpath "/Users") (subpath "/Volumes") (subpath "/private/var/folders"))
+(allow file-read-data (subpath (param "OWN")) (subpath (param "WORKSPACE")))
+; Where the developer tools are. Never to be written here: the whole session trusts it.
+(allow file-read-data (regex #"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db"))
+
+; It cannot have macOS start or drive something out of this sandbox, nor read passwords.
+(deny appleevent-send lsopen job-creation)
+(deny mach-lookup
+    (global-name "com.apple.SecurityServer")
+    (global-name "com.apple.securityd.xpc")
+    (global-name "com.apple.pasteboard.1"))
+
+; The network opens one port at a time.
+(deny network*)
+(allow network* (local unix-socket (subpath (param "OWN"))) (remote unix-socket (subpath (param "OWN"))))

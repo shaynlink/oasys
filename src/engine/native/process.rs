@@ -218,10 +218,6 @@ impl Place {
         Ok(())
     }
 
-    fn pid_file(&self) -> PathBuf {
-        self.run.join("pid")
-    }
-
     fn port_file(&self) -> PathBuf {
         self.run.join("port")
     }
@@ -270,12 +266,13 @@ impl Place {
         Ok(port)
     }
 
+    fn process(&self) -> Recorded {
+        Recorded::new(self.run.join("pid"))
+    }
+
     /// The process of this service, if it runs.
     pub fn running(&self) -> Option<libc::pid_t> {
-        let recorded = fs::read_to_string(self.pid_file()).ok()?;
-        let (pid, started) = recorded.trim().split_once(' ')?;
-        let pid = pid.parse().ok()?;
-        (start_time(pid)?.to_string() == started).then_some(pid)
+        self.process().running()
     }
 
     fn client(&self, args: &[String]) -> Result<Command> {
@@ -397,19 +394,8 @@ impl Place {
             .sandboxed(&launch, upstream)?
             .spawn()
             .context("lancement")?;
-        let pid = child.id().context("processus déjà terminé")? as libc::pid_t;
-        let started = start_time(pid).context("processus déjà terminé")?;
-        fs::write(self.pid_file(), format!("{pid} {started}"))?;
-        let log = Arc::new(Log::open(log)?);
-        if let Some(stdout) = child.stdout.take() {
-            tokio::spawn(
-                log.clone()
-                    .follow("stdout", tokio::io::BufReader::new(stdout)),
-            );
-        }
-        if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(log.follow("stderr", tokio::io::BufReader::new(stderr)));
-        }
+        self.process().record(&child)?;
+        capture(&mut child, log)?;
         Ok(Process { child, upstream })
     }
 
@@ -451,23 +437,7 @@ impl Place {
 
     /// Asks the service to end, and waits until it has.
     pub async fn stop(&self) -> Result<()> {
-        let Some(pid) = self.running() else {
-            remove(fs::remove_file(self.pid_file()))?;
-            return Ok(());
-        };
-        for signal in [self.service.stop_signal(), libc::SIGKILL] {
-            // SAFETY: the process was just checked to be the one this service recorded.
-            unsafe { libc::kill(pid, signal) };
-            let asked = Instant::now();
-            while asked.elapsed() < STOP_GRACE {
-                if self.running().is_none() {
-                    remove(fs::remove_file(self.pid_file()))?;
-                    return Ok(());
-                }
-                tokio::time::sleep(STOP_POLL).await;
-            }
-        }
-        bail!("le processus {pid} ne s'arrête pas");
+        self.process().stop(self.service.stop_signal()).await
     }
 
     /// Accepts connections for the service, from the addresses `allowed` says.
@@ -476,41 +446,7 @@ impl Place {
         listener: tokio::net::TcpListener,
         allowed: impl Fn(Ipv4Addr) -> bool,
     ) -> std::convert::Infallible {
-        loop {
-            let (stream, client) = match listener.accept().await {
-                Ok((stream, SocketAddr::V4(client))) => (stream, *client.ip()),
-                Ok(_) => continue,
-                Err(error) => {
-                    eprintln!("{} : connexion refusée : {error}", self.service.name());
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-            if !allowed(client) {
-                eprintln!("{} : {client} n'y a pas accès", self.service.name());
-                continue;
-            }
-            let place = self.clone();
-            tokio::spawn(async move {
-                if let Err(error) = place.connect(stream).await {
-                    eprintln!(
-                        "{} : connexion de {client} : {error:#}",
-                        place.service.name()
-                    );
-                }
-            });
-        }
-    }
-
-    async fn connect(&self, mut client: TcpStream) -> Result<()> {
-        keep_alive(client.as_raw_fd())?;
-        client.set_nodelay(true)?;
-        let mut server = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port()?)).await?;
-        server.set_nodelay(true)?;
-        match tokio::io::copy_bidirectional(&mut client, &mut server).await {
-            Err(error) if !is_hang_up(&error) => Err(error.into()),
-            _ => Ok(()),
-        }
+        relay(self.service.name(), listener, || self.port(), allowed).await
     }
 
     /// `relay` on the machines' network. That address only exists while a machine runs.
@@ -524,23 +460,164 @@ impl Place {
             None => std::future::pending().await,
         };
         let address = SocketAddrV4::new(gateway, port);
-        let mut reported = None;
-        let listener = loop {
-            match tokio::net::TcpListener::bind(address).await {
-                Ok(listener) => break listener,
-                Err(error) if error.kind() == ErrorKind::AddrNotAvailable => {}
-                Err(error) => {
-                    let kind = Some(error.kind());
-                    if reported != kind {
-                        eprintln!("{} : ouverture de {address} : {error}", self.service.name());
-                        reported = kind;
-                    }
+        self.relay(listen(self.service.name(), address).await, allowed)
+            .await
+    }
+}
+
+/// Listens on the machines' network, once a machine runs.
+pub async fn listen(name: &str, address: SocketAddrV4) -> tokio::net::TcpListener {
+    let mut reported = None;
+    loop {
+        match tokio::net::TcpListener::bind(address).await {
+            Ok(listener) => return listener,
+            Err(error) if error.kind() == ErrorKind::AddrNotAvailable => {}
+            Err(error) => {
+                let kind = Some(error.kind());
+                if reported != kind {
+                    eprintln!("{name} : ouverture de {address} : {error}");
+                    reported = kind;
                 }
             }
-            tokio::time::sleep(RETRY / 4).await;
-        };
-        self.relay(listener, allowed).await
+        }
+        tokio::time::sleep(RETRY / 4).await;
     }
+}
+
+/// Accepts connections for a program of the Mac, from the addresses `allowed` says, and leads them
+/// to the port of the loopback `port` gives.
+pub async fn relay(
+    name: &str,
+    listener: tokio::net::TcpListener,
+    port: impl Fn() -> Result<u16>,
+    allowed: impl Fn(Ipv4Addr) -> bool,
+) -> std::convert::Infallible {
+    loop {
+        let (stream, client) = match listener.accept().await {
+            Ok((stream, SocketAddr::V4(client))) => (stream, *client.ip()),
+            Ok(_) => continue,
+            Err(error) => {
+                eprintln!("{name} : connexion refusée : {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        if !allowed(client) {
+            eprintln!("{name} : {client} n'y a pas accès");
+            continue;
+        }
+        let (name, port) = (name.to_string(), port());
+        tokio::spawn(async move {
+            let connected = async { splice(stream, port?).await };
+            if let Err(error) = connected.await {
+                eprintln!("{name} : connexion de {client} : {error:#}");
+            }
+        });
+    }
+}
+
+/// Copies both ways between a client and a port of the loopback.
+pub async fn splice(mut client: TcpStream, port: u16) -> Result<()> {
+    keep_alive(client.as_raw_fd())?;
+    client.set_nodelay(true)?;
+    let mut server = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+    server.set_nodelay(true)?;
+    match tokio::io::copy_bidirectional(&mut client, &mut server).await {
+        Err(error) if !is_hang_up(&error) => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Leader of a group or of a session of processes, recorded in a file for the next supervisor to find it.
+pub struct Recorded {
+    file: PathBuf,
+}
+
+impl Recorded {
+    pub fn new(file: PathBuf) -> Self {
+        Self { file }
+    }
+
+    pub fn record(&self, child: &Child) -> Result<()> {
+        let pid = child.id().context("processus déjà terminé")? as libc::pid_t;
+        let started = start_time(pid).context("processus déjà terminé")?;
+        Ok(fs::write(&self.file, format!("{pid} {started}"))?)
+    }
+
+    fn read(&self) -> Option<(libc::pid_t, String)> {
+        let recorded = fs::read_to_string(&self.file).ok()?;
+        let (pid, started) = recorded.trim().split_once(' ')?;
+        Some((pid.parse().ok()?, started.to_string()))
+    }
+
+    pub fn running(&self) -> Option<libc::pid_t> {
+        let (pid, started) = self.read()?;
+        (start_time(pid)?.to_string() == started).then_some(pid)
+    }
+
+    /// What is left of its session, whether the leader is still there or not. macOS never gives the
+    /// identifier of a session again before the last of its processes ended.
+    fn session(&self) -> Vec<libc::pid_t> {
+        self.read()
+            .filter(|(pid, started)| {
+                start_time(*pid).is_none_or(|time| time.to_string() == *started)
+            })
+            .map(|(pid, _)| session_of(pid))
+            .unwrap_or_default()
+    }
+
+    /// Asks the process to end, and waits until it has.
+    async fn stop(&self, signal: libc::c_int) -> Result<()> {
+        self.end(signal, |recorded| recorded.running().into_iter().collect())
+            .await
+    }
+
+    /// Same for its whole session.
+    pub async fn stop_session(&self, signal: libc::c_int) -> Result<()> {
+        self.end(signal, Self::session).await
+    }
+
+    /// `targets` are the processes to signal, until none is left.
+    async fn end(
+        &self,
+        signal: libc::c_int,
+        targets: impl Fn(&Self) -> Vec<libc::pid_t>,
+    ) -> Result<()> {
+        for signal in [signal, libc::SIGKILL] {
+            let asked = Instant::now();
+            let mut signalled = false;
+            while asked.elapsed() < STOP_GRACE {
+                let targets = targets(self);
+                if targets.is_empty() {
+                    remove(fs::remove_file(&self.file))?;
+                    return Ok(());
+                }
+                // Asked once, but one may start another while it is being killed.
+                if !signalled || signal == libc::SIGKILL {
+                    for pid in targets {
+                        // SAFETY: it was just checked to be one of those that were recorded.
+                        unsafe { libc::kill(pid, signal) };
+                    }
+                    signalled = true;
+                }
+                tokio::time::sleep(STOP_POLL).await;
+            }
+        }
+        bail!("le processus de {} ne s'arrête pas", self.file.display());
+    }
+}
+
+/// Writes what a program prints to its log.
+pub fn capture(child: &mut Child, log: &Path) -> Result<()> {
+    let log = Arc::new(Log::open(log)?);
+    if let Some(stdout) = child.stdout.take() {
+        let stdout = tokio::io::BufReader::new(stdout);
+        tokio::spawn(log.clone().follow("stdout", stdout));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(log.follow("stderr", tokio::io::BufReader::new(stderr)));
+    }
+    Ok(())
 }
 
 fn is_hang_up(error: &std::io::Error) -> bool {
@@ -598,7 +675,7 @@ fn start_time(pid: libc::pid_t) -> Option<u64> {
     Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
 }
 
-/// What a service has used so far, all its processes together.
+/// What a program has used so far, all its processes together.
 pub struct Usage {
     pub cpu_ns: u64,
     pub footprint_bytes: u64,
@@ -625,12 +702,37 @@ fn resources(pid: libc::pid_t) -> Option<libc::rusage_info_v4> {
     }
 }
 
-fn children(pid: libc::pid_t) -> Vec<libc::pid_t> {
+/// `list` fills a buffer of the size given in bytes, and returns how many it wrote.
+fn pids(list: impl Fn(*mut libc::c_void, libc::c_int) -> libc::c_int) -> Vec<libc::pid_t> {
     let mut pids = vec![0; 1024];
-    let size = (pids.len() * size_of::<libc::pid_t>()) as libc::c_int;
+    loop {
+        let size = (pids.len() * size_of::<libc::pid_t>()) as libc::c_int;
+        let count = list(pids.as_mut_ptr().cast(), size).max(0) as usize;
+        if count < pids.len() {
+            pids.truncate(count);
+            return pids;
+        }
+        // Some may be missing.
+        pids.resize(pids.len() * 2, 0);
+    }
+}
+
+fn children_of(parent: libc::pid_t) -> Vec<libc::pid_t> {
     // SAFETY: the buffer has the size given.
-    let count = unsafe { libc::proc_listchildpids(pid, pids.as_mut_ptr().cast(), size) };
-    pids.truncate(count.max(0) as usize);
+    pids(|buffer, size| unsafe { libc::proc_listchildpids(parent, buffer, size) })
+}
+
+fn group_of(leader: libc::pid_t) -> Vec<libc::pid_t> {
+    // SAFETY: the buffer has the size given.
+    pids(|buffer, size| unsafe { libc::proc_listpgrppids(leader, buffer, size) })
+}
+
+/// Unlike a group, a child only leaves a session on purpose: pnpm gives a group to what it runs.
+fn session_of(leader: libc::pid_t) -> Vec<libc::pid_t> {
+    // SAFETY: the buffer has the size given.
+    let mut pids = pids(|buffer, size| unsafe { libc::proc_listallpids(buffer, size) });
+    // SAFETY: takes no pointer, and fails for a process that is gone.
+    pids.retain(|pid| unsafe { libc::getsid(*pid) } == leader);
     pids
 }
 
@@ -641,13 +743,20 @@ pub fn usage(pid: libc::pid_t) -> Option<Usage> {
     if unsafe { mach_timebase_info(&raw mut timebase) } != 0 {
         return None;
     }
-    let main = resources(pid)?;
-    // With those of the children that ended, for the total never to go down.
-    let mut ticks = main.ri_child_user_time + main.ri_child_system_time;
+    resources(pid)?;
+    // PostgreSQL puts each of its processes in a group of its own.
+    let mut processes = children_of(pid);
+    processes.extend(group_of(pid));
+    processes.extend(session_of(pid));
+    processes.push(pid);
+    processes.sort_unstable();
+    processes.dedup();
+    let mut ticks = 0;
     let mut footprint_bytes = 0;
-    let children = children(pid).into_iter().filter_map(resources);
-    for process in children.chain([main]) {
+    for process in processes.into_iter().filter_map(resources) {
         ticks += process.ri_user_time + process.ri_system_time;
+        // Those of the children that ended, for the total never to go down.
+        ticks += process.ri_child_user_time + process.ri_child_system_time;
         footprint_bytes += process.ri_phys_footprint;
     }
     let cpu_ns = u128::from(ticks) * u128::from(timebase.numer) / u128::from(timebase.denom);
@@ -658,7 +767,7 @@ pub fn usage(pid: libc::pid_t) -> Option<Usage> {
 }
 
 /// Like a shell: 128 and the signal, for a process that one ended.
-fn exit_code(status: std::process::ExitStatus) -> i32 {
+pub fn exit_code(status: std::process::ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;
     status
         .code()
@@ -678,7 +787,7 @@ impl Process {
     }
 }
 
-/// Log of a service, in the format of those of the machines.
+/// Log of a program, in the format of those of the machines.
 struct Log {
     path: PathBuf,
     file: Mutex<fs::File>,
@@ -772,9 +881,10 @@ mod tests {
         assert_eq!(place.running(), None);
         let pid = std::process::id() as libc::pid_t;
         let started = start_time(pid).unwrap();
-        fs::write(place.pid_file(), format!("{pid} {started}")).unwrap();
+        let file = place.run.join("pid");
+        fs::write(&file, format!("{pid} {started}")).unwrap();
         assert_eq!(place.running(), Some(pid));
-        fs::write(place.pid_file(), format!("{pid} {}", started - 1)).unwrap();
+        fs::write(&file, format!("{pid} {}", started - 1)).unwrap();
         assert_eq!(place.running(), None);
     }
 

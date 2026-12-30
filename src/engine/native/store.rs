@@ -102,6 +102,15 @@ impl Layout {
         self.daemons.dir("caches").join(namespace).join(app)
     }
 
+    /// Files of the applications that run on the Mac.
+    pub fn mac_apps(&self) -> PathBuf {
+        self.daemons.dir("mac")
+    }
+
+    pub fn mac_app(&self, namespace: &str, app: &str) -> PathBuf {
+        self.mac_apps().join(namespace).join(app)
+    }
+
     /// Disk of a shared service. Nothing in Oasys deletes it.
     pub fn app_data(&self, namespace: &str, app: &str) -> PathBuf {
         self.daemons
@@ -351,6 +360,9 @@ pub struct AppStatus {
     pub detail: String,
     pub restarts: i32,
     pub address: String,
+    /// On the Mac, port of the loopback for each port it declares. Empty for a machine.
+    #[serde(default)]
+    pub ports: BTreeMap<u16, u16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

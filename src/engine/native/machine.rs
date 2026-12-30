@@ -655,6 +655,7 @@ impl Host {
         remove(fs::remove_dir_all(self.layout.app_caches(namespace, app)))?;
         remove(fs::remove_dir_all(self.layout.app_logs(namespace, app)))?;
         remove(fs::remove_dir_all(self.layout.app_files(namespace, app)))?;
+        remove(fs::remove_dir_all(self.layout.mac_app(namespace, app)))?;
         Ok(())
     }
 }
