@@ -655,13 +655,19 @@ runner "my-mac" {
 
 GitHub announces a job, Oasys starts a VM for it, with Docker inside, and deletes the VM
 afterwards; between jobs nothing runs, unless `min` says so. A job gets up to 4 CPUs and 8 GiB
-of memory, reaches the Internet, and none of your applications. It can reach the Mac itself:
-on a public repository, require approval for workflows from forks. The token needs the right to
-administer the repository; the keys of a GitHub App work too (`github_app_id`,
+of memory, or the `cpu` and `memory` of its `runner` block, such as `"2"` and `"3Gi"`; it
+reaches the Internet, and none of your applications. It can reach the Mac itself: on a public
+repository, require approval for workflows from forks. The token needs the right to administer
+the repository; the keys of a GitHub App work too (`github_app_id`,
 `github_app_installation_id`, `github_app_private_key`, on one line with `\n`). The image is
-downloaded for the first job, which waits for it. `oasys native logs shop-dev/my-mac` shows
-the last machine that failed. Only `linux-dind` exists here: the macOS, Windows, Darwin and
-`linux-kubernetes` modes still need the cluster.
+downloaded for the first job, which waits for it. `oasys native logs shop-dev/my-mac` shows the
+last machine that failed. All runners share a memory budget, whatever their project: a third of
+the Mac, or the quantity written in `~/.oasys/native/runner-memory`, which applies to the next
+job (`echo 10Gi > ~/.oasys/native/runner-memory`). A job that does not fit waits for another to
+end, and `oasys native status` says so; one that is larger than the budget runs alone. macOS
+can take the memory a machine does not use whenever it needs it, even while a job works;
+Activity Monitor counts it until then. Only `linux-dind` exists here: the macOS, Windows,
+Darwin and `linux-kubernetes` modes still need the cluster.
 
 An application that serves Prometheus metrics says so with a `metrics` block, as on Kubernetes:
 

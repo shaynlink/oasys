@@ -37,12 +37,12 @@ async fn boots_an_empty_vm_and_reports_its_memory_overhead() {
     assert!(footprint_mib > 0, "empreinte hôte non mesurée");
 }
 
-/// Une VM inactive rend la mémoire libérée par ses conteneurs, puis peut l'utiliser de nouveau
-/// (ADR-018). `OASYS_GUEST_ROOTFS` : image ext4 jetable contenant `sh` et `dd` ; le démon doit
+/// Une VM inactive laisse à l'hôte la mémoire libérée par ses conteneurs, puis la retrouve dès qu'elle
+/// en a besoin (ADR-018). `OASYS_GUEST_ROOTFS` : image ext4 jetable contenant `sh` et `dd` ; le démon doit
 /// tourner avec `--memory-reclaim-interval 2`.
 #[tokio::test]
 #[ignore] // requiert macOS 26 + VM
-async fn an_idle_vm_returns_its_unused_memory_to_the_host() {
+async fn an_idle_vm_leaves_its_unused_memory_to_the_host() {
     const FILL: &str = "dd if=/dev/zero of=/fill bs=1M count=900 && sync && rm /fill";
     let socket = std::env::var("OASYS_VMD_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET.into());
     let client = VmdClient::connect(&socket).await.expect("connect");
@@ -66,15 +66,17 @@ async fn an_idle_vm_returns_its_unused_memory_to_the_host() {
         .expect("create");
     let outcome = fill_then_wait_for_reclaim(&client, &id, FILL).await;
     client.delete_vm(&id).await.expect("delete");
-    let (peak, reclaimed) = outcome.expect("scénario");
-    println!("empreinte : {peak} MiB après usage, {reclaimed} MiB après récupération");
+    let (held, after) = outcome.expect("scénario");
+    println!("ballon : {held} MiB après récupération, {after} MiB après un nouvel usage");
+    assert!(held >= 512, "mémoire non rendue : ballon de {held} MiB");
     assert!(
-        reclaimed + 512 <= peak,
-        "mémoire non rendue : {peak} → {reclaimed} MiB"
+        after < held,
+        "mémoire non retrouvée : ballon de {after} MiB"
     );
 }
 
-/// Empreintes hôte (MiB) après le remplissage puis après la récupération.
+/// Taille du ballon (MiB) une fois la VM au repos, puis après un nouveau remplissage. L'empreinte de
+/// l'hôte ne dit rien : elle ne baisse que si macOS a besoin de la mémoire.
 async fn fill_then_wait_for_reclaim(
     client: &VmdClient,
     id: &str,
@@ -102,22 +104,21 @@ async fn fill_then_wait_for_reclaim(
         })
         .await?;
     client.spawn(process("app", "exec sleep 600")).await?;
-    let footprint = async || -> oasys_vmd_client::Result<u64> {
-        Ok(client.vm_stats(id).await?.host_footprint_bytes >> 20)
+    let balloon = async |process_id: &str| -> oasys_vmd_client::Result<u64> {
+        let script = "while read -r name pages; do \
+                      [ \"$name\" = nr_balloon_pages ] && echo \"$pages\"; done < /proc/vmstat";
+        let read = client
+            .exec_sync(process(process_id, script), Duration::from_secs(10))
+            .await?;
+        let pages = String::from_utf8_lossy(&read.stdout).trim().parse::<u64>();
+        Ok(pages.expect("nr_balloon_pages") / 256)
     };
     let first = client
         .exec_sync(process("fill", fill), Duration::from_secs(60))
         .await?;
     assert_eq!(first.exit_code, 0, "premier remplissage : {first:?}");
-    let peak = footprint().await?;
-    let mut lowest = peak;
-    for _ in 0..40 {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        lowest = lowest.min(footprint().await?);
-        if lowest + 512 <= peak {
-            break;
-        }
-    }
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let held = balloon("held").await?;
     let again = client
         .exec_sync(process("refill", fill), Duration::from_secs(60))
         .await?;
@@ -125,5 +126,5 @@ async fn fill_then_wait_for_reclaim(
         again.exit_code, 0,
         "mémoire indisponible après récupération : {again:?}"
     );
-    Ok((peak, lowest))
+    Ok((held, balloon("after").await?))
 }

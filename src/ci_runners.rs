@@ -154,6 +154,11 @@ fn runner_container(runner: &RunnerConfig) -> Value {
             "limits": {resource: "1"},
         });
     }
+    for (resource, ceiling) in [("cpu", &runner.cpu), ("memory", &runner.memory)] {
+        if let Some(ceiling) = ceiling {
+            container["resources"]["limits"][resource] = json!(ceiling);
+        }
+    }
     container
 }
 
@@ -242,6 +247,8 @@ mod tests {
             min: 0,
             max: 2,
             work_volume: "10Gi".into(),
+            cpu: None,
+            memory: None,
         }
     }
 
@@ -259,6 +266,15 @@ mod tests {
             "arc-gha-rs-controller"
         );
         assert_eq!(values["githubConfigSecret"], "github-app");
+    }
+
+    #[test]
+    fn ceilings_of_a_job_reach_its_container() {
+        let mut runner = runner(RunnerMode::Macos, Some("registry/macos:1"));
+        runner.memory = Some("3Gi".into());
+        let values = scale_set_values(&runner);
+        let limits = &values["template"]["spec"]["containers"][0]["resources"]["limits"];
+        assert_eq!(limits, &json!({"memory": "3Gi", "oasys.dev/macos-vm": "1"}));
     }
 
     #[test]

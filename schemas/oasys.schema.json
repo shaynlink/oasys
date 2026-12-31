@@ -227,7 +227,9 @@
               "image": { "type": "string", "description": "Obligatoire hors Linux : image de VM (format Tart) ou image darwin/arm64." },
               "min": { "type": "integer", "minimum": 0, "default": 0 },
               "max": { "type": "integer", "minimum": 1, "default": 2 },
-              "work_volume": { "type": "string", "default": "10Gi", "description": "Volume de travail (mode linux-kubernetes)." }
+              "work_volume": { "type": "string", "default": "10Gi", "description": "Volume de travail (mode linux-kubernetes)." },
+              "cpu": { "type": "string", "description": "Plafond de CPU de chaque job ; 4 par défaut sur le moteur natif." },
+              "memory": { "type": "string", "description": "Plafond de mémoire de chaque job ; 8Gi par défaut sur le moteur natif." }
             },
             "allOf": [
               { "if": { "properties": { "mode": { "enum": ["macos", "windows", "darwin"] } } }, "then": { "required": ["image"] } },

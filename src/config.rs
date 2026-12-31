@@ -160,6 +160,11 @@ pub struct RunnerConfig {
     /// Taille du volume de travail en mode `linux-kubernetes`.
     #[serde(default = "default_work_volume")]
     pub work_volume: String,
+    /// Plafonds de chaque job, en quantités Kubernetes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
 }
 
 fn default_runner_max() -> u32 {
@@ -723,6 +728,8 @@ impl Manifest {
                 min: runner.min,
                 max: runner.max,
                 work_volume: runner.work_volume,
+                cpu: runner.cpu,
+                memory: runner.memory,
             })
             .collect();
 
@@ -1305,6 +1312,10 @@ struct HclRunner {
     max: u32,
     #[serde(default = "default_work_volume")]
     work_volume: String,
+    #[serde(default)]
+    cpu: Option<String>,
+    #[serde(default)]
+    memory: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
