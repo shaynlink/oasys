@@ -442,6 +442,12 @@ impl<'a> NativeEngine<'a> {
             ))?;
         }
         println!("{namespace} supprimé ; ses secrets générés sont conservés");
+        for app in environment.apps.keys() {
+            let data = self.layout.app_data(namespace, app);
+            if data.exists() {
+                println!("les données de {app} aussi : {}", data.display());
+            }
+        }
         if environment.services.contains_key(valkey::APP) {
             println!("ses clés Valkey aussi");
         }

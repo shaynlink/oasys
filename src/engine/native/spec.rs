@@ -72,8 +72,12 @@ pub struct RouteSpec {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSpec {
     pub image: String,
-    /// Replaces the image's entrypoint and command, unless empty.
+    /// Replaces the image's entrypoint and arguments, unless empty.
     pub command: Vec<String>,
+    /// Replaces the image's arguments, unless empty. Left out of the fingerprint of the
+    /// applications without any, which this field must not restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     /// Values by secret then key. `env` wins over them, and the last secret over the previous ones.
     pub secrets: BTreeMap<String, BTreeMap<String, String>>,
@@ -86,7 +90,7 @@ pub struct AppSpec {
     /// Mounts the synced sources, read-only, on `/workspace`.
     pub workspace: bool,
     pub caches: Vec<DevCacheConfig>,
-    /// Where to mount a disk that outlives the application itself. Only a shared service has one.
+    /// Where to mount a disk that outlives the application itself.
     pub data: Option<String>,
     /// Contents by name, readable in `FILES`. Only a shared service has some.
     #[serde(default)]
@@ -126,6 +130,7 @@ impl AppSpec {
         Self {
             image: String::new(),
             command: Vec::new(),
+            args: Vec::new(),
             env: BTreeMap::new(),
             secrets: BTreeMap::new(),
             env_from: Vec::new(),
@@ -372,13 +377,17 @@ fn compile_app(
     let (cpus, memory_mib) = size(app)?;
     Ok(AppSpec {
         image: app.image.clone(),
-        command: app.dev.as_ref().map_or_else(Vec::new, |dev| {
-            vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                dev_entrypoint(dev, app.runtime),
-            ]
-        }),
+        command: app.dev.as_ref().map_or_else(
+            || app.command.clone(),
+            |dev| {
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    dev_entrypoint(dev, app.runtime),
+                ]
+            },
+        ),
+        args: app.args.clone(),
         env: app.env.clone(),
         secrets: env_from
             .iter()
@@ -404,7 +413,7 @@ fn compile_app(
             .dev
             .as_ref()
             .map_or_else(Vec::new, |dev| dev.caches.clone()),
-        data: None,
+        data: app.data.clone(),
         files: BTreeMap::new(),
         job: false,
         root: false,
@@ -661,6 +670,27 @@ app "api" {
         let last = variables.iter().rfind(|(key, _)| key == "KEY").unwrap();
         assert_eq!(last.1, "public");
         assert_eq!(variables.len(), 3);
+    }
+
+    #[test]
+    fn an_application_chooses_its_arguments_and_keeps_its_data() {
+        let environment = compiled(
+            r#"
+app "cache" {
+  image = "redis:7"
+  args  = ["redis-server", "--appendonly", "yes"]
+  data  = "/data"
+}
+app "worker" { image = "example/worker" }
+"#,
+        );
+        let cache = &environment.apps["cache"];
+        assert!(cache.command.is_empty());
+        assert_eq!(cache.args.len(), 3);
+        assert_eq!(cache.data.as_deref(), Some("/data"));
+        // An upgrade of Oasys restarts none of those that use nothing new.
+        let worker = serde_json::to_value(&environment.apps["worker"]).unwrap();
+        assert!(worker.get("args").is_none());
     }
 
     #[test]

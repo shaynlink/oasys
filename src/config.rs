@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
 /// Validation and parsing errors for Oasys project manifests.
@@ -49,7 +49,7 @@ pub enum ConfigError {
     #[error("Nom de workload dupliqué: '{0}'")]
     DuplicateWorkload(String),
 
-    #[error("Le workload '{0}' doit avoir une image non vide et un port > 0")]
+    #[error("Le workload '{0}' doit avoir un nom et une image non vides")]
     InvalidWorkload(String),
 
     #[error("Préfixe invalide pour {field} ('{value}'): autorisé [a-z0-9][a-z0-9._-]{{0,99}}")]
@@ -367,6 +367,8 @@ impl Default for CacheConfig {
 pub struct WorkloadConfig {
     pub name: String,
     pub image: String,
+    /// 0, when left out, for an application that nobody connects to. Native engine only.
+    #[serde(default)]
     pub port: u16,
     /// Additional container and Service ports. They are never public routes;
     /// use `network.local.expose_ports` to bind one on loopback explicitly.
@@ -382,6 +384,15 @@ pub struct WorkloadConfig {
     /// Where the application runs. Native engine only for the Mac.
     #[serde(default)]
     pub runtime: Runtime,
+    /// Replaces the entrypoint of the image, and its arguments with `args`. Native engine only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// Replaces the arguments that the image gives to its entrypoint. Native engine only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Directory kept on a disk that outlives the application. Native engine only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
     /// Named Oasys application Secrets injected into this workload.
     #[serde(default)]
     pub env_from: Vec<String>,
@@ -660,6 +671,9 @@ impl Manifest {
                 routes: app.routes.into_iter().chain(app.route).collect(),
                 sso: app.sso,
                 runtime: app.runtime,
+                command: app.command,
+                args: app.args,
+                data: app.data,
                 env_from: app.env_from,
                 env: app.env,
                 resources: app.resources,
@@ -751,6 +765,25 @@ impl Manifest {
             return Err(ConfigError::InvalidHcl(
                 "runtime = \"mac\" demande le moteur natif (engine = \"native\")".into(),
             ));
+        }
+        for (used, attribute) in [
+            (
+                self.workloads.iter().any(|w| w.port == 0),
+                "une app sans port",
+            ),
+            (
+                self.workloads
+                    .iter()
+                    .any(|w| !w.command.is_empty() || !w.args.is_empty()),
+                "command ou args",
+            ),
+            (self.workloads.iter().any(|w| w.data.is_some()), "data"),
+        ] {
+            if used {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "{attribute} demande le moteur natif (engine = \"native\")"
+                )));
+            }
         }
         if self.workloads.iter().any(|w| w.sso) || self.routers.iter().any(|r| r.sso) {
             return Err(ConfigError::InvalidHcl(
@@ -900,12 +933,13 @@ impl Manifest {
 
         let mut workload_names = HashSet::new();
         for w in &self.workloads {
-            if w.name.trim().is_empty() || w.image.trim().is_empty() || w.port == 0 {
+            if w.name.trim().is_empty() || w.image.trim().is_empty() {
                 return Err(ConfigError::InvalidWorkload(w.name.clone()));
             }
             if !workload_names.insert(w.name.as_str()) {
                 return Err(ConfigError::DuplicateWorkload(w.name.clone()));
             }
+            w.validate_process()?;
             let mut declared_ports = HashSet::from([w.port]);
             for port in &w.ports {
                 if *port == 0 || !declared_ports.insert(*port) {
@@ -1024,11 +1058,6 @@ impl Manifest {
             .flat_map(|workload| workload.routes.iter())
             .map(|host| host.trim().trim_end_matches('.').to_ascii_lowercase())
             .collect::<HashSet<_>>();
-        let workload_names = self
-            .workloads
-            .iter()
-            .map(|workload| workload.name.as_str())
-            .collect::<HashSet<_>>();
         let mut router_names = HashSet::new();
         for router in &self.routers {
             validate_identifier("routers.name", &router.name, 50)?;
@@ -1050,9 +1079,15 @@ impl Manifest {
                     router.name
                 )));
             }
-            if !workload_names.contains(router.service.as_str()) {
+            let Some(workload) = self.workloads.iter().find(|w| w.name == router.service) else {
                 return Err(ConfigError::InvalidHcl(format!(
                     "router {:?}: service inconnu: {:?}",
+                    router.name, router.service
+                )));
+            };
+            if workload.port == 0 {
+                return Err(ConfigError::InvalidHcl(format!(
+                    "router {:?}: {:?} ne déclare aucun port",
                     router.name, router.service
                 )));
             }
@@ -1161,6 +1196,73 @@ impl Manifest {
     }
 }
 
+impl WorkloadConfig {
+    /// Checks what the application runs, where it listens and what it keeps.
+    fn validate_process(&self) -> std::result::Result<(), ConfigError> {
+        let invalid =
+            |reason: &str| ConfigError::InvalidHcl(format!("workload {:?}: {reason}", self.name));
+        let needs_port = [
+            (!self.routes.is_empty(), "une route"),
+            (!self.ports.is_empty(), "ports"),
+            (
+                self.readiness.as_ref().is_some_and(|r| r.port.is_none()),
+                "readiness",
+            ),
+            (
+                self.metrics.as_ref().is_some_and(|m| m.port.is_none()),
+                "metrics",
+            ),
+        ];
+        if self.port == 0
+            && let Some((_, what)) = needs_port.iter().find(|(used, _)| *used)
+        {
+            return Err(invalid(&format!("{what} demande un port")));
+        }
+        if self.dev.is_some() && !(self.command.is_empty() && self.args.is_empty()) {
+            return Err(invalid(
+                "dev.run remplace command et args : garde l'un ou l'autre",
+            ));
+        }
+        if self
+            .command
+            .iter()
+            .chain(&self.args)
+            .any(|a| a.contains('\0'))
+        {
+            return Err(invalid("command ou args contient un NUL"));
+        }
+        let Some(data) = &self.data else {
+            return Ok(());
+        };
+        let path = Path::new(data);
+        let reserved = ["/workspace", "/etc/oasys", "/oasys-dev"];
+        if !path.is_absolute()
+            || path.parent().is_none()
+            || path.components().any(|c| matches!(c, Component::ParentDir))
+            || reserved.iter().any(|reserved| path.starts_with(reserved))
+        {
+            return Err(invalid(&format!(
+                "data doit être un dossier absolu : {data:?}"
+            )));
+        }
+        if self.runtime == Runtime::Mac {
+            return Err(invalid("data demande runtime = \"linux\""));
+        }
+        // Two machines writing to the same disk would destroy it.
+        if self.replicas > 1
+            || self
+                .strategy
+                .as_ref()
+                .is_some_and(|s| s.max_surge != Some(0))
+        {
+            return Err(invalid(
+                "data n'accepte qu'une machine à la fois : retire replicas et strategy",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Every block accepted at the root of an `oasys.hcl` file.
 const HCL_BLOCKS: [&str; 15] = [
     "project",
@@ -1208,6 +1310,7 @@ struct HclRunner {
 #[derive(Debug, Deserialize)]
 struct HclApp {
     image: String,
+    #[serde(default)]
     port: u16,
     #[serde(default)]
     ports: Vec<u16>,
@@ -1221,6 +1324,12 @@ struct HclApp {
     sso: bool,
     #[serde(default)]
     runtime: Runtime,
+    #[serde(default)]
+    command: Vec<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    data: Option<String>,
     #[serde(default)]
     env_from: Vec<String>,
     #[serde(default)]
@@ -1585,6 +1694,47 @@ mod tests {
             broken(&|r| r.secret = "Github_App".into()),
             Err(ConfigError::InvalidIdentifier { .. })
         ));
+    }
+
+    #[test]
+    fn what_an_application_runs_and_keeps_is_checked() {
+        let checked = |engine: &str, app: &str| {
+            let raw = format!(
+                "project \"demo\" {{\n environment = \"dev\"\n domain = \"demo.test\"\n engine = \
+                 \"{engine}\"\n}}\napp \"db\" {{\n image = \"x\"\n {app}\n}}\n"
+            );
+            Manifest::from_hcl(&raw).unwrap().validate()
+        };
+        for app in [
+            "",
+            "port = 80\n data = \"/data\"\n args = [\"serve\"]",
+            "data = \"/data\"\n strategy { max_surge = 0 }",
+            "command = [\"sleep\", \"1\"]\n readiness {\n path = \"/\"\n port = 1\n }",
+        ] {
+            checked("native", app).unwrap_or_else(|error| panic!("{app}: {error}"));
+        }
+        for app in [
+            "route = \"db.demo.test\"",
+            "ports = [81]",
+            "readiness { path = \"/\" }",
+            "metrics {}",
+            "data = \"data\"",
+            "data = \"/\"",
+            "data = \"/a/../..\"",
+            "data = \"/workspace/data\"",
+            "data = \"/data\"\n replicas = 2",
+            "data = \"/data\"\n strategy { max_unavailable = 0 }",
+            "args = [\"a\"]\n dev {\n sync = \".\"\n run = [\"b\"]\n }",
+        ] {
+            assert!(checked("native", app).is_err(), "{app}");
+        }
+        for app in [
+            "",
+            "port = 80\n args = [\"a\"]",
+            "port = 80\n data = \"/d\"",
+        ] {
+            assert!(checked("kubernetes", app).is_err(), "{app}");
+        }
     }
 
     fn sample_yaml(tld: &str, route: &str) -> String {

@@ -111,7 +111,7 @@ impl Layout {
         self.mac_apps().join(namespace).join(app)
     }
 
-    /// Disk of a shared service. Nothing in Oasys deletes it.
+    /// Disk of an application that keeps data. Nothing in Oasys deletes it.
     pub fn app_data(&self, namespace: &str, app: &str) -> PathBuf {
         self.daemons
             .dir("data")

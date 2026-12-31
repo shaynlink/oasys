@@ -837,7 +837,7 @@ fn render_workloads_yaml(
     docs.join("\n---\n")
 }
 
-fn shell_quote(argument: &str) -> String {
+pub(crate) fn shell_quote(argument: &str) -> String {
     format!("'{}'", argument.replace('\'', r"'\''"))
 }
 

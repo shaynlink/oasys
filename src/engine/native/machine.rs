@@ -313,7 +313,7 @@ impl Host {
         Ok(Some(path.display().to_string()))
     }
 
-    /// Disk of a shared service, created once and for all.
+    /// Disk of the data an application keeps, created once and for all.
     async fn data_disk(&self, app: &App) -> Result<Option<PathBuf>> {
         if app.spec.data.is_none() {
             return Ok(None);
@@ -364,7 +364,7 @@ impl Host {
     pub async fn boot(&self, app: &App, ruleset: &str, step: impl Fn(&str)) -> Result<()> {
         step("image en préparation");
         let image = self.image(&app.spec.image).await?;
-        let args = image.config.command(&app.spec.command, &[]);
+        let args = image.config.command(&app.spec.command, &app.spec.args);
         if args.is_empty() {
             bail!("l'image {} ne déclare aucune commande", app.spec.image);
         }

@@ -23,6 +23,8 @@ pub enum Command {
     Doctor(DoctorArgs),
     /// Initialise ~/.oasys et génère un manifeste Oasys dans le dossier cible
     Init(InitArgs),
+    /// Traduit un fichier Compose en oasys.hcl et dit ce qui ne se traduit pas ; ne lance rien
+    Import(ImportArgs),
     /// Valide un manifeste oasys.hcl ou oasys.yaml
     Validate(ManifestFileArg),
     /// Compare un manifeste à ce qui tourne, sans rien modifier, pas même dans ~/.oasys
@@ -358,6 +360,30 @@ pub struct InitArgs {
     #[arg(long, default_value = "oasys.yaml")]
     pub file: PathBuf,
     /// Écraser un fichier existant
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ImportArgs {
+    /// Fichier Compose (défaut : compose.yaml ou docker-compose.yml du dossier courant)
+    pub file: Option<PathBuf>,
+    /// Manifeste HCL à créer
+    #[arg(short, long, default_value = "oasys.hcl")]
+    pub output: PathBuf,
+    /// Nom du projet (défaut : celui du fichier Compose, sinon le dossier du manifeste)
+    #[arg(long)]
+    pub project: Option<String>,
+    /// TLD des adresses HTTPS du projet
+    #[arg(long, default_value = "oasys")]
+    pub tld: String,
+    /// Reprend aussi les services de ce profil Compose (répétable ; '*' pour tous)
+    #[arg(long)]
+    pub profile: Vec<String>,
+    /// Affiche le manifeste sans l'écrire
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Écrase un manifeste existant
     #[arg(long)]
     pub force: bool,
 }
