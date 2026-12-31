@@ -61,8 +61,8 @@ public enum VirtualizationProcesses {
         }
     }
 
-    /// Empreinte mémoire physique et énergie cumulée (nJ) du processus XPC d'une VM.
-    public static func usage(pid: Int32) -> (footprintBytes: UInt64, energyNanojoules: UInt64)? {
+    /// Empreinte mémoire physique, énergie cumulée (nJ) et temps processeur du processus XPC d'une VM.
+    public static func usage(pid: Int32) -> (footprintBytes: UInt64, energyNanojoules: UInt64, cpuTime: Duration)? {
         var info = rusage_info_v6()
         let status = withUnsafeMutablePointer(to: &info) { pointer in
             pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
@@ -70,7 +70,12 @@ public enum VirtualizationProcesses {
             }
         }
         guard status == 0 else { return nil }
-        return (info.ri_phys_footprint, info.ri_energy_nj)
+        // Les temps sont en unités de l'horloge Mach, pas en nanosecondes.
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        let ticks = Double(info.ri_user_time + info.ri_system_time)
+        let cpuTime = Duration.nanoseconds(Int64(ticks * Double(timebase.numer) / Double(timebase.denom)))
+        return (info.ri_phys_footprint, info.ri_energy_nj, cpuTime)
     }
 }
 

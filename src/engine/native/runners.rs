@@ -2,8 +2,8 @@
 //! with it. The pool of a runner decides which machines must exist; the supervisor runs them.
 
 use super::github::{Credentials, GitHub, Message, Session, refusal};
-use super::spec::{AppSpec, EnvironmentSpec};
-use super::store::{Layout, RunnerStatus};
+use super::spec::{AppSpec, EnvironmentSpec, mebibytes, whole_cpus};
+use super::store::{Layout, RunnerStatus, app_key};
 use crate::ci_runners::{LINUX_RUNNER_IMAGE, RUNNER_VERSION};
 use crate::config::{DevCacheConfig, RunnerConfig, RunnerMode};
 use crate::services::random_secret;
@@ -12,13 +12,18 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-/// Ceilings of a job, as generous as the machines of GitHub: what it does not use stays with macOS.
+/// Ceilings of a job unless the manifest says otherwise, as generous as the machines of GitHub: what
+/// it does not use stays with macOS.
 const CPUS: u32 = 4;
 const MEMORY_MIB: u64 = 8192;
+/// Below, the runner and dockerd leave nothing to the job.
+const MIN_MEMORY_MIB: u64 = 1024;
 const TICK: Duration = Duration::from_secs(1);
 const MIN_RETRY: Duration = Duration::from_secs(5);
 const MAX_RETRY: Duration = Duration::from_secs(300);
@@ -64,6 +69,19 @@ pub struct RunnerSpec {
     pub image: String,
     pub min: u32,
     pub max: u32,
+    // Records written before these existed must still be read.
+    #[serde(default = "default_cpus")]
+    pub cpus: u32,
+    #[serde(default = "default_memory_mib")]
+    pub memory_mib: u64,
+}
+
+fn default_cpus() -> u32 {
+    CPUS
+}
+
+fn default_memory_mib() -> u64 {
+    MEMORY_MIB
 }
 
 impl RunnerSpec {
@@ -78,6 +96,13 @@ impl RunnerSpec {
                  from_env_file et keys = [\"github_token\"]"
             )
         })?;
+        let named = || format!("runner {}", runner.name);
+        let cpus = runner.cpu.as_deref().map_or(Ok(CPUS), whole_cpus);
+        let memory = runner.memory.as_deref().map_or(Ok(MEMORY_MIB), mebibytes);
+        let memory_mib = memory.with_context(named)?;
+        if memory_mib < MIN_MEMORY_MIB {
+            bail!("{} : memory doit valoir au moins 1Gi", named());
+        }
         Ok(Self {
             github_url: runner.github_url.trim_end_matches('/').into(),
             credentials: Credentials::from_secret(values)
@@ -88,6 +113,8 @@ impl RunnerSpec {
                 .unwrap_or_else(|| format!("{LINUX_RUNNER_IMAGE}:{RUNNER_VERSION}")),
             min: runner.min,
             max: runner.max,
+            cpus: cpus.with_context(named)?,
+            memory_mib,
         })
     }
 
@@ -97,7 +124,7 @@ impl RunnerSpec {
     }
 
     fn machine(&self, jit_config: String) -> AppSpec {
-        let host = std::thread::available_parallelism().map_or(CPUS, |n| n.get() as u32);
+        let host = std::thread::available_parallelism().map_or(self.cpus, |n| n.get() as u32);
         let cache = |name: &str, path: &str| DevCacheConfig {
             name: name.into(),
             mount_path: path.into(),
@@ -112,8 +139,8 @@ impl RunnerSpec {
                 BTreeMap::from([(JIT_CONFIG.into(), jit_config)]),
             )]),
             env_from: vec!["github".into()],
-            cpus: CPUS.min(host),
-            memory_mib: MEMORY_MIB,
+            cpus: self.cpus.clamp(1, host.max(1)),
+            memory_mib: self.memory_mib,
             readiness: None,
             workspace: false,
             // The disk of the image is small, and Docker needs one that is not an overlay.
@@ -182,6 +209,60 @@ impl Record {
     }
 }
 
+/// Memory the machines of all runners may take together, whatever their environment.
+#[derive(Clone)]
+pub struct Budget {
+    /// Read again for each machine: it changes without a restart.
+    file: PathBuf,
+    host_mib: u64,
+    /// What each pool uses, by key.
+    used: Arc<Mutex<BTreeMap<String, u64>>>,
+}
+
+impl Budget {
+    pub fn new(layout: &Layout, host_mib: u64) -> Self {
+        Self {
+            file: layout.runner_memory(),
+            host_mib,
+            used: Arc::default(),
+        }
+    }
+
+    /// A third of the Mac, unless the file says otherwise.
+    fn limit(&self) -> Result<u64> {
+        match std::fs::read_to_string(&self.file) {
+            Ok(raw) => {
+                mebibytes(raw.trim()).with_context(|| format!("{} invalide", self.file.display()))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(self.host_mib / 3),
+            Err(error) => Err(error).with_context(|| self.file.display().to_string()),
+        }
+    }
+
+    fn set(&self, pool: &str, memory_mib: u64) {
+        locked(&self.used).insert(pool.into(), memory_mib);
+    }
+
+    fn forget(&self, pool: &str) {
+        locked(&self.used).remove(pool);
+    }
+
+    /// Takes room for one more machine, or tells why there is none. One that is larger than the
+    /// budget runs alone: it would never run otherwise.
+    fn take(&self, pool: &str, memory_mib: u64) -> Result<std::result::Result<(), String>> {
+        let limit = self.limit()?;
+        let mut used = locked(&self.used);
+        let total = used.values().sum::<u64>();
+        if total > 0 && total + memory_mib > limit {
+            return Ok(Err(format!(
+                "un job attend {memory_mib} Mio de mémoire : les runners en occupent {total} sur {limit}"
+            )));
+        }
+        *used.entry(pool.into()).or_default() += memory_mib;
+        Ok(Ok(()))
+    }
+}
+
 /// What the supervisor asks of a pool.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Order {
@@ -200,6 +281,7 @@ pub struct Pool {
     layout: Layout,
     record: Arc<Mutex<Record>>,
     status: Arc<Mutex<RunnerStatus>>,
+    budget: Budget,
 }
 
 fn locked<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -207,20 +289,40 @@ fn locked<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Pool {
-    pub fn new(layout: &Layout, namespace: &str, name: &str, record: Record) -> Self {
+    pub fn new(
+        layout: &Layout,
+        budget: &Budget,
+        namespace: &str,
+        name: &str,
+        record: Record,
+    ) -> Self {
         let status = RunnerStatus {
             namespace: namespace.into(),
             runner: name.into(),
             fingerprint: record.spec.fingerprint(),
             ..Default::default()
         };
-        Self {
+        let pool = Self {
             namespace: namespace.into(),
             name: name.into(),
             layout: layout.clone(),
             record: Arc::new(Mutex::new(record)),
             status: Arc::new(Mutex::new(status)),
-        }
+            budget: budget.clone(),
+        };
+        pool.count_memory();
+        pool
+    }
+
+    fn key(&self) -> String {
+        app_key(&self.namespace, &self.name)
+    }
+
+    /// Tells the budget what the machines of this pool take.
+    fn count_memory(&self) {
+        let machines = self.machines();
+        let memory = machines.iter().map(|(_, spec)| spec.memory_mib).sum();
+        self.budget.set(&self.key(), memory);
     }
 
     pub fn spec(&self) -> RunnerSpec {
@@ -313,6 +415,7 @@ impl Pool {
                 }
             }
         }
+        self.budget.forget(&self.key());
         // Even after a failure: a runner that GitHub cannot reach any more expires by itself.
         self.layout.remove_runner(&self.namespace, &self.name)?;
         result.context("le runner reste inscrit chez GitHub, à supprimer dans Settings > Actions")
@@ -518,11 +621,20 @@ impl Listener {
                 Err(error) => return Err(error),
             }
         }
+        self.pool.count_memory();
         let room = (spec.max as usize).saturating_sub(leaving.len());
+        let mut waiting = None;
         while left < wanted.min(room) && Instant::now() >= self.next {
+            if let Err(reason) = self.pool.budget.take(&self.pool.key(), spec.memory_mib)? {
+                waiting = Some(reason);
+                break;
+            }
             let suffix = random_secret(6).to_ascii_lowercase();
             let name = format!("{}-{suffix}", self.pool.name);
-            let registration = github.register(scale_set, &name).await?;
+            let registration = github.register(scale_set, &name).await.inspect_err(|_| {
+                // The room it took must not wait for the next attempt.
+                self.pool.count_memory();
+            })?;
             let job = Job {
                 runner: registration.id,
                 origin: origin.clone(),
@@ -539,7 +651,7 @@ impl Listener {
         if last_failure.is_some() {
             status.problem = last_failure;
         } else if self.failures == 0 {
-            status.problem = None;
+            status.problem = waiting;
         }
         Ok(())
     }
@@ -574,20 +686,27 @@ mod tests {
             image: "example/runner".into(),
             min,
             max,
+            cpus: CPUS,
+            memory_mib: MEMORY_MIB,
         }
     }
 
-    fn listener(home: &tempfile::TempDir, spec: &RunnerSpec) -> Listener {
+    fn layout(home: &tempfile::TempDir) -> Layout {
         let layout = Layout::new(&OasysPaths {
             root: home.path().into(),
         });
         layout.ensure().unwrap();
-        Listener::new(Pool::new(
-            &layout,
-            "demo-dev",
-            "ci",
-            Record::new(spec.clone()),
-        ))
+        layout
+    }
+
+    fn listener(home: &tempfile::TempDir, spec: &RunnerSpec) -> Listener {
+        let layout = layout(home);
+        listener_of("ci", &layout, &Budget::new(&layout, 96 * 1024), spec)
+    }
+
+    fn listener_of(name: &str, layout: &Layout, budget: &Budget, spec: &RunnerSpec) -> Listener {
+        let record = Record::new(spec.clone());
+        Listener::new(Pool::new(layout, budget, "demo-dev", name, record))
     }
 
     fn names(listener: &Listener) -> Vec<String> {
@@ -618,6 +737,65 @@ mod tests {
         assert_eq!(after.len(), 2);
         assert!(after.contains(&running[1]) && !after.contains(&running[0]));
         assert_eq!(state.lock().unwrap().runners.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn runners_share_one_memory_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = layout(&home);
+        // A third of 36 GiB: one machine of 8 GiB, not two.
+        let budget = Budget::new(&layout, 36 * 1024);
+        let spec = spec(0, 2);
+        let mut first = listener_of("first", &layout, &budget, &spec);
+        let mut second = listener_of("second", &layout, &budget, &spec);
+        let (_state, mut github) = FakeGitHub::default().start().await;
+        first.scale(&mut github, &spec, 7, 2).await.unwrap();
+        assert_eq!(names(&first).len(), 1);
+        assert!(first.pool.status().problem.unwrap().contains("8192"));
+        second.scale(&mut github, &spec, 7, 1).await.unwrap();
+        assert!(names(&second).is_empty());
+
+        // The file applies at once.
+        std::fs::write(layout.runner_memory(), "16Gi\n").unwrap();
+        second.scale(&mut github, &spec, 7, 1).await.unwrap();
+        assert_eq!(names(&second).len(), 1);
+        assert!(second.pool.status().problem.is_none());
+
+        // A machine that ends leaves its place to the job of another runner.
+        second.pool.end(&names(&second)[0], End::Done).unwrap();
+        second.scale(&mut github, &spec, 7, 0).await.unwrap();
+        first.scale(&mut github, &spec, 7, 2).await.unwrap();
+        assert_eq!(names(&first).len(), 2);
+
+        // Another supervisor counts the machines it takes back.
+        let recorded = layout.runners().unwrap();
+        let record = &recorded[&("demo-dev".to_string(), "first".to_string())];
+        let budget = Budget::new(&layout, 36 * 1024);
+        Pool::new(&layout, &budget, "demo-dev", "first", record.clone());
+        assert!(budget.take("other", 1024).unwrap().is_err());
+
+        std::fs::write(layout.runner_memory(), "beaucoup").unwrap();
+        assert!(budget.take("other", 1024).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_job_larger_than_the_budget_runs_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = layout(&home);
+        let spec = spec(0, 2);
+        let mut listener = listener_of("ci", &layout, &Budget::new(&layout, 8192), &spec);
+        let (_state, mut github) = FakeGitHub::default().start().await;
+        listener.scale(&mut github, &spec, 7, 2).await.unwrap();
+        assert_eq!(names(&listener).len(), 1);
+    }
+
+    #[test]
+    fn a_record_without_a_size_keeps_the_one_it_had() {
+        let mut json = serde_json::to_value(spec(0, 2)).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("cpus");
+        fields.remove("memory_mib");
+        assert!(serde_json::from_value::<RunnerSpec>(json).unwrap() == spec(0, 2));
     }
 
     #[tokio::test]

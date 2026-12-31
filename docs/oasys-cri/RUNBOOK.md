@@ -107,11 +107,23 @@ Pannes courantes :
   nettoyage et recrée le cluster. Les volumes, la base kine et les images ne sont jamais effacés.
 
 ### Mémoire des pod-VM
-oasys-vmd rend à macOS la mémoire que les VM Linux calmes n'utilisent plus (ADR-018). Chaque
-récupération est journalisée :
+oasys-vmd laisse à macOS la mémoire que les VM Linux n'utilisent pas, et la leur rend dès qu'elles en
+ont besoin (ADR-018). Chaque changement est journalisé, avec la mémoire laissée à la VM avant et après,
+puis sa limite (`mémoire de … : 4096 → 1704 MiB sur 4096`) :
 
 ```bash
-grep 'rendus à macOS' ~/.oasys/cri/logs/oasys-vmd.log
+grep 'mémoire de ' ~/.oasys/cri/logs/oasys-vmd.log
+```
+
+Avec le moteur natif, ce journal est dans `~/.oasys/native/logs/`. « non ajustée » signale que le
+ballon n'a pas pu être réglé.
+
+L'empreinte de la VM dans le Moniteur d'activité ne baisse que si macOS a besoin de cette mémoire :
+elle n'indique pas une panne. Pour voir ce que retient le ballon, lire dans un conteneur de la VM
+`nr_balloon_pages` (pages de 4 Kio) :
+
+```bash
+grep nr_balloon_pages /proc/vmstat
 ```
 
 ## Disque de données abîmé

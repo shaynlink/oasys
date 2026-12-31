@@ -47,6 +47,11 @@ impl Layout {
         Ok(())
     }
 
+    /// Memory all runners share, as a quantity such as `10Gi`. Absent, Oasys chooses.
+    pub fn runner_memory(&self) -> PathBuf {
+        self.daemons.root.join("runner-memory")
+    }
+
     pub fn status_socket(&self) -> PathBuf {
         self.daemons.socket(SUPERVISOR)
     }

@@ -311,23 +311,34 @@ une fois au démarrage du kubelet.
 ### Contexte
 Une page touchée par l'invité reste engagée côté Mac même après sa libération dans Linux : un pod
 limité à 6 Gi gardait 6 Gio après une compilation, pour moins de 0,5 Gio utiles. Vider le cache de
-l'invité ne suffit pas (empreinte inchangée), seul un ballon virtio rend les pages.
+l'invité ne suffit pas, seul un ballon virtio rend les pages.
+
+macOS ne reprend une page rendue que s'il a besoin de mémoire, et seulement tant que le ballon la
+retient : dégonflé, il n'y a plus rien à reprendre. L'empreinte de la VM ne le montre pas.
+Virtualization.framework étiquette la mémoire de l'invité (`MAP_MEM_LEDGER_TAGGED`), qui reste comptée
+tant qu'elle n'est pas reprise. Un ballon gonflé quelques secondes puis dégonflé, comme au début de
+cette décision, ne rendait donc presque rien.
 ### Décision
-- Chaque VM Linux reçoit un ballon virtio (extension `VZInstanceExtension` de Containerization).
-- oasys-vmd compare toutes les 30 s l'empreinte du processus de la VM à la mémoire utile de ses
-  conteneurs (cgroups : usage moins cache inactif). La cible est cette mémoire utile, plus 192 MiB
-  pour le système et 1/8 de la mémoire de la VM.
-- Il n'agit que si 256 MiB au moins sont à gagner et si la VM est calme : moins d'un cœur utilisé et
-  mémoire utile stable (64 MiB) entre deux relevés.
-- Le ballon est gonflé 20 s au plus, puis entièrement dégonflé. La VM garde donc sa limite : l'hôte
-  n'engage de nouveau la mémoire qu'à l'usage. Une seule VM est traitée à la fois, puis laissée au
-  repos 10 min (1 h si elle n'a presque rien rendu).
+- Chaque VM Linux reçoit un ballon virtio (extension `VZInstanceExtension` de Containerization), qui
+  **reste gonflé**. La VM garde la mémoire utile de ses conteneurs (cgroups : usage moins cache
+  inactif, au plus haut des 30 dernières secondes), 192 MiB pour le système, et une réserve : 1/8 de sa
+  mémoire si elle dort, 1/4 si elle travaille, ou autant que ce qu'elle vient de prendre.
+- Elle n'est réduite que toutes les 30 s, pour un gain d'au moins 256 MiB (512 MiB si elle travaille).
+- Elle retrouve toute sa mémoire d'un coup, et l'hôte surveille quatre fois par seconde :
+  - une VM qui dormait et se réveille (plus de 0,2 cœur vu de l'hôte) la retrouve sans être mesurée ;
+  - une VM qui travaille la retrouve quand elle a entamé la moitié de sa réserve ;
+  - un invité qui met plus de 150 ms à répondre, ou qu'on ne sait plus mesurer, la retrouve aussi : à
+    court de mémoire, il répond en plusieurs secondes.
+- Chaque VM a son propre contrôleur : celle qui ne répond plus ne retarde pas les autres.
 - `--memory-reclaim-interval 0` désactive la récupération.
 ### Conséquences
-- Une VM vide son cache de fichiers inactif : les premières relectures repassent par le disque.
+- La mémoire rendue se lit dans l'invité (`nr_balloon_pages` de `/proc/vmstat`) ou dans
+  `sysctl vm.page_reusable_count` du Mac, pas dans l'empreinte, qui ne baisse que si macOS en a besoin.
+- Une VM garde moins de cache de fichiers inactif : certaines relectures repassent par le disque.
 - Le cache actif compte comme utile (l'API de vminitd ne le distingue pas de la mémoire partagée,
   dont dépend PostgreSQL) : le gain reste inférieur au maximum théorique.
-- Le noyau reprend des pages au ballon s'il manque de mémoire pendant la récupération.
+- En dernier recours, le noyau reprend lui-même des pages au ballon avant de tuer un processus
+  (`VIRTIO_BALLOON_F_DEFLATE_ON_OOM`), mais lentement : la surveillance doit passer avant.
 - Le processus d'une VM est reconnu par son chemin : `proc_name` tronque son nom à 31 caractères, si
   bien que l'empreinte et l'énergie des pods n'étaient jamais mesurées.
 

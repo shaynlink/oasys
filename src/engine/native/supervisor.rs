@@ -9,12 +9,13 @@ use super::network::{Policy, hosts, ruleset};
 use super::ports::{http_status_on_mac, probe, probe_http};
 use super::process::{Place, exit_code, listen, relay};
 use super::rollout::{Slot, application, machine_name};
-use super::runners::{End, Order, Pool, Record, declared};
+use super::runners::{Budget, End, Order, Pool, Record, declared};
 use super::scrape::Sources;
 use super::shield::Shield;
 use super::spec::{EnvironmentSpec, Readiness};
 use super::store::{AppStatus, Layout, Phase, Status, app_key, current_build};
 use crate::config::EgressPolicy;
+use crate::cri_infra::host_resources;
 use crate::platform::PLATFORM_NAMESPACE;
 use crate::state::OasysPaths;
 use anyhow::{Context, Result, bail};
@@ -185,6 +186,7 @@ struct Supervisor {
     swept: bool,
     apps: BTreeMap<String, Supervised>,
     pools: BTreeMap<String, SupervisedPool>,
+    budget: Budget,
     /// What Prometheus may read, once it is served.
     sources: Option<Sources>,
 }
@@ -202,6 +204,7 @@ pub fn serve(paths: &OasysPaths) -> Result<()> {
     let store = Arc::new(CriStore::open(&layout.state())?);
     let supervisor = Supervisor {
         paths: paths.clone(),
+        budget: Budget::new(&layout, host_resources()?.1),
         layout,
         board: Board(Arc::new(Mutex::new(Status {
             build: current_build()?,
@@ -310,7 +313,7 @@ impl Supervisor {
             if self.pools.contains_key(&key) {
                 return;
             }
-            let pool = Pool::new(&self.layout, namespace, name, record);
+            let pool = Pool::new(&self.layout, &self.budget, namespace, name, record);
             let (order, orders) = watch::channel(order);
             let task = tokio::spawn(pool.clone().run(orders));
             self.pools.insert(key, SupervisedPool { pool, order, task });

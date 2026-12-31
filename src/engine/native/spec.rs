@@ -437,15 +437,17 @@ fn size(app: &WorkloadConfig) -> Result<(u32, u64)> {
         }
     }
     let host = std::thread::available_parallelism().map_or(DEFAULT_CPUS, |n| n.get() as u32);
-    let cpus = match cpu {
-        Some(cpu) => quantity(cpu)?.ceil() as u32,
-        None => DEFAULT_CPUS,
-    };
-    let memory_mib = match memory {
-        Some(memory) => (quantity(memory)? / MIB).ceil() as u64,
-        None => DEFAULT_MEMORY_MIB,
-    };
+    let cpus = cpu.map_or(Ok(DEFAULT_CPUS), whole_cpus)?;
+    let memory_mib = memory.map_or(Ok(DEFAULT_MEMORY_MIB), mebibytes)?;
     Ok((cpus.clamp(1, host), memory_mib))
+}
+
+pub fn whole_cpus(raw: &str) -> Result<u32> {
+    Ok(quantity(raw)?.ceil() as u32)
+}
+
+pub fn mebibytes(raw: &str) -> Result<u64> {
+    Ok((quantity(raw)? / MIB).ceil() as u64)
 }
 
 /// Kubernetes quantity (`500m`, `1.5`, `512Mi`), as the manifest writes them for both engines.
@@ -872,6 +874,12 @@ router "hooks" {
         assert!(!plan.to_string().contains("hidden"));
 
         let error = |network, runner| compile(network, runner).err().unwrap();
+        let sized = format!("{linux}\n cpu = \"2\"\n memory = \"3Gi\"");
+        let runner = &compile(open, &sized).ok().unwrap().runners["ci"];
+        assert_eq!((runner.cpus, runner.memory_mib), (2, 3072));
+        let tiny = format!("{linux}\n memory = \"256Mi\"");
+        assert!(error(open, &tiny).contains("1Gi"));
+
         assert!(error("", linux).contains("allow-all"));
         assert!(error(open, "secret = \"other\"\n mode = \"linux-dind\"").contains("other"));
         assert!(error(open, "secret = \"github\"\n mode = \"darwin\"").contains("mode darwin"));

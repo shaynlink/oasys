@@ -1,5 +1,6 @@
 import Containerization
 import Foundation
+import Logging
 import Synchronization
 import Testing
 
@@ -17,48 +18,65 @@ private func idleSample(at seconds: Int = 0, _ change: (inout MemorySample) -> V
     return sample
 }
 
+private func shrunk(
+    _ current: MemorySample, from previous: MemorySample = idleSample(), peak: UInt64 = 0, held: UInt64 = 6144,
+    working: Bool = false
+) -> UInt64? {
+    ReclaimPolicy.shrunkSize(
+        current: current, previous: previous, peakBytes: peak * mib, heldBytes: held * mib, working: working
+    ).map { $0 / mib }
+}
+
 @Suite struct ReclaimPolicyTests {
-    @Test func idleVmKeepsItsWorkingSetAndAReserve() {
-        let target = ReclaimPolicy.target(current: idleSample(at: 30), previous: idleSample())
-        #expect(target == (1500 + 192 + 768) * mib)
+    @Test func sleepingVmKeepsItsWorkingSetAndAReserve() {
+        #expect(shrunk(idleSample(at: 30)) == 1500 + 192 + 768)
     }
 
-    @Test func busyVmIsLeftAlone() {
-        let current = idleSample(at: 30) { $0.cpuUsec += 30_000_000 }
-        #expect(ReclaimPolicy.target(current: current, previous: idleSample()) == nil)
+    @Test func workingVmKeepsALargerReserve() {
+        #expect(shrunk(idleSample(at: 30), working: true) == 1500 + 192 + 1536)
     }
 
-    @Test func growingVmIsLeftAlone() {
-        let current = idleSample(at: 30) { $0.usageBytes += 65 * mib }
-        #expect(ReclaimPolicy.target(current: current, previous: idleSample()) == nil)
+    @Test func workingVmKeepsRoomToGrowAsMuchAgain() {
+        let current = idleSample(at: 30) { $0.usageBytes += 1600 * mib }
+        #expect(shrunk(current, working: true) == 3100 + 192 + 1600)
+    }
+
+    @Test func recentPeakIsKept() {
+        #expect(shrunk(idleSample(at: 30), peak: 2500) == 2500 + 192 + 768)
+    }
+
+    @Test func smallGainIsNotWorthDisturbingTheVm() {
+        #expect(shrunk(idleSample(at: 30), held: 2460 + 255) == nil)
+        #expect(shrunk(idleSample(at: 30), held: 2460 + 256) == 2460)
+        #expect(shrunk(idleSample(at: 30), held: 3228 + 511, working: true) == nil)
+        #expect(shrunk(idleSample(at: 30) { $0.footprintBytes = (2460 + 255) * mib }) == nil)
     }
 
     @Test func restartedContainerIsLeftAlone() {
-        let current = idleSample(at: 30) { $0.cpuUsec = 0 }
-        #expect(ReclaimPolicy.target(current: current, previous: idleSample()) == nil)
-    }
-
-    @Test func smallGainIsIgnored() {
-        let current = idleSample(at: 30) { $0.footprintBytes = (2460 + 255) * mib }
-        #expect(ReclaimPolicy.target(current: current, previous: idleSample()) == nil)
+        #expect(shrunk(idleSample(at: 30) { $0.cpuUsec = 0 }) == nil)
     }
 
     @Test func fullVmIsLeftAlone() {
-        let current = idleSample(at: 30) { $0.usageBytes = 6100 * mib; $0.inactiveFileBytes = 0 }
-        #expect(ReclaimPolicy.target(current: current, previous: current) == nil)
-        let previous = idleSample { $0.usageBytes = 6100 * mib; $0.inactiveFileBytes = 0 }
-        #expect(ReclaimPolicy.target(current: current, previous: previous) == nil)
+        #expect(shrunk(idleSample(at: 30) { $0.usageBytes = 6100 * mib; $0.inactiveFileBytes = 0 }) == nil)
+    }
+
+    @Test func aVmIsShortOnceHalfItsReserveIsUsed() {
+        let current = idleSample(at: 1)
+        let limit: UInt64 = 1500 + 192 + 768
+        #expect(!ReclaimPolicy.isShort(current: current, previous: current, heldBytes: limit * mib))
+        #expect(ReclaimPolicy.isShort(current: current, previous: current, heldBytes: (limit - 1) * mib))
     }
 }
 
-/// VM dont l'empreinte suit aussitôt la cible du ballon, sans jamais remonter d'elle-même.
+/// VM dont on lit les tailles demandées, et dont on règle la mémoire et le temps processeur.
 private final class BalloonMachine: Machine {
-    let targets = Mutex<[UInt64]>([])
-    let footprint = Mutex<UInt64>(1000 * mib)
+    let sizes = Mutex<[UInt64]>([])
+    let usedMib = Mutex<UInt64>(1500)
+    let cpu = Mutex<Duration>(.zero)
+    let probes = Mutex<Int>(0)
+    let answerDelay = Mutex<Duration>(.zero)
+    let answers = Mutex<Bool>(true)
     let hostStateDirectory = FileManager.default.temporaryDirectory
-    let refuses: Bool
-
-    init(refuses: Bool = false) { self.refuses = refuses }
 
     func start() async throws {}
     func stop(timeoutSeconds: UInt32) async throws {}
@@ -68,44 +86,105 @@ private final class BalloonMachine: Machine {
     func attachedDisk(_ id: String) -> AttachedFilesystem? { nil }
     var hostPid: Int32? { nil }
 
-    func setMemoryTarget(_ bytes: UInt64) async throws {
-        targets.withLock { $0.append(bytes) }
-        if !refuses { footprint.withLock { $0 = min($0, bytes) } }
+    func setMemoryTarget(_ bytes: UInt64) async throws { sizes.withLock { $0.append(bytes / mib) } }
+
+    var requested: [UInt64] { sizes.withLock { $0 } }
+    func work() { cpu.withLock { $0 += .seconds(60) } }
+
+    func balloon(inflationTime: Duration = .zero) -> MemoryBalloon {
+        MemoryBalloon(
+            id: "vm", machine: self, configuredBytes: 6144 * mib, logger: Logger(label: "test"),
+            inflationTime: inflationTime,
+            probe: {
+                self.probes.withLock { $0 += 1 }
+                let delay = self.answerDelay.withLock { $0 }
+                if delay > .zero { try await Task.sleep(for: delay) }
+                guard self.answers.withLock({ $0 }) else { throw VmdError.failedPrecondition("agent muet") }
+                let used = self.usedMib.withLock { $0 }
+                return idleSample {
+                    $0.usageBytes = (used + 1700) * mib
+                    $0.takenAt = .now
+                }
+            },
+            cpuTime: { self.cpu.withLock { $0 } })
+    }
+
+    /// Ballon d'une VM déjà réduite pendant son sommeil.
+    func shrunkBalloon(inflationTime: Duration = .zero) async -> MemoryBalloon {
+        let balloon = balloon(inflationTime: inflationTime)
+        await balloon.watch()
+        await balloon.shrink()
+        await balloon.shrink()
+        return balloon
     }
 }
 
-@Suite struct MemoryPulseTests {
-    @Test func memoryIsGivenBackToTheGuest() async throws {
+@Suite struct MemoryBalloonTests {
+    @Test func theBalloonStaysInflatedWhileTheVmSleeps() async {
         let machine = BalloonMachine()
-        let after = try await MemoryReclaimer.pulse(machine: machine, target: 400 * mib, full: 1024 * mib) {
-            machine.footprint.withLock { $0 }
-        }
-        #expect(after == 400 * mib)
-        #expect(machine.targets.withLock { $0 } == [400 * mib, 1024 * mib])
+        let balloon = await machine.shrunkBalloon()
+        let probes = machine.probes.withLock { $0 }
+        for _ in 0..<5 { await balloon.watch() }
+        #expect(machine.requested == [2460])
+        #expect(machine.probes.withLock { $0 } == probes, "une VM qui dort ne doit pas être réveillée")
     }
 
-    @Test func uncooperativeGuestIsNotHeldUntilTheTimeout() async throws {
-        let machine = BalloonMachine(refuses: true)
+    @Test func aVmThatWakesUpGetsItsMemoryBackWithoutBeingAsked() async {
+        let machine = BalloonMachine()
+        let balloon = await machine.shrunkBalloon()
+        let probes = machine.probes.withLock { $0 }
+        machine.work()
+        await balloon.watch()
+        #expect(machine.requested == [2460, 6144])
+        #expect(machine.probes.withLock { $0 } == probes)
+    }
+
+    @Test func inflatingTheBalloonIsNotAWakeUp() async {
+        let machine = BalloonMachine()
+        let balloon = await machine.shrunkBalloon(inflationTime: .seconds(60))
+        machine.work()
+        await balloon.watch()
+        #expect(machine.requested == [2460])
+    }
+
+    @Test func aWorkingVmStaysSmallUntilItsReserveIsUsed() async {
+        let machine = BalloonMachine()
+        let balloon = machine.balloon()
+        await balloon.shrink()
+        await balloon.watch()
+        machine.work()
+        await balloon.watch()
+        await balloon.shrink()
+        #expect(machine.requested == [3228])
+        machine.work()
+        await balloon.watch()
+        #expect(machine.requested == [3228])
+        machine.usedMib.withLock { $0 = 2600 }
+        machine.work()
+        await balloon.watch()
+        #expect(machine.requested == [3228, 6144])
+    }
+
+    @Test func aGuestSlowToAnswerGetsItsMemoryBackBeforeItsAnswer() async throws {
+        let machine = BalloonMachine()
+        let balloon = await machine.shrunkBalloon()
+        machine.answerDelay.withLock { $0 = .seconds(3) }
+        let shrinking = Task { await balloon.shrink() }
         let began = ContinuousClock.now
-        let after = try await MemoryReclaimer.pulse(machine: machine, target: 400 * mib, full: 1024 * mib) {
-            machine.footprint.withLock { $0 }
+        while machine.requested.count < 2, ContinuousClock.now - began < .seconds(3) {
+            try await Task.sleep(for: .milliseconds(10))
         }
-        #expect(after == 1000 * mib)
-        #expect(ContinuousClock.now - began < MemoryReclaimer.pulseTimeout)
-        #expect(machine.targets.withLock { $0.last } == 1024 * mib)
+        #expect(ContinuousClock.now - began < .seconds(2))
+        #expect(machine.requested.last == 6144)
+        await shrinking.value
     }
 
-    @Test func cancellationStillRestoresTheMemory() async throws {
-        let machine = BalloonMachine(refuses: true)
-        let task = Task {
-            try await MemoryReclaimer.pulse(machine: machine, target: 400 * mib, full: 1024 * mib) {
-                machine.footprint.withLock { $0 }
-            }
-        }
-        while machine.targets.withLock({ $0.isEmpty }) { try await Task.sleep(for: .milliseconds(5)) }
-        task.cancel()
-        await #expect(throws: CancellationError.self) { try await task.value }
-        #expect(machine.targets.withLock { $0 } == [400 * mib, 1024 * mib])
+    @Test func aGuestThatCannotBeMeasuredGetsItsMemoryBack() async {
+        let machine = BalloonMachine()
+        let balloon = await machine.shrunkBalloon()
+        machine.answers.withLock { $0 = false }
+        await balloon.shrink()
+        #expect(machine.requested == [2460, 6144])
     }
 }
 
