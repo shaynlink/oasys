@@ -66,7 +66,8 @@ fn declared_ports(app: &WorkloadConfig) -> BTreeSet<u16> {
     let readiness = app.readiness.as_ref().and_then(|readiness| readiness.port);
     let metrics = app.metrics.as_ref().and_then(|metrics| metrics.port);
     let others = app.ports.iter().copied().chain(readiness).chain(metrics);
-    std::iter::once(app.port).chain(others).collect()
+    let own = Some(app.port).filter(|port| *port != 0);
+    own.into_iter().chain(others).collect()
 }
 
 /// Every way to write the address of a port, each with what it becomes.

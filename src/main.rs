@@ -15,6 +15,7 @@ mod engine;
 mod gateway;
 mod gateway_http;
 mod grafana;
+mod import;
 mod internal_db;
 mod kube_client;
 mod kube_target;
@@ -232,6 +233,7 @@ fn command_name(cmd: &Command) -> &'static str {
     match cmd {
         Command::Doctor(_) => "doctor",
         Command::Init(_) => "init",
+        Command::Import(_) => "import",
         Command::Validate(_) => "validate",
         Command::Plan(_) => "plan",
         Command::Apply(_) => "apply",
@@ -318,6 +320,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 args.file.display()
             );
         }
+        Command::Import(args) => import::run(&args)?,
         Command::Validate(arg) => {
             let manifest = Manifest::load(&arg.file)?;
             println!(

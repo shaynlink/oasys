@@ -105,6 +105,7 @@ impl RunnerSpec {
         AppSpec {
             image: self.image.clone(),
             command: vec!["/bin/bash".into(), "-c".into(), START.into()],
+            args: Vec::new(),
             env: BTreeMap::from([("OASYS_WORK".into(), WORK.into())]),
             secrets: BTreeMap::from([(
                 "github".into(),

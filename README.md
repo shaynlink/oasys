@@ -482,6 +482,27 @@ The machines are named `api`, `api.2`, and so on; `oasys native logs shop-dev/ap
 merges their logs, `shop-dev/api.2` shows one. If a new version never gets ready, the
 update stops there and the machines left keep serving the previous one.
 
+An application runs what its image says, unless the manifest chooses otherwise. It can keep
+one directory, and needs no port if nobody calls it:
+
+```hcl
+app "cache" {
+  image = "redis:7"
+  port  = 6379
+  args  = ["redis-server", "--appendonly", "yes"] # replaces the CMD of the image
+  data  = "/data"                                 # kept across updates and restarts
+}
+
+app "worker" {
+  image   = "127.0.0.1:5050/shop/worker:dev"
+  command = ["/bin/worker"]                       # replaces its ENTRYPOINT, and its CMD
+}
+```
+
+A `data` directory is a disk of its own, for a single machine: `replicas` must stay at 1 and
+`max_surge` at 0. Neither `apply` nor `native remove` deletes it; the latter prints where it is.
+Prefer the `postgres` and `valkey` blocks below to a server of your own when they are enough.
+
 An application under development can also run directly on the Mac, without a VM:
 
 ```hcl
@@ -528,6 +549,27 @@ oasys native down                # stop every VM and service until `up`, or the 
 oasys native up                  # start them again
 oasys native remove shop-dev     # stop one environment and delete its caches and logs
 ```
+
+#### From a Compose file
+
+```bash
+oasys import --dry-run           # prints the manifest and the report, writes nothing
+oasys import                     # reads compose.yaml or docker-compose.yml, writes oasys.hcl
+oasys import infra/compose.yaml --project shop --profile backend   # --profile '*' takes them all
+```
+
+It starts nothing, and never replaces a manifest without `--force`. The report says what to do
+before `oasys apply`, what was left out and why, and what will behave differently:
+
+- a PostgreSQL that the applications find through `DATABASE_URL` alone becomes the shared
+  `postgres` block; any other one stays an application with its own `data`;
+- values set in `.env` stay there: the manifest names them in `secret` blocks, never their value.
+  Variables of your shell are ignored;
+- a service that runs an image on sources mounted in its `working_dir` gets a `dev` block, for
+  `oasys dev`;
+- images with a `build` are not built yet: the report gives the `docker build` command to run;
+- commands that end, files mounted from the Mac, a second volume, `privileged` and
+  `network_mode` have no equivalent. The data of Docker volumes is not copied.
 
 A `postgres` block starts a PostgreSQL 17 server shared by all projects, with a role
 and a database for each environment, and gives `DATABASE_URL` to the applications.
