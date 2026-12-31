@@ -107,22 +107,12 @@ Pannes courantes :
   nettoyage et recrée le cluster. Les volumes, la base kine et les images ne sont jamais effacés.
 
 ### Mémoire des pod-VM
-Le ballon virtio des VM Linux peut limiter le pic d'empreinte des compilations (ADR-018).
-Pour consulter la cible, les empreintes XPC observées et la cause de l'arrêt, utiliser le journal du démon.
+oasys-vmd rend à macOS la mémoire que les VM Linux calmes n'utilisent plus (ADR-018). Chaque
+récupération est journalisée :
 
 ```bash
-grep 'ballon de ' ~/.oasys/cri/logs/oasys-vmd.log
+grep 'rendus à macOS' ~/.oasys/cri/logs/oasys-vmd.log
 ```
-
-`growth` indique une hausse de mémoire utile et `refaults` des relectures de fichiers évincés.
-`timeout` indique un relevé tardif, `unavailable` une mesure invalide ou un changement de conteneurs.
-Dans ces cas, le démon redonne immédiatement à la VM sa cible initiale. Un `plateau` avec une
-empreinte inchangée est possible même si Linux a gonflé le ballon. Pour vérifier ce point,
-utiliser le [banc d'essai isolé](../../tools/balloon-repro/README.md).
-
-Pour les charges sensibles à la latence des écritures, lancer `oasys-vmd` avec
-`--memory-reclaim-idle-only`. Ajouter `--memory-reclaim-interval 30` pour retrouver l'ancienne
-cadence. La valeur par défaut est 5 s. La valeur 0 désactive toute récupération.
 
 ## Disque de données abîmé
 La base kine (`oasys-cp-kine.ext4`) et l'état du kubelet (`oasys-node-kubelet.ext4`) sont des

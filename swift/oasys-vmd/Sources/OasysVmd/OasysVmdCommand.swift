@@ -44,10 +44,7 @@ struct Serve: AsyncParsableCommand {
     var logLevel = "info"
 
     @Option(help: "Secondes entre deux examens de la mémoire inutilisée des VM Linux (0 : jamais récupérée).")
-    var memoryReclaimInterval: UInt32 = 5
-
-    @Flag(help: "Réserve la récupération aux VM Linux utilisant moins d’un cœur.")
-    var memoryReclaimIdleOnly = false
+    var memoryReclaimInterval: UInt32 = 30
 
     func run() async throws {
         var logger = Logger(label: "oasys-vmd")
@@ -91,8 +88,7 @@ struct Serve: AsyncParsableCommand {
         )
         logger.info("oasys-vmd \(VmdVersion.daemon) écoute sur \(socket), réseau \(networkName) \(podSubnet)")
         logger.info("invités : linux, macos, windows (qemu \(qemu?.binary ?? "absent")), darwin")
-        let reclaimer = MemoryReclaimer(
-            registry: service.registry, processes: service.processes, logger: logger, includeBusy: !memoryReclaimIdleOnly)
+        let reclaimer = MemoryReclaimer(registry: service.registry, processes: service.processes, logger: logger)
         let interval = Duration.seconds(Int(memoryReclaimInterval))
         let reclaim = interval > .zero ? Task { await reclaimer.run(every: interval) } : nil
         defer { reclaim?.cancel() }

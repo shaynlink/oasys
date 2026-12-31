@@ -309,43 +309,25 @@ une fois au démarrage du kubelet.
 
 ## ADR-018 — Mémoire inutilisée des VM Linux rendue à macOS
 ### Contexte
-Linux peut libérer une page sans que l'empreinte du processus XPC baisse. Après une compilation,
-un pod limité à 6 Gio gardait 6 Gio sur le Mac pour moins de 0,5 Gio utiles. Une autre compilation
-peut aussi toucher de nouvelles pages pour son cache de fichiers et augmenter le pic côté Mac.
+Une page touchée par l'invité reste engagée côté Mac même après sa libération dans Linux : un pod
+limité à 6 Gi gardait 6 Gio après une compilation, pour moins de 0,5 Gio utiles. Vider le cache de
+l'invité ne suffit pas (empreinte inchangée), seul un ballon virtio rend les pages.
 ### Décision
 - Chaque VM Linux reçoit un ballon virtio (extension `VZInstanceExtension` de Containerization).
-  Le démon attend 5 s entre deux balayages. Il traite une VM à la fois et évite de contacter
-  l'agent si l'empreinte est trop petite ou si la VM est en période de repos.
-- Il faut deux relevés complets du même processus XPC et des mêmes conteneurs. La mémoire utile
-  est la somme, par conteneur, de l'usage moins le cache de fichiers inactif. On réserve toujours
-  192 Mio au système. Une réinitialisation des compteurs ou 16 384 pages de fichiers relues après
-  éviction (64 Mio sur le noyau Oasys) empêchent l'intervention.
-- En dessous d'un cœur moyen, la croissance de la mémoire utile ne doit pas dépasser 64 Mio.
-  On garde en plus 1/8 de la mémoire configurée. L'écart entre empreinte et cible doit atteindre
-  256 Mio. La demande s'arrête à la cible ou après 3 s sans progrès significatif.
-- À partir d'un cœur, il faut au moins 512 Mio de cache inactif. On garde le plus grand des deux
-  relevés de mémoire utile et une réserve de 1/4 de la VM (minimum 768 Mio). On peut conserver
-  jusqu'à la moitié de cette réserve en cache supplémentaire si l'écart reste d'au moins 512 Mio.
-  Une croissance supérieure à la moitié de la réserve empêche l'intervention. Pendant le travail,
-  stabiliser l'empreinte limite le pic. Le démon relâche le ballon si la VM devient calme
-  (moins de 200 ms de CPU sur une fenêtre de 2 s).
-- Pendant au plus 20 s, le démon vérifie les cgroups toutes les 100 ms sur la même connexion.
-  Il rétablit la cible initiale si la mémoire utile dépasse sa marge (demi-réserve), si les relectures
-  atteignent le seuil, si un conteneur change, en cas d'erreur ou d'annulation. Une tâche indépendante
-  rétablit aussi la cible après 190 ms sans nouveau relevé, même si l'agent ne répond plus.
-- La VM active est laissée au repos 60 s après la demande. Pour une VM calme, le repos est de
-  10 min si l'empreinte a baissé d'au moins 128 Mio, sinon 1 h. Deux nouveaux relevés sont ensuite
-  requis.
-- `--memory-reclaim-idle-only` exclut les VM actives. `--memory-reclaim-interval 0` désactive la récupération.
+- oasys-vmd compare toutes les 30 s l'empreinte du processus de la VM à la mémoire utile de ses
+  conteneurs (cgroups : usage moins cache inactif). La cible est cette mémoire utile, plus 192 MiB
+  pour le système et 1/8 de la mémoire de la VM.
+- Il n'agit que si 256 MiB au moins sont à gagner et si la VM est calme : moins d'un cœur utilisé et
+  mémoire utile stable (64 MiB) entre deux relevés.
+- Le ballon est gonflé 20 s au plus, puis entièrement dégonflé. La VM garde donc sa limite : l'hôte
+  n'engage de nouveau la mémoire qu'à l'usage. Une seule VM est traitée à la fois, puis laissée au
+  repos 10 min (1 h si elle n'a presque rien rendu).
+- `--memory-reclaim-interval 0` désactive la récupération.
 ### Conséquences
-- Le journal indique l'empreinte XPC observée avant et après la demande, la cible et le motif d'arrêt.
-  Sur macOS 27.3.1, des pages peuvent être réutilisables sans baisse de cette empreinte.
-  Le [banc d'essai](../../tools/balloon-repro/README.md) distingue les compteurs Linux, le pic sur
-  toute la charge et la mémoire encore comptabilisée après le dégonflement.
-- Limiter le cache peut rallonger les écritures et les relectures. Une hausse brutale de la demande
-  peut aussi attendre le dégonflement effectif du ballon dans Linux.
-- Le cache actif compte comme utile car l'API de vminitd ne le distingue pas de la mémoire partagée,
-  dont dépend PostgreSQL.
+- Une VM vide son cache de fichiers inactif : les premières relectures repassent par le disque.
+- Le cache actif compte comme utile (l'API de vminitd ne le distingue pas de la mémoire partagée,
+  dont dépend PostgreSQL) : le gain reste inférieur au maximum théorique.
+- Le noyau reprend des pages au ballon s'il manque de mémoire pendant la récupération.
 - Le processus d'une VM est reconnu par son chemin : `proc_name` tronque son nom à 31 caractères, si
   bien que l'empreinte et l'énergie des pods n'étaient jamais mesurées.
 
