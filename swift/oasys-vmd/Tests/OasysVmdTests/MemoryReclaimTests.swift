@@ -23,9 +23,60 @@ private func idleSample(at seconds: Int = 0, _ change: (inout MemorySample) -> V
         #expect(target == (1500 + 192 + 768) * mib)
     }
 
-    @Test func busyVmIsLeftAlone() {
-        let current = idleSample(at: 30) { $0.cpuUsec += 30_000_000 }
-        #expect(ReclaimPolicy.target(current: current, previous: idleSample()) == nil)
+    @Test func busyVmKeepsTheLargerWorkingSetAndExtraCache() throws {
+        let current = idleSample(at: 5) {
+            $0.cpuUsec += 5_000_000
+            $0.usageBytes -= 300 * mib
+        }
+        let plan = try #require(ReclaimPolicy.plan(current: current, previous: idleSample()))
+        #expect(plan.busy)
+        #expect(plan.targetBytes == (1500 + 192 + 1536 + 768) * mib)
+        #expect(plan.ceilingBytes == (1500 + 768) * mib)
+    }
+
+    @Test func busyVmLeavesAtLeastTheMinimumGainAndRoundsDownExtraCache() throws {
+        let current = idleSample(at: 5) {
+            $0.cpuUsec += 7_000_000
+            $0.footprintBytes = 4200 * mib + 1
+        }
+        let plan = try #require(ReclaimPolicy.plan(current: current, previous: idleSample()))
+        #expect(plan.targetBytes == (4200 - 512) * mib)
+        #expect(ReclaimPolicy.plan(current: current, previous: idleSample(), includeBusy: false) == nil)
+        #expect(ReclaimPolicy.plan(current: idleSample(at: 5), previous: idleSample(), includeBusy: false) != nil)
+    }
+
+    @Test func busyVmNeedsColdCacheAndASubstantialGain() {
+        let previous = idleSample()
+        let current = idleSample(at: 5) { $0.cpuUsec += 10_000_000 }
+        var hot = current
+        hot.inactiveFileBytes = 511 * mib
+        hot.usageBytes = 1500 * mib + hot.inactiveFileBytes
+        #expect(ReclaimPolicy.plan(current: hot, previous: previous) == nil)
+        var small = current
+        small.footprintBytes = (1500 + 192 + 1536 + 511) * mib
+        #expect(ReclaimPolicy.plan(current: small, previous: previous) == nil)
+        var growing = current
+        growing.usageBytes += 769 * mib
+        #expect(ReclaimPolicy.plan(current: growing, previous: previous) == nil)
+    }
+
+    @Test func fileRefaultsAndCounterResetsBlockReclaim() {
+        let previous = idleSample { $0.fileRefaults = 12 }
+        var current = idleSample(at: 5) { $0.cpuUsec += 10_000_000 }
+        #expect(ReclaimPolicy.plan(current: current, previous: previous) == nil)
+        current.fileRefaults = 12 + ReclaimPolicy.maximumFileRefaults
+        #expect(ReclaimPolicy.plan(current: current, previous: previous) == nil)
+        current.fileRefaults -= 1
+        #expect(ReclaimPolicy.plan(current: current, previous: previous) != nil)
+    }
+
+    @Test func aNewVmOrContainerOrAnExpiredCooldownNeedsTwoFreshSamples() {
+        var entry = MemoryReclaimer.History(pid: 42, containers: ["app"], sample: idleSample())
+        #expect(entry.matches(pid: 42, containers: ["app"]))
+        #expect(!entry.matches(pid: 43, containers: ["app"]))
+        #expect(!entry.matches(pid: 42, containers: ["db"]))
+        entry.nextAttempt = .now - .seconds(1)
+        #expect(!entry.matches(pid: 42, containers: ["app"]))
     }
 
     @Test func growingVmIsLeftAlone() {
@@ -75,31 +126,88 @@ private final class BalloonMachine: Machine {
 }
 
 @Suite struct MemoryPulseTests {
+    private let idle = ReclaimPolicy.Plan(targetBytes: 400 * mib, ceilingBytes: 128 * mib, busy: false)
+    private let busy = ReclaimPolicy.Plan(targetBytes: 400 * mib, ceilingBytes: 128 * mib, busy: true)
+
+    private static func reading(_ machine: BalloonMachine) -> MemorySample {
+        MemorySample(
+            configuredBytes: 1024 * mib, footprintBytes: machine.footprint.withLock { $0 }, usageBytes: 64 * mib,
+            inactiveFileBytes: 0, cpuUsec: 0, takenAt: .now)
+    }
+
     @Test func memoryIsGivenBackToTheGuest() async throws {
         let machine = BalloonMachine()
-        let after = try await MemoryReclaimer.pulse(machine: machine, target: 400 * mib, full: 1024 * mib) {
-            machine.footprint.withLock { $0 }
+        let stop = try await MemoryReclaimer.pulse(machine: machine, plan: idle, initial: Self.reading(machine)) {
+            Self.reading(machine)
         }
-        #expect(after == 400 * mib)
+        #expect(stop == .target)
         #expect(machine.targets.withLock { $0 } == [400 * mib, 1024 * mib])
     }
 
     @Test func uncooperativeGuestIsNotHeldUntilTheTimeout() async throws {
         let machine = BalloonMachine(refuses: true)
         let began = ContinuousClock.now
-        let after = try await MemoryReclaimer.pulse(machine: machine, target: 400 * mib, full: 1024 * mib) {
-            machine.footprint.withLock { $0 }
+        let stop = try await MemoryReclaimer.pulse(machine: machine, plan: idle, initial: Self.reading(machine)) {
+            Self.reading(machine)
         }
-        #expect(after == 1000 * mib)
+        #expect(stop == .plateau)
         #expect(ContinuousClock.now - began < MemoryReclaimer.pulseTimeout)
         #expect(machine.targets.withLock { $0.last } == 1024 * mib)
+    }
+
+    @Test func aBusyVmDoesNotStopAtTheHostTargetButReleasesWhenWorkEnds() async throws {
+        let machine = BalloonMachine()
+        let stop = try await MemoryReclaimer.pulse(machine: machine, plan: busy, initial: Self.reading(machine)) {
+            Self.reading(machine)
+        }
+        #expect(stop == .idle)
+        #expect(machine.targets.withLock { $0 } == [400 * mib, 1024 * mib])
+    }
+
+    @Test(arguments: [MemoryReclaimer.Stop.growth, .refaults, .unavailable])
+    func aBusyVmGetsItsMemoryBackOnPressureOrMissingData(reason: MemoryReclaimer.Stop) async throws {
+        let machine = BalloonMachine()
+        let stop = try await MemoryReclaimer.pulse(machine: machine, plan: busy, initial: Self.reading(machine)) {
+            var current = Self.reading(machine)
+            if reason == .unavailable { return nil }
+            if reason == .growth { current.usageBytes = 129 * mib }
+            if reason == .refaults { current.fileRefaults = ReclaimPolicy.maximumFileRefaults }
+            return current
+        }
+        #expect(stop == reason)
+        #expect(machine.targets.withLock { $0 } == [400 * mib, 1024 * mib])
+    }
+
+    @Test func aBlockedAgentCannotDelayDeflation() async throws {
+        let machine = BalloonMachine()
+        let stop = try await MemoryReclaimer.pulse(machine: machine, plan: busy, initial: Self.reading(machine)) {
+            // Le RPC simulé ignore l'annulation, mais finit par répondre.
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.7) { continuation.resume() }
+            }
+            #expect(machine.targets.withLock { $0.last } == 1024 * mib)
+            return nil
+        }
+        #expect(stop == .timeout)
+        #expect(machine.targets.withLock { $0 } == [400 * mib, 1024 * mib])
+    }
+
+    @Test func aFailedReadStillRestoresTheMemory() async {
+        let machine = BalloonMachine()
+        struct ReadError: Error {}
+        await #expect(throws: ReadError.self) {
+            try await MemoryReclaimer.pulse(machine: machine, plan: busy, initial: Self.reading(machine)) {
+                throw ReadError()
+            }
+        }
+        #expect(machine.targets.withLock { $0 } == [400 * mib, 1024 * mib])
     }
 
     @Test func cancellationStillRestoresTheMemory() async throws {
         let machine = BalloonMachine(refuses: true)
         let task = Task {
-            try await MemoryReclaimer.pulse(machine: machine, target: 400 * mib, full: 1024 * mib) {
-                machine.footprint.withLock { $0 }
+            try await MemoryReclaimer.pulse(machine: machine, plan: idle, initial: Self.reading(machine)) {
+                Self.reading(machine)
             }
         }
         while machine.targets.withLock({ $0.isEmpty }) { try await Task.sleep(for: .milliseconds(5)) }

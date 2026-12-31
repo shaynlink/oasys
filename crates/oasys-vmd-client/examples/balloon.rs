@@ -10,19 +10,50 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const ROOT: &str = "/run/oasys/containers/app/rootfs";
 
 // Keep the input and optimization level constant across both compilers.
-const RUST_WORK: &str = r#"
+const RUST_SETUP: &str = r#"
 set -eu
 set -- /usr/local/rustup/toolchains/*/bin/rustc
 compiler=$1
 test -x "$compiler"
 awk 'BEGIN { for (i=0; i<1600; i++) print "pub fn sum" i "(v:&[u32])->u32 { v.iter().fold(" i ", |a,x| a.wrapping_add(*x).rotate_left(5)) }" }' > /work.rs
 compile() {
-    while :; do
-        "$compiler" --crate-type=lib --emit=obj -O -C codegen-units=1 /work.rs -o "/tmp/out-$1.o" || exit 1
-    done
+    "$compiler" --crate-type=lib --emit=obj -O -C codegen-units=1 /work.rs -o "/tmp/out-$1.o"
 }
-compile 1 &
-compile 2
+"#;
+
+const RUST_WORK: &str = r#"
+while :; do compile 1 || exit 1; done &
+while :; do compile 2 || exit 1; done
+"#;
+
+// Exercise both the cache limit and the guest's ability to allocate again.
+// Two reads keep each individual read below Linux's single-read size limit.
+const MIXED_WORK: &str = r#"
+mark() { echo "$1 $(date +%s.%N)"; }
+build() {
+    for n in 1 2 3 4 5 6 7 8 9 10 11; do compile "$1" || exit 1; done
+}
+mark start
+dd if=/dev/zero of=/fill bs=1M count=1350 status=none
+sync
+mark compile
+build a & a=$!
+build b & b=$!
+sleep 10
+mark stream
+dd if=/dev/zero of=/stream bs=1M count=2600 status=none
+sync
+mark streamed
+wait "$a"
+wait "$b"
+mark done
+sleep 1
+mark refill
+dd if=/dev/zero of=/dev/null bs=1430M count=1 status=none & a=$!
+dd if=/dev/zero of=/dev/null bs=1430M count=1 status=none & b=$!
+wait "$a"
+wait "$b"
+mark refilled
 "#;
 
 const FILL: &str = "dd if=/dev/zero of=/dev/null bs=1900M count=1 && \
@@ -34,12 +65,13 @@ async fn main() -> Result<()> {
         .skip(1)
         .collect::<Vec<_>>()
         .try_into()
-        .map_err(|_| "expected: VMD KERNEL INITFS ROOTFS idle|busy|rust")?;
+        .map_err(|_| "expected: VMD KERNEL INITFS ROOTFS idle|busy|rust|mixed")?;
+    let rust = format!("{RUST_SETUP}{RUST_WORK}");
     let work = match mode.as_str() {
-        "idle" => "exec sleep 120",
+        "idle" | "mixed" => "exec sleep 120",
         "busy" => "for i in 1 2; do (while :; do :; done) & done; wait",
-        "rust" => RUST_WORK,
-        _ => return Err("expected idle, busy or rust".into()),
+        "rust" => &rust,
+        _ => return Err("expected idle, busy, rust or mixed".into()),
     };
     let dir = tempfile::Builder::new()
         .prefix("balloon-")
@@ -98,7 +130,7 @@ async fn main() -> Result<()> {
                 ..Default::default()
             })
             .await?;
-        let outcome = measure(&client, id, work).await;
+        let outcome = measure(&client, id, work, mode == "mixed").await;
         client.delete_vm(id).await?;
         outcome
     })
@@ -109,7 +141,7 @@ async fn main() -> Result<()> {
     result?
 }
 
-async fn measure(client: &VmdClient, id: &str, work: &str) -> Result<()> {
+async fn measure(client: &VmdClient, id: &str, work: &str, mixed: bool) -> Result<()> {
     client.start_vm(id).await?;
     client
         .mount_rootfs(proto::MountRootfsRequest {
@@ -131,19 +163,49 @@ async fn measure(client: &VmdClient, id: &str, work: &str) -> Result<()> {
         ..Default::default()
     };
     client.spawn(shell("app", work)).await?;
+    if mixed {
+        let run = async {
+            let script = format!("{RUST_SETUP}{MIXED_WORK}");
+            let output = client
+                .exec_sync(shell("work", &script), Duration::from_secs(45))
+                .await?;
+            eprint!("{}", String::from_utf8_lossy(&output.stdout));
+            if output.exit_code != 0 {
+                return Err(format!(
+                    "workload failed ({}): {}",
+                    output.exit_code,
+                    String::from_utf8_lossy(&output.stderr)
+                )
+                .into());
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        tokio::try_join!(run, trace(client, id, shell, 48))?;
+        return Ok(());
+    }
     let fill = client
         .exec_sync(shell("fill", FILL), Duration::from_secs(15))
         .await?;
     if fill.exit_code != 0 {
         return Err(format!("fill failed: {fill:?}").into());
     }
+    trace(client, id, shell, 40).await
+}
+
+async fn trace(
+    client: &VmdClient,
+    id: &str,
+    shell: impl Fn(&str, &str) -> proto::ProcessSpec,
+    samples: u32,
+) -> Result<()> {
     let start = Instant::now();
     println!("elapsed_ms,footprint_mib,cpu_ms,working_set_mib,inflated_pages,deflated_pages");
-    for n in 0..40 {
+    for n in 0..samples {
         let stats = client.vm_stats(id).await?;
         if stats.host_footprint_bytes == 0 {
             return Err("host footprint unavailable".into());
         }
+        let elapsed_ms = start.elapsed().as_millis();
         let app = stats
             .containers
             .iter()
@@ -171,7 +233,7 @@ async fn measure(client: &VmdClient, id: &str, work: &str) -> Result<()> {
         };
         println!(
             "{},{},{},{},{},{}",
-            start.elapsed().as_millis(),
+            elapsed_ms,
             stats.host_footprint_bytes >> 20,
             app.cpu_ns / 1_000_000,
             app.mem_working_set_bytes >> 20,

@@ -249,11 +249,12 @@ public actor ProcessTable {
 
     /// Conteneurs ayant un processus principal en cours dans la VM.
     public func runningContainers(vmID: String) -> [String] {
-        processes
-            .filter { $0.key.vmID == vmID && $0.key.containerID == $0.key.processID }
-            .filter { $0.value.state.withLock { $0.exit == nil } }
-            .map(\.key.containerID)
-            .sorted()
+        processes.compactMap { key, process in
+            guard key.vmID == vmID, key.containerID == key.processID,
+                process.state.withLock({ $0.exit == nil })
+            else { return nil }
+            return key.containerID
+        }.sorted()
     }
 
     /// Oublie les processus d'une VM supprimée.
