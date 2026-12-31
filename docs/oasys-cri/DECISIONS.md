@@ -319,11 +319,15 @@ l'invité ne suffit pas (empreinte inchangée), seul un ballon virtio rend les p
   pour le système et 1/8 de la mémoire de la VM.
 - Il n'agit que si 256 MiB au moins sont à gagner et si la VM est calme : moins d'un cœur utilisé et
   mémoire utile stable (64 MiB) entre deux relevés.
-- Le ballon est gonflé 20 s au plus, puis entièrement dégonflé. La VM garde donc sa limite : l'hôte
-  n'engage de nouveau la mémoire qu'à l'usage. Une seule VM est traitée à la fois, puis laissée au
+- Le ballon est gonflé 20 s au plus, puis entièrement dégonflé. La VM retrouve sa limite
+  initiale. Une seule VM est traitée à la fois, puis laissée au
   repos 10 min (1 h si elle n'a presque rien rendu).
 - `--memory-reclaim-interval 0` désactive la récupération.
 ### Conséquences
+- Le gain journalisé mesure la baisse de l'empreinte du processus XPC au moment où le démon
+  demande le dégonflement. Sur macOS 27.3.1, des pages peuvent être réutilisables sans baisse
+  de cette empreinte. Les [deux expériences](../../tools/balloon-repro/README.md) permettent
+  de vérifier séparément les compteurs Linux et la comptabilité mémoire de macOS.
 - Une VM vide son cache de fichiers inactif : les premières relectures repassent par le disque.
 - Le cache actif compte comme utile (l'API de vminitd ne le distingue pas de la mémoire partagée,
   dont dépend PostgreSQL) : le gain reste inférieur au maximum théorique.
